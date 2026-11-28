@@ -8,6 +8,15 @@ import { pathToFileURL } from 'node:url';
 
 const rootDir = resolve(import.meta.dirname, '..', '..');
 
+async function waitFor(pred: () => Promise<boolean> | boolean, timeoutMs = 4000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await pred()) return;
+    await new Promise(r => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
 describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/index.js end-to-end', () => {
   it('exercises settings.js write-only secrets & actions without BOTMUX_PLUGIN_HOME env, dashboard dual-path rendering, and all 4 CLI commands', async () => {
     const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-gh-ui-cli-'));
@@ -202,7 +211,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       });
       assert.ok(vdom && typeof vdom === 'object');
       for (const eff of effects) eff();
-      await new Promise(r => setTimeout(r, 30));
+      await waitFor(() => serviceFetchCalled);
       assert.equal(serviceFetchCalled, true, 'Dashboard must prefer api.serviceFetch when provided by new core');
 
       // 3. Test all 4 CLI commands in built dist/cli/index.js
@@ -330,12 +339,16 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         return Component({ pluginId: 'github', api: { ...api, react: mockReact } });
       };
 
-      const flushEffects = async () => {
+      const flushEffects = async (until?: () => boolean) => {
         while (pendingEffects.length > 0) {
           const fn = pendingEffects.shift()!;
           fn();
         }
-        await new Promise(r => setTimeout(r, 30));
+        if (until) {
+          await waitFor(until);
+        } else {
+          await new Promise(r => setTimeout(r, 20));
+        }
       };
 
       return { render, flushEffects };
@@ -402,7 +415,9 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       });
 
       h1.render();
-      await h1.flushEffects();
+      await h1.flushEffects(() =>
+        JSON.stringify(h1.render()).includes('已自动识别本机 GitHub 账号 @shenhan（来自 gh），免配置可直接使用'),
+      );
       const treeInitial = h1.render();
       const serializedInitial = JSON.stringify(treeInitial);
 
@@ -479,7 +494,11 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       const treeReadySave = h1.render();
       const saveRuleBtn = findElements(treeReadySave, el => el.props['data-action'] === 'save-rule')[0]!;
       (saveRuleBtn.props.onClick as () => void)();
-      await new Promise(r => setTimeout(r, 50));
+      await waitFor(
+        () =>
+          Array.isArray((storedCfg as { repos?: unknown[] }).repos) &&
+          (storedCfg as { repos: unknown[] }).repos.length === 1,
+      );
       await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
 
       // Assert valid persisted config & preset defaults
@@ -547,7 +566,9 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       });
 
       h2.render();
-      await h2.flushEffects();
+      await h2.flushEffects(() =>
+        JSON.stringify(h2.render()).includes('已配置 Personal Access Token（PAT）鉴权'),
+      );
       const treeCustom = h2.render();
 
       // Verify PAT configured summary card (without echoing secret)

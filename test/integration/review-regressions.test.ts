@@ -1149,9 +1149,17 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       assert.equal(r3.status, 429, 'Full webhook queue MUST synchronously return retryable 429, never fake 202');
       assert.equal(r3.headers['retry-after'], '5');
 
-      // Release blocker -> d-88-3 was aborted from dedup cache so retrying d-88-3 later succeeds!
+      // Release blocker -> wait deterministically until d-88-1 and d-88-2 drain from queue & dedup,
+      // then verify d-88-3 (which was aborted on 429) can be retried and accepted with 202!
       unblock();
-      await new Promise(r => setTimeout(r, 80));
+      await waitFor(() => {
+        const stats = svc.watcher.getQueueStats();
+        return (
+          stats.active === 0 &&
+          stats.pending === 0 &&
+          svc.watcher.deliveryDedup.inFlightSize() === 0
+        );
+      });
       const r3Retry = await sendPr88('d-88-3');
       assert.equal(r3Retry.status, 202);
     } finally {
