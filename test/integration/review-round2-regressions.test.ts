@@ -145,7 +145,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
     let nowMs = 1_700_000_000_000;
     let createCalls = 0;
     const visibleChats: Array<{ chatId: string; name: string; kickoffPrompt: string }> = [];
-    let delayedCommitTimer: ReturnType<typeof setTimeout> | null = null;
+    const delayedCommit: { run: (() => void) | null } = { run: null };
     let daemonPort = 0;
     const seenNonces = new Map<string, number>();
 
@@ -164,10 +164,11 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
           createCalls++;
           assert.ok(typeof body.idempotencyKey === 'string' && body.idempotencyKey.length >= 8);
           const chatId = `oc_delayed_${createCalls}`;
-          // Daemon drops socket immediately, but continues creating the group in background (visible after 150ms!)
-          delayedCommitTimer = setTimeout(() => {
+          // Daemon drops socket immediately while continuing group creation in background
+          // (released deterministically after Step 2 verifies fail-closed settle window).
+          delayedCommit.run = () => {
             visibleChats.push({ chatId, name: body.name, kickoffPrompt: body.kickoffPrompt });
-          }, 150);
+          };
           req.socket.destroy();
           return;
         }
@@ -233,15 +234,15 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       assert.equal(createCalls, 1, 'Empty GET during safety window MUST NOT re-POST create!');
       assert.equal((await stateStore.load()).prGroups['acme/r2#1']?.createAttempt?.outcomeUnknown, true);
 
-      // 3. Wait until delayed chat appears in GET /api/groups -> next retry adopts oc_delayed_1 with ZERO 2nd create!
-      await waitFor(() => visibleChats.length === 1);
+      // 3. Delayed background create finishes -> next retry adopts oc_delayed_1 with ZERO 2nd create!
+      assert.ok(delayedCommit.run, 'POST /api/groups/create must have scheduled delayed background commit');
+      delayedCommit.run();
       nowMs += 200;
       const adopted = await bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient });
       assert.equal(adopted.reusedExisting, true);
       assert.equal(adopted.record.chatId, 'oc_delayed_1');
       assert.equal(createCalls, 1, 'Total createCalls must remain strictly 1');
     } finally {
-      if (delayedCommitTimer) clearTimeout(delayedCommitTimer);
       await new Promise<void>(r => daemonServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });
     }
