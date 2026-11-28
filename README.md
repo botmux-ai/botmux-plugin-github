@@ -50,15 +50,13 @@ Every `v*` tag published from `main` automatically attaches both the self-contai
 ```bash
 VERSION=0.1.0
 BASE_URL="https://github.com/botmux-ai/botmux-plugin-github/releases/download/v${VERSION}"
-curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz"
-curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz.sha512"
-
-# Verify SRI SHA-512 integrity before installing
-EXPECTED="$(tr -d '\r\n' < "botmux-ai-plugin-github-${VERSION}.tgz.sha512")"
-ACTUAL="sha512-$(openssl dgst -sha512 -binary "botmux-ai-plugin-github-${VERSION}.tgz" | openssl base64 -A)"
-test "${ACTUAL}" = "${EXPECTED}"
-
-botmux plugin install "./botmux-ai-plugin-github-${VERSION}.tgz"
+curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
+  && curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz.sha512" \
+  && EXPECTED="$(tr -d '\r\n' < "botmux-ai-plugin-github-${VERSION}.tgz.sha512")" \
+  && ACTUAL="sha512-$(openssl dgst -sha512 -binary "botmux-ai-plugin-github-${VERSION}.tgz" | openssl base64 -A)" \
+  && test -n "${EXPECTED}" \
+  && test "${ACTUAL}" = "${EXPECTED}" \
+  && botmux plugin install "./botmux-ai-plugin-github-${VERSION}.tgz"
 ```
 
 ### Quick Setup in Dashboard (`#/plugins/github`)
@@ -219,15 +217,13 @@ botmux plugin install @botmux-ai/plugin-github
 ```bash
 VERSION=0.1.0
 BASE_URL="https://github.com/botmux-ai/botmux-plugin-github/releases/download/v${VERSION}"
-curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz"
-curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz.sha512"
-
-# 校验 SRI SHA-512 完整性后再安装
-EXPECTED="$(tr -d '\r\n' < "botmux-ai-plugin-github-${VERSION}.tgz.sha512")"
-ACTUAL="sha512-$(openssl dgst -sha512 -binary "botmux-ai-plugin-github-${VERSION}.tgz" | openssl base64 -A)"
-test "${ACTUAL}" = "${EXPECTED}"
-
-botmux plugin install "./botmux-ai-plugin-github-${VERSION}.tgz"
+curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
+  && curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz.sha512" \
+  && EXPECTED="$(tr -d '\r\n' < "botmux-ai-plugin-github-${VERSION}.tgz.sha512")" \
+  && ACTUAL="sha512-$(openssl dgst -sha512 -binary "botmux-ai-plugin-github-${VERSION}.tgz" | openssl base64 -A)" \
+  && test -n "${EXPECTED}" \
+  && test "${ACTUAL}" = "${EXPECTED}" \
+  && botmux plugin install "./botmux-ai-plugin-github-${VERSION}.tgz"
 ```
 
 #### Dashboard 极简配置指引（`#/plugins/github`）

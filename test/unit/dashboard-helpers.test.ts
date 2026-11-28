@@ -11,11 +11,13 @@ import {
   createPresetRuleDraft,
   draftToRule,
   formatGhAutoDetectedText,
+  getAuthConfigSignature,
   pickDefaultCreatorBotId,
   resolveBotDisplayName,
   resolveEffectiveAuthState,
   ruleToDraft,
   shouldAutoDetectGhAuth,
+  splitLines,
   toggleReviewerBot,
   validatePrSpecInput,
   validateRepoInput,
@@ -177,5 +179,52 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
       }),
       '2026-11-28T12:30:00Z',
     );
+  });
+
+  it('[P2-1 & P2-2] losslessly round-trips creatorBotAppId inside memberBotAppIds and comma-containing branch/label names', () => {
+    const existingRule = validateRepoRule(
+      {
+        repo: 'acme/comma-repo',
+        enabled: true,
+        creatorBotAppId: 'cli_creator_1',
+        memberBotAppIds: ['cli_creator_1', 'cli_reviewer_a'],
+        kickoffBotAppId: 'cli_reviewer_a',
+        baseBranches: ['release,2026', 'main'],
+        authorAllowlist: ['alice', 'bob'],
+        authorDenylist: ['dependabot[bot]'],
+        labelAllowlist: ['priority,high', 'area: ui, ux'],
+        labelDenylist: ['wip,do-not-merge'],
+        groupNameTemplate: 'pr {{prNumber}} {{title}}',
+        setTopNotice: true,
+        postShareLinkToPr: true,
+      },
+      0,
+    );
+
+    const draft = ruleToDraft(existingRule);
+    assert.equal(draft.baseBranchesText, 'release,2026\nmain');
+    assert.equal(draft.labelAllowlistText, 'priority,high\narea: ui, ux');
+    assert.equal(draft.labelDenylistText, 'wip,do-not-merge');
+    assert.deepEqual(splitLines(draft.baseBranchesText), ['release,2026', 'main']);
+
+    // Unmodified round-trip must preserve creatorBotAppId in memberBotAppIds and every comma-containing entry
+    const roundTripped = validateRepoRule(draftToRule(draft), 0);
+    assert.deepEqual(roundTripped, existingRule);
+
+    // No-op changeCreatorBot with same creator preserves existing members
+    assert.deepEqual(changeCreatorBot(draft, 'cli_creator_1').memberBotAppIds, [
+      'cli_creator_1',
+      'cli_reviewer_a',
+    ]);
+
+    // Unchecking cli_reviewer_a keeps cli_creator_1 in memberBotAppIds and NEVER assigns creator as kickoff
+    const afterUncheck = toggleReviewerBot(draft, 'cli_reviewer_a', false);
+    assert.deepEqual(afterUncheck.memberBotAppIds, ['cli_creator_1']);
+    assert.equal(afterUncheck.kickoffBotAppId, '');
+
+    // Auth signature distinguishes auth config changes cleanly
+    const baseCfg = redactConfig(createDefaultConfig());
+    const patCfg = { ...baseCfg, github: { ...baseCfg.github, mode: 'pat' as const, hasPat: true } };
+    assert.notEqual(getAuthConfigSignature(baseCfg), getAuthConfigSignature(patCfg));
   });
 });

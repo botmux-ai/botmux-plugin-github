@@ -608,7 +608,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         treeEditExpanded,
         el => el.props['data-field'] === 'bind-working-dir',
       )[0]!;
-      assert.equal(baseBranchesInput.props.value, 'main, release');
+      assert.equal(baseBranchesInput.props.value, 'main\nrelease');
       assert.equal(authorDenyInput.props.value, 'dependabot[bot]');
       assert.equal(bindDirInput.props.value, '/srv/botmux');
 
@@ -633,6 +633,252 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       assert.equal(patField.props.value, '');
       assert.equal(proxyPassField.props.value, '');
       assert.equal(whSecretField.props.value, '');
+
+      // Scenario 5 (P2-1 & P2-2): Collapsed save losslessly preserves creatorBotAppId in memberBotAppIds
+      // AND comma-containing baseBranches / labels without corrupting them
+      const losslessSeed = await settingsMod.saveSettings(
+        { config: configApi },
+        {
+          action: 'saveConfig',
+          patch: {
+            repos: [
+              {
+                repo: 'deepcoldy/botmux',
+                enabled: true,
+                creatorBotAppId: 'cli_creator_online',
+                memberBotAppIds: ['cli_creator_online', 'cli_reviewer_a'],
+                kickoffBotAppId: 'cli_reviewer_a',
+                baseBranches: ['release,2026', 'main'],
+                labelAllowlist: ['priority,high'],
+                labelDenylist: ['wip,hold'],
+                groupNameTemplate: 'pr {{prNumber}} {{title}}',
+                setTopNotice: true,
+                postShareLinkToPr: true,
+              },
+            ],
+          },
+        },
+      );
+      assert.equal(losslessSeed.ok, true);
+      await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
+
+      const hLossless = createHarness(dashMod.default, {
+        getSettings: async () => {
+          const base = await settingsMod.getSettings({ config: configApi });
+          return { ...base, botStatus: botStatusFixture };
+        },
+        saveSettings: async (v: Record<string, unknown>) =>
+          settingsMod.saveSettings({ config: configApi }, v),
+        listBots: async () => botsFixture,
+      });
+
+      hLossless.render();
+      await hLossless.flushEffects(() =>
+        JSON.stringify(hLossless.render()).includes('deepcoldy/botmux'),
+      );
+      const treeLossless = hLossless.render();
+      const editLosslessBtn = findElements(
+        treeLossless,
+        el => el.props['data-action'] === 'edit-rule-0',
+      )[0]!;
+      (editLosslessBtn.props.onClick as () => void)();
+
+      const treeLosslessEditor = hLossless.render();
+      assert.equal(
+        findElements(treeLosslessEditor, el => el.props['data-panel'] === 'rule-advanced').length,
+        0,
+        'Advanced panel remains collapsed during save',
+      );
+      let losslessSaveDone = false;
+      const origReplace = configApi.replace;
+      configApi.replace = (v: Record<string, unknown>) => {
+        origReplace(v);
+        losslessSaveDone = true;
+      };
+      const saveLosslessBtn = findElements(
+        treeLosslessEditor,
+        el => el.props['data-action'] === 'save-rule',
+      )[0]!;
+      (saveLosslessBtn.props.onClick as () => void)();
+      await waitFor(() => losslessSaveDone);
+      configApi.replace = origReplace;
+      await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
+
+      const savedLosslessRule = (storedCfg as { repos: Array<Record<string, unknown>> }).repos[0]!;
+      assert.deepEqual(
+        savedLosslessRule.memberBotAppIds,
+        ['cli_creator_online', 'cli_reviewer_a'],
+        'Collapsed save must NOT drop creatorBotAppId from existing memberBotAppIds',
+      );
+      assert.deepEqual(
+        savedLosslessRule.baseBranches,
+        ['release,2026', 'main'],
+        'Collapsed save must NOT split comma-containing baseBranches',
+      );
+      assert.deepEqual(
+        savedLosslessRule.labelAllowlist,
+        ['priority,high'],
+        'Collapsed save must NOT split comma-containing labelAllowlist',
+      );
+      assert.deepEqual(
+        savedLosslessRule.labelDenylist,
+        ['wip,hold'],
+        'Collapsed save must NOT split comma-containing labelDenylist',
+      );
+
+      // Scenario 6 (P2-3): Saving one section preserves unsaved draft & secret inputs in the other section
+      const hDirty = createHarness(dashMod.default, {
+        getSettings: async () => {
+          const base = await settingsMod.getSettings({ config: configApi });
+          return { ...base, botStatus: botStatusFixture };
+        },
+        saveSettings: async (v: Record<string, unknown>) =>
+          settingsMod.saveSettings({ config: configApi }, v),
+        listBots: async () => botsFixture,
+      });
+
+      hDirty.render();
+      await hDirty.flushEffects(() =>
+        JSON.stringify(hDirty.render()).includes('已配置 Personal Access Token（PAT）鉴权'),
+      );
+      let tDirty = hDirty.render();
+      (findElements(tDirty, el => el.props['data-toggle'] === 'auth-switch')[0]!.props.onClick as () => void)();
+      (findElements(tDirty, el => el.props['data-toggle'] === 'global-advanced')[0]!.props.onClick as () => void)();
+      tDirty = hDirty.render();
+
+      // Fill unsaved PAT draft in Auth section AND edit Proxy URL/Password/Port in Global section
+      const unsavedPat = 'github_pat_UNSAVED_DRAFT_KEEP_ME_12345';
+      (findElements(tDirty, el => el.props['data-field'] === 'pat')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: unsavedPat },
+      });
+      (findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'http://proxy-saved.example.com:8081' },
+      });
+      (findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'saved_proxy_pass_1' },
+      });
+      (findElements(tDirty, el => el.props['data-field'] === 'service-port')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '19123' },
+      });
+      tDirty = hDirty.render();
+
+      // Save ONLY Global Advanced -> must clear global password input, but preserve unsaved PAT in Auth!
+      (findElements(tDirty, el => el.props['data-action'] === 'save-global-advanced')[0]!.props.onClick as () => void)();
+      await waitFor(
+        () => (storedCfg as { service?: { port?: number } }).service?.port === 19123,
+      );
+      await waitFor(() => {
+        const cur = hDirty.render();
+        const pp = findElements(cur, el => el.props['data-field'] === 'proxy-password')[0];
+        return pp?.props.value === '';
+      });
+      tDirty = hDirty.render();
+      assert.equal(
+        findElements(tDirty, el => el.props['data-field'] === 'pat')[0]!.props.value,
+        unsavedPat,
+        'Saving global advanced settings must NOT clear unsaved PAT draft in auth section',
+      );
+      assert.equal(
+        findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value,
+        '',
+        'Saved global section must still clear its own write-only proxy password input',
+      );
+
+      // Now enter unsaved drafts in Global section, then save Auth section -> must preserve Global drafts!
+      (findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'http://proxy-unsaved-draft.example.com:9090' },
+      });
+      (findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'unsaved_proxy_pass_2' },
+      });
+      tDirty = hDirty.render();
+
+      (findElements(tDirty, el => el.props['data-action'] === 'save-auth')[0]!.props.onClick as () => void)();
+      await waitFor(
+        () => (storedCfg as { github?: { pat?: string } }).github?.pat === unsavedPat,
+      );
+      await waitFor(() =>
+        findElements(hDirty.render(), el => el.props['data-panel'] === 'auth-switch').length === 0,
+      );
+      tDirty = hDirty.render();
+      assert.equal(
+        findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.value,
+        'http://proxy-unsaved-draft.example.com:9090',
+        'Saving auth settings must NOT clear unsaved proxy URL draft in global section',
+      );
+      assert.equal(
+        findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value,
+        'unsaved_proxy_pass_2',
+        'Saving auth settings must NOT clear unsaved proxy password draft in global section',
+      );
+
+      // Scenario 7 (P2-4): Stale in-flight auto gh-cli probe resolving AFTER saving new PAT must be discarded
+      storedCfg = {};
+      await fsp.rm(configPath, { force: true });
+      let resolveStaleProbe!: (val: unknown) => void;
+      const staleProbePromise = new Promise(r => {
+        resolveStaleProbe = r;
+      });
+      let probeStarted = false;
+
+      const hStale = createHarness(dashMod.default, {
+        getSettings: async () => {
+          const base = await settingsMod.getSettings({ config: configApi });
+          return { ...base, botStatus: botStatusFixture };
+        },
+        saveSettings: async (v: Record<string, unknown>) => {
+          if (v.action === 'testAuth') {
+            probeStarted = true;
+            return staleProbePromise;
+          }
+          return settingsMod.saveSettings({ config: configApi }, v);
+        },
+        listBots: async () => botsFixture,
+      });
+
+      hStale.render();
+      await hStale.flushEffects(() => probeStarted);
+
+      // While initial gh-cli probe is STILL in flight, switch to PAT and save
+      let tStale = hStale.render();
+      (findElements(tStale, el => el.props['data-toggle'] === 'auth-switch')[0]!.props.onClick as () => void)();
+      tStale = hStale.render();
+      (findElements(tStale, el => el.props['data-field'] === 'auth-mode')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'pat' },
+      });
+      tStale = hStale.render();
+      (findElements(tStale, el => el.props['data-field'] === 'pat')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'github_pat_NEW_AUTH_SAVED_999999' },
+      });
+      tStale = hStale.render();
+      (findElements(tStale, el => el.props['data-action'] === 'save-auth')[0]!.props.onClick as () => void)();
+      await waitFor(
+        () => (storedCfg as { github?: { mode?: string } }).github?.mode === 'pat',
+      );
+      await waitFor(() =>
+        JSON.stringify(hStale.render()).includes('已配置 Personal Access Token（PAT）鉴权'),
+      );
+
+      // Now late stale gh-cli probe finishes -> MUST be discarded!
+      resolveStaleProbe({
+        ok: true,
+        authMode: 'auto',
+        resolvedMethod: 'gh_cli',
+        apiBaseUrl: 'https://api.github.com',
+        identity: '@stale-gh-account',
+      });
+      await new Promise(r => setTimeout(r, 30));
+
+      const tAfterStale = hStale.render();
+      const afterStaleText = JSON.stringify(tAfterStale);
+      assert.ok(
+        afterStaleText.includes('已配置 Personal Access Token（PAT）鉴权'),
+        'Saved PAT auth status must remain active after stale probe finishes',
+      );
+      assert.ok(
+        !afterStaleText.includes('@stale-gh-account'),
+        'Stale in-flight gh-cli probe MUST NOT overwrite newly saved PAT auth state',
+      );
     } finally {
       if (prevPluginHome !== undefined) process.env.BOTMUX_PLUGIN_HOME = prevPluginHome;
       await fsp.rm(tmp, { recursive: true, force: true });

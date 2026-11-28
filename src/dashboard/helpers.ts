@@ -80,6 +80,23 @@ export function splitCsv(text: string): string[] {
   return out;
 }
 
+/**
+ * Splits newline-delimited list fields (branches, authors, labels) without
+ * splitting on commas, preserving valid GitHub names such as "release,2026"
+ * or "priority,high" across lossless round-trips.
+ */
+export function splitLines(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 function formatBrandLabel(brand?: string): string {
   if (!brand) return '';
   const lower = brand.toLowerCase();
@@ -220,14 +237,14 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     id: rule.id,
     repo: rule.repo,
     enabled: rule.enabled,
-    baseBranchesText: rule.baseBranches.join(', '),
+    baseBranchesText: rule.baseBranches.join('\n'),
     triggerOpened: rule.triggerOn.includes('opened'),
     triggerReady: rule.triggerOn.includes('ready_for_review'),
     ignoreDrafts: rule.ignoreDrafts,
-    authorAllowlistText: rule.authorAllowlist.join(', '),
-    authorDenylistText: rule.authorDenylist.join(', '),
-    labelAllowlistText: rule.labelAllowlist.join(', '),
-    labelDenylistText: rule.labelDenylist.join(', '),
+    authorAllowlistText: rule.authorAllowlist.join('\n'),
+    authorDenylistText: rule.authorDenylist.join('\n'),
+    labelAllowlistText: rule.labelAllowlist.join('\n'),
+    labelDenylistText: rule.labelDenylist.join('\n'),
     creatorBotAppId: rule.creatorBotAppId,
     memberBotAppIds: [...rule.memberBotAppIds],
     kickoffBotAppId: rule.kickoffBotAppId ?? '',
@@ -252,8 +269,9 @@ export function draftToRule(draft: RuleDraft): RepoRule {
   const trimmedPoll = draft.pollIntervalSecText.trim();
   const parsedPoll = trimmedPoll ? Number(trimmedPoll) : undefined;
   const creator = draft.creatorBotAppId.trim();
+  // Preserve existing valid memberBotAppIds losslessly (schema allows creatorBotAppId in memberBotAppIds)
   const members = Array.from(
-    new Set(draft.memberBotAppIds.map(id => id.trim()).filter(id => Boolean(id) && id !== creator)),
+    new Set(draft.memberBotAppIds.map(id => id.trim()).filter(Boolean)),
   );
   const kickoff = draft.kickoffBotAppId.trim();
 
@@ -261,13 +279,13 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     id: draft.id || draft.repo.trim().toLowerCase(),
     repo: draft.repo.trim(),
     enabled: draft.enabled,
-    baseBranches: splitCsv(draft.baseBranchesText),
+    baseBranches: splitLines(draft.baseBranchesText),
     triggerOn: triggers,
     ignoreDrafts: draft.ignoreDrafts,
-    authorAllowlist: splitCsv(draft.authorAllowlistText),
-    authorDenylist: splitCsv(draft.authorDenylistText),
-    labelAllowlist: splitCsv(draft.labelAllowlistText),
-    labelDenylist: splitCsv(draft.labelDenylistText),
+    authorAllowlist: splitLines(draft.authorAllowlistText),
+    authorDenylist: splitLines(draft.authorDenylistText),
+    labelAllowlist: splitLines(draft.labelAllowlistText),
+    labelDenylist: splitLines(draft.labelDenylistText),
     creatorBotAppId: creator,
     memberBotAppIds: members,
     ...(kickoff ? { kickoffBotAppId: kickoff } : {}),
@@ -286,12 +304,16 @@ export function draftToRule(draft: RuleDraft): RepoRule {
 }
 
 /**
- * Updates creatorBotAppId and prevents creator/reviewer/kickoff collisions.
+ * Updates creatorBotAppId and prevents creator/reviewer/kickoff collisions
+ * when interactively switching to a different creator bot.
  */
 export function changeCreatorBot(draft: RuleDraft, nextCreatorId: string): RuleDraft {
+  if (nextCreatorId === draft.creatorBotAppId) return draft;
   const nextMembers = draft.memberBotAppIds.filter(id => id !== nextCreatorId);
   const nextKickoff =
-    draft.kickoffBotAppId === nextCreatorId ? (nextMembers[0] ?? '') : draft.kickoffBotAppId;
+    draft.kickoffBotAppId === nextCreatorId
+      ? (nextMembers.find(id => id !== nextCreatorId) ?? '')
+      : draft.kickoffBotAppId;
   return {
     ...draft,
     creatorBotAppId: nextCreatorId,
@@ -302,8 +324,8 @@ export function changeCreatorBot(draft: RuleDraft, nextCreatorId: string): RuleD
 
 /**
  * Toggles a reviewer bot checkbox and keeps kickoffBotAppId synced:
- * - Checking the first reviewer bot automatically selects it as kickoffBotAppId.
- * - Unchecking the currently selected kickoffBotAppId falls back to the next remaining reviewer bot.
+ * - Checking the first non-creator reviewer bot automatically selects it as kickoffBotAppId.
+ * - Unchecking the currently selected kickoffBotAppId falls back to the next remaining non-creator reviewer bot.
  */
 export function toggleReviewerBot(draft: RuleDraft, botId: string, checked: boolean): RuleDraft {
   if (!botId || botId === draft.creatorBotAppId) return draft;
@@ -311,7 +333,8 @@ export function toggleReviewerBot(draft: RuleDraft, botId: string, checked: bool
     const nextMembers = draft.memberBotAppIds.includes(botId)
       ? draft.memberBotAppIds
       : [...draft.memberBotAppIds, botId];
-    const nextKickoff = draft.kickoffBotAppId || nextMembers[0] || '';
+    const nextKickoff =
+      draft.kickoffBotAppId || nextMembers.find(id => id !== draft.creatorBotAppId) || '';
     return {
       ...draft,
       memberBotAppIds: nextMembers,
@@ -320,7 +343,9 @@ export function toggleReviewerBot(draft: RuleDraft, botId: string, checked: bool
   }
   const nextMembers = draft.memberBotAppIds.filter(id => id !== botId);
   const nextKickoff =
-    draft.kickoffBotAppId === botId ? (nextMembers[0] ?? '') : draft.kickoffBotAppId;
+    draft.kickoffBotAppId === botId
+      ? (nextMembers.find(id => id !== draft.creatorBotAppId) ?? '')
+      : draft.kickoffBotAppId;
   return {
     ...draft,
     memberBotAppIds: nextMembers,
@@ -334,13 +359,13 @@ export function toggleReviewerBot(draft: RuleDraft, botId: string, checked: bool
  */
 export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   let count = 0;
-  if (splitCsv(draft.baseBranchesText).length > 0) count++;
+  if (splitLines(draft.baseBranchesText).length > 0) count++;
   if (!(draft.triggerOpened && draft.triggerReady)) count++;
   if (draft.ignoreDrafts !== true) count++;
-  if (splitCsv(draft.authorAllowlistText).length > 0) count++;
-  if (splitCsv(draft.authorDenylistText).length > 0) count++;
-  if (splitCsv(draft.labelAllowlistText).length > 0) count++;
-  if (splitCsv(draft.labelDenylistText).length > 0) count++;
+  if (splitLines(draft.authorAllowlistText).length > 0) count++;
+  if (splitLines(draft.authorDenylistText).length > 0) count++;
+  if (splitLines(draft.labelAllowlistText).length > 0) count++;
+  if (splitLines(draft.labelDenylistText).length > 0) count++;
   if (draft.chatMode !== 'group') count++;
   const groupTpl = draft.groupNameTemplate.trim();
   if (groupTpl && groupTpl !== PRESET_GROUP_NAME_TEMPLATE) count++;
@@ -446,6 +471,23 @@ export function hasFullGitHubAppConfig(cfg?: RedactedPluginConfig): boolean {
   return Boolean(
     cfg?.github.app.appId && cfg?.github.app.installationId && cfg?.github.app.hasPrivateKey,
   );
+}
+
+/**
+ * Produces a deterministic signature of the active persisted GitHub auth config
+ * so stale in-flight auth probes can be discarded if config changed mid-request.
+ */
+export function getAuthConfigSignature(cfg?: RedactedPluginConfig): string {
+  if (!cfg) return '';
+  return [
+    cfg.github.mode,
+    cfg.github.apiBaseUrl,
+    cfg.github.ghHostname ?? '',
+    cfg.github.hasPat ? '1' : '0',
+    cfg.github.app.appId,
+    cfg.github.app.installationId,
+    cfg.github.app.hasPrivateKey ? '1' : '0',
+  ].join('|');
 }
 
 export function shouldAutoDetectGhAuth(cfg?: RedactedPluginConfig): boolean {

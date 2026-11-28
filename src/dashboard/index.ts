@@ -28,6 +28,7 @@ import {
   draftToRule,
   formatDisplayTime,
   formatGhAutoDetectedText,
+  getAuthConfigSignature,
   hasFullGitHubAppConfig,
   pickDefaultCreatorBotId,
   resolveBotDisplayName,
@@ -446,49 +447,74 @@ export default function GitHubPluginDashboard(props: {
   const [authTestResult, setAuthTestResult] = useState<AuthTestResult | null>(null);
   const [openPrInput, setOpenPrInput] = useState('');
 
-  // Mutable ref-like box without React.useRef (compatible with minimal mockReact)
-  const autoProbeTracker = useMemo(() => ({ lastKey: '' }), []);
+  // Mutable ref-like boxes without React.useRef (compatible with minimal mockReact)
+  const dirtyTracker = useMemo(() => ({ auth: false, global: false }), []);
+  const authProbeState = useMemo(
+    () => ({ generation: 0, currentSig: '', lastAutoKey: '' }),
+    [],
+  );
 
-  const hydrateFromEnvelope = useCallback((env: SettingsEnvelope) => {
-    setEnvelope(env);
-    const cfg = env.config;
-    if (!cfg) return;
+  type HydrateScope = 'all' | 'auth' | 'global' | 'repos' | 'status';
 
-    const fullApp = hasFullGitHubAppConfig(cfg);
-    // Default UI auth selector to gh_cli when config is fresh auto without PAT/App
-    const uiAuthMode: GitHubAuthMode =
-      cfg.github.mode === 'auto' && !cfg.github.hasPat && !fullApp ? 'gh_cli' : cfg.github.mode;
-    setAuthMode(uiAuthMode);
-    setApiBaseUrl(cfg.github.apiBaseUrl);
-    setGhHostname(cfg.github.ghHostname ?? '');
-    setAppId(cfg.github.app.appId);
-    setInstallationId(cfg.github.app.installationId);
+  const hydrateFromEnvelope = useCallback(
+    (env: SettingsEnvelope, scope: HydrateScope = 'all') => {
+      setEnvelope(env);
+      const cfg = env.config;
+      if (!cfg) return;
 
-    setProxyUrl(cfg.proxy.url);
-    setProxyUsername(cfg.proxy.username ?? '');
-    setWebhookEnabled(cfg.webhook.enabled);
-    setWebhookPath(cfg.webhook.path);
-    setServicePort(String(cfg.service.port));
-    setPollIntervalSec(String(cfg.service.pollIntervalSec));
-    setMaxCreatesPerHour(
-      String(cfg.service.maxGroupCreatesPerRepoPerHour ?? DEFAULT_MAX_GROUP_CREATES_PER_HOUR),
-    );
-    setRules(cfg.repos);
+      authProbeState.currentSig = getAuthConfigSignature(cfg);
+      setRules(cfg.repos);
 
-    // Always clear write-only secret inputs after save/refresh
-    setPatInput('');
-    setClearPat(false);
-    setPrivateKeyInput('');
-    setClearPrivateKey(false);
-    setProxyPasswordInput('');
-    setClearProxyPassword(false);
-    setWebhookSecretInput('');
-    setClearWebhookSecret(false);
-  }, []);
+      const hydrateAuth = scope === 'auth' || (scope === 'all' && !dirtyTracker.auth);
+      if (hydrateAuth) {
+        const fullApp = hasFullGitHubAppConfig(cfg);
+        // Default UI auth selector to gh_cli when config is fresh auto without PAT/App
+        const uiAuthMode: GitHubAuthMode =
+          cfg.github.mode === 'auto' && !cfg.github.hasPat && !fullApp ? 'gh_cli' : cfg.github.mode;
+        setAuthMode(uiAuthMode);
+        setApiBaseUrl(cfg.github.apiBaseUrl);
+        setGhHostname(cfg.github.ghHostname ?? '');
+        setAppId(cfg.github.app.appId);
+        setInstallationId(cfg.github.app.installationId);
+        // Clear write-only auth secret inputs only when auth section hydrates
+        setPatInput('');
+        setClearPat(false);
+        setPrivateKeyInput('');
+        setClearPrivateKey(false);
+        dirtyTracker.auth = false;
+      }
+
+      const hydrateGlobal = scope === 'global' || (scope === 'all' && !dirtyTracker.global);
+      if (hydrateGlobal) {
+        setProxyUrl(cfg.proxy.url);
+        setProxyUsername(cfg.proxy.username ?? '');
+        setWebhookEnabled(cfg.webhook.enabled);
+        setWebhookPath(cfg.webhook.path);
+        setServicePort(String(cfg.service.port));
+        setPollIntervalSec(String(cfg.service.pollIntervalSec));
+        setMaxCreatesPerHour(
+          String(cfg.service.maxGroupCreatesPerRepoPerHour ?? DEFAULT_MAX_GROUP_CREATES_PER_HOUR),
+        );
+        // Clear write-only global secret inputs only when global section hydrates
+        setProxyPasswordInput('');
+        setClearProxyPassword(false);
+        setWebhookSecretInput('');
+        setClearWebhookSecret(false);
+        dirtyTracker.global = false;
+      }
+    },
+    [dirtyTracker, authProbeState],
+  );
 
   const runAuthProbe = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; expectedSig?: string }) => {
       const silent = opts?.silent === true;
+      const myGen = ++authProbeState.generation;
+      const expectedSig = opts?.expectedSig ?? authProbeState.currentSig;
+      const isCurrent = () =>
+        authProbeState.generation === myGen &&
+        (!expectedSig || authProbeState.currentSig === expectedSig);
+
       if (silent) {
         setProbingAuth(true);
       } else {
@@ -502,11 +528,12 @@ export default function GitHubPluginDashboard(props: {
           serviceBody: {},
           settingsAction: 'testAuth',
         });
+        if (!isCurrent()) return;
         const res = raw as unknown as AuthTestResult;
         // Guard against mock responses that do not carry auth result fields
         if (typeof res?.ok === 'boolean' && (res.resolvedMethod || res.error || res.identity)) {
           setAuthTestResult(res);
-          if (res.ok && res.resolvedMethod === 'gh_cli') {
+          if (!dirtyTracker.auth && res.ok && res.resolvedMethod === 'gh_cli') {
             setAuthMode(prev => (prev === 'auto' ? 'gh_cli' : prev));
           }
           if (!silent) {
@@ -524,108 +551,114 @@ export default function GitHubPluginDashboard(props: {
           });
         }
       } catch (err) {
+        if (!isCurrent()) return;
         if (!silent) {
           setNotice({ kind: 'err', text: `连接测试失败：${String(err)}` });
         }
       } finally {
         if (silent) {
-          setProbingAuth(false);
+          if (authProbeState.generation === myGen) {
+            setProbingAuth(false);
+          }
         } else {
           setBusy(false);
         }
       }
     },
-    [api],
+    [api, authProbeState, dirtyTracker],
   );
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [settingsRaw, botList, hostServiceStatus] = await Promise.all([
-        api.getSettings(),
-        api.listBots().catch(() => [] as BotListItem[]),
-        typeof api.getServiceStatus === 'function'
-          ? api.getServiceStatus().catch(() => undefined)
-          : Promise.resolve(undefined),
-      ]);
-      const baseEnv = (settingsRaw && typeof settingsRaw === 'object'
-        ? settingsRaw
-        : {}) as SettingsEnvelope;
+  const refresh = useCallback(
+    async (scope: HydrateScope = 'all') => {
+      setLoading(true);
+      try {
+        const [settingsRaw, botList, hostServiceStatus] = await Promise.all([
+          api.getSettings(),
+          api.listBots().catch(() => [] as BotListItem[]),
+          typeof api.getServiceStatus === 'function'
+            ? api.getServiceStatus().catch(() => undefined)
+            : Promise.resolve(undefined),
+        ]);
+        const baseEnv = (settingsRaw && typeof settingsRaw === 'object'
+          ? settingsRaw
+          : {}) as SettingsEnvelope;
 
-      if (
-        hostServiceStatus &&
-        typeof hostServiceStatus === 'object' &&
-        (hostServiceStatus as { status?: unknown }).status === 'online' &&
-        baseEnv.service
-      ) {
-        baseEnv.service.online = true;
-      }
+        if (
+          hostServiceStatus &&
+          typeof hostServiceStatus === 'object' &&
+          (hostServiceStatus as { status?: unknown }).status === 'online' &&
+          baseEnv.service
+        ) {
+          baseEnv.service.online = true;
+        }
 
-      // Probe live service directly via new-core serviceFetch/requestService
-      let live: Record<string, unknown> | null = null;
-      if (typeof api.serviceFetch === 'function') {
-        try {
-          const resp = await api.serviceFetch('/api/status', { method: 'GET' });
-          if (resp.ok) {
-            const parsed = await resp.json();
+        // Probe live service directly via new-core serviceFetch/requestService
+        let live: Record<string, unknown> | null = null;
+        if (typeof api.serviceFetch === 'function') {
+          try {
+            const resp = await api.serviceFetch('/api/status', { method: 'GET' });
+            if (resp.ok) {
+              const parsed = await resp.json();
+              if (parsed && typeof parsed === 'object') {
+                live = parsed as Record<string, unknown>;
+              }
+            }
+          } catch {
+            // Service offline; keep baseEnv
+          }
+        } else if (typeof api.requestService === 'function') {
+          try {
+            const parsed = await api.requestService({ method: 'GET', path: '/api/status' });
             if (parsed && typeof parsed === 'object') {
               live = parsed as Record<string, unknown>;
             }
+          } catch {
+            // Service offline; keep baseEnv
           }
-        } catch {
-          // Service offline; keep baseEnv
         }
-      } else if (typeof api.requestService === 'function') {
-        try {
-          const parsed = await api.requestService({ method: 'GET', path: '/api/status' });
-          if (parsed && typeof parsed === 'object') {
-            live = parsed as Record<string, unknown>;
+
+        if (live && live.ok === true && live.config) {
+          baseEnv.service = {
+            online: true,
+            mode: String(live.mode ?? baseEnv.service?.mode ?? 'dormant'),
+            port: Number(live.port ?? baseEnv.service?.port ?? DEFAULT_SERVICE_PORT),
+            configuredPort: Number(
+              live.configuredPort ?? baseEnv.service?.configuredPort ?? DEFAULT_SERVICE_PORT,
+            ),
+            portRestartRequired: Boolean(live.portRestartRequired),
+            uptimeSec: typeof live.uptimeSec === 'number' ? live.uptimeSec : undefined,
+          };
+          if (live.rateLimits) baseEnv.rateLimits = live.rateLimits as RateLimitState;
+          if (live.repos) baseEnv.repos = live.repos as Record<string, RepoRuntimeState>;
+          if (live.prGroups) baseEnv.prGroups = live.prGroups as Record<string, PrGroupRecord>;
+          if (Array.isArray(live.recentEvents)) {
+            baseEnv.recentEvents = live.recentEvents as EventLogEntry[];
           }
-        } catch {
-          // Service offline; keep baseEnv
         }
-      }
 
-      if (live && live.ok === true && live.config) {
-        baseEnv.service = {
-          online: true,
-          mode: String(live.mode ?? baseEnv.service?.mode ?? 'dormant'),
-          port: Number(live.port ?? baseEnv.service?.port ?? DEFAULT_SERVICE_PORT),
-          configuredPort: Number(
-            live.configuredPort ?? baseEnv.service?.configuredPort ?? DEFAULT_SERVICE_PORT,
-          ),
-          portRestartRequired: Boolean(live.portRestartRequired),
-          uptimeSec: typeof live.uptimeSec === 'number' ? live.uptimeSec : undefined,
-        };
-        if (live.rateLimits) baseEnv.rateLimits = live.rateLimits as RateLimitState;
-        if (live.repos) baseEnv.repos = live.repos as Record<string, RepoRuntimeState>;
-        if (live.prGroups) baseEnv.prGroups = live.prGroups as Record<string, PrGroupRecord>;
-        if (Array.isArray(live.recentEvents)) {
-          baseEnv.recentEvents = live.recentEvents as EventLogEntry[];
+        hydrateFromEnvelope(baseEnv, scope);
+        setBots(Array.isArray(botList) ? botList : []);
+
+        // Auto-detect local gh auth token once per auth config signature when gh_cli is the default path
+        const cfg = baseEnv.config;
+        if (cfg && (scope === 'all' || scope === 'auth') && shouldAutoDetectGhAuth(cfg)) {
+          const probeSig = getAuthConfigSignature(cfg);
+          if (authProbeState.lastAutoKey !== probeSig) {
+            authProbeState.lastAutoKey = probeSig;
+            void runAuthProbe({ silent: true, expectedSig: probeSig });
+          }
         }
+      } catch (err) {
+        setNotice({ kind: 'err', text: `加载 GitHub 插件配置失败：${String(err)}` });
+      } finally {
+        setLoading(false);
       }
-
-      hydrateFromEnvelope(baseEnv);
-      setBots(Array.isArray(botList) ? botList : []);
-
-      // Auto-detect local gh auth token once per auth config signature when gh_cli is the default path
-      const cfg = baseEnv.config;
-      if (cfg && shouldAutoDetectGhAuth(cfg)) {
-        const probeKey = `${cfg.github.mode}|${cfg.github.apiBaseUrl}|${cfg.github.ghHostname ?? ''}|${cfg.github.hasPat}|${hasFullGitHubAppConfig(cfg)}`;
-        if (autoProbeTracker.lastKey !== probeKey) {
-          autoProbeTracker.lastKey = probeKey;
-          void runAuthProbe({ silent: true });
-        }
-      }
-    } catch (err) {
-      setNotice({ kind: 'err', text: `加载 GitHub 插件配置失败：${String(err)}` });
-    } finally {
-      setLoading(false);
-    }
-  }, [api, hydrateFromEnvelope, runAuthProbe, autoProbeTracker]);
+    },
+    [api, hydrateFromEnvelope, runAuthProbe, authProbeState],
+  );
 
   useEffect(() => {
-    void refresh();
+    void refresh('all');
   }, [refresh]);
 
   const botOptions = useMemo(
@@ -634,7 +667,11 @@ export default function GitHubPluginDashboard(props: {
   );
 
   const persistPatch = useCallback(
-    async (patch: Record<string, unknown>, successText: string) => {
+    async (
+      patch: Record<string, unknown>,
+      successText: string,
+      refreshScope: HydrateScope = 'status',
+    ) => {
       setBusy(true);
       setNotice(null);
       try {
@@ -652,7 +689,7 @@ export default function GitHubPluginDashboard(props: {
             ? `${successText}（已更改端口，请重启服务生效）`
             : successText,
         });
-        await refresh();
+        await refresh(refreshScope);
         return true;
       } catch (err) {
         setNotice({ kind: 'err', text: `保存失败：${String(err)}` });
@@ -682,14 +719,17 @@ export default function GitHubPluginDashboard(props: {
         },
       },
     };
-    const prevProbeKey = autoProbeTracker.lastKey;
-    autoProbeTracker.lastKey = '';
+    // Invalidate any in-flight auth probe immediately so stale responses cannot overwrite the saved auth state
+    authProbeState.generation++;
+    const prevAutoKey = authProbeState.lastAutoKey;
+    authProbeState.lastAutoKey = '';
+    setProbingAuth(false);
     setAuthTestResult(null);
-    const ok = await persistPatch(patch, '已保存 GitHub 鉴权设置。');
+    const ok = await persistPatch(patch, '已保存 GitHub 鉴权设置。', 'auth');
     if (ok) {
       setShowAuthSwitch(false);
     } else {
-      autoProbeTracker.lastKey = prevProbeKey;
+      authProbeState.lastAutoKey = prevAutoKey;
     }
   }, [
     authMode,
@@ -702,7 +742,7 @@ export default function GitHubPluginDashboard(props: {
     clearPrivateKey,
     privateKeyInput,
     persistPatch,
-    autoProbeTracker,
+    authProbeState,
   ]);
 
   const handleSaveGlobalAdvanced = useCallback(async () => {
@@ -735,7 +775,7 @@ export default function GitHubPluginDashboard(props: {
             : Number(maxCreatesPerHour),
       },
     };
-    await persistPatch(patch, '已保存高级设置。');
+    await persistPatch(patch, '已保存高级设置。', 'global');
   }, [
     proxyUrl,
     proxyUsername,
@@ -792,7 +832,7 @@ export default function GitHubPluginDashboard(props: {
       repos: nextRules,
     };
 
-    const ok = await persistPatch(patch, `已保存仓库规则：${rule.repo}`);
+    const ok = await persistPatch(patch, `已保存仓库规则：${rule.repo}`, 'repos');
     if (ok) {
       setRuleDraft(null);
       setEditingIndex(null);
@@ -805,7 +845,7 @@ export default function GitHubPluginDashboard(props: {
       const target = rules[index];
       if (!target) return;
       const nextRules = rules.filter((_, i) => i !== index);
-      await persistPatch({ repos: nextRules }, `已删除仓库规则：${target.repo}`);
+      await persistPatch({ repos: nextRules }, `已删除仓库规则：${target.repo}`, 'repos');
     },
     [rules, persistPatch],
   );
@@ -818,6 +858,7 @@ export default function GitHubPluginDashboard(props: {
       await persistPatch(
         { repos: nextRules },
         `${target.enabled ? '已停用' : '已启用'}仓库监控：${target.repo}`,
+        'repos',
       );
     },
     [rules, persistPatch],
@@ -839,14 +880,14 @@ export default function GitHubPluginDashboard(props: {
           setNotice({ kind: 'err', text: String(res.error ?? '同步失败') });
         } else if (res.accepted) {
           setNotice({ kind: 'ok', text: '已触发后台立即同步。' });
-          setTimeout(() => void refresh(), 1200);
+          setTimeout(() => void refresh('status'), 1200);
         } else {
           const count = Array.isArray(res.actions) ? res.actions.length : 0;
           setNotice({
             kind: 'ok',
             text: `${dryRun ? '模拟同步' : '同步'}完成（${count} 条动作）。`,
           });
-          await refresh();
+          await refresh('status');
         }
       } catch (err) {
         setNotice({ kind: 'err', text: `同步失败：${String(err)}` });
@@ -881,7 +922,7 @@ export default function GitHubPluginDashboard(props: {
             kind: 'ok',
             text: `${parsed.repo}#${parsed.prNumber}：${String(res.action ?? 'ok')}${res.chatId ? `（群 ID: ${String(res.chatId)}）` : ''}`,
           });
-          await refresh();
+          await refresh('status');
         }
       } catch (err) {
         setNotice({ kind: 'err', text: `补建评审群失败：${String(err)}` });
@@ -907,7 +948,7 @@ export default function GitHubPluginDashboard(props: {
         await fn();
         const opText = op === 'start' ? '启动' : op === 'stop' ? '停止' : '重启';
         setNotice({ kind: 'ok', text: `已发送服务${opText}指令。` });
-        await refresh();
+        await refresh('status');
       } catch (err) {
         setNotice({ kind: 'err', text: `服务操作失败：${String(err)}` });
       } finally {
@@ -1194,14 +1235,14 @@ export default function GitHubPluginDashboard(props: {
                   value: ruleDraft.memberBotAppIds.join(', '),
                   placeholder: '可选，多个用逗号分隔（cli_...）',
                   onChange: (e: { target: { value: string } }) => {
-                    const nextMembers = splitCsv(e.target.value).filter(
-                      id => id !== ruleDraft.creatorBotAppId,
-                    );
+                    const nextMembers = splitCsv(e.target.value);
                     setRuleDraft({
                       ...ruleDraft,
                       memberBotAppIds: nextMembers,
                       kickoffBotAppId:
-                        ruleDraft.kickoffBotAppId || nextMembers[0] || '',
+                        ruleDraft.kickoffBotAppId ||
+                        nextMembers.find(id => id !== ruleDraft.creatorBotAppId) ||
+                        '',
                     });
                   },
                 }),
@@ -1301,12 +1342,13 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   null,
-                  h('label', { style: STYLES.label }, '目标分支（留空 = 所有分支）'),
-                  h('input', {
-                    style: STYLES.input,
+                  h('label', { style: STYLES.label }, '目标分支（每行一个，留空 = 所有分支）'),
+                  h('textarea', {
+                    style: { ...STYLES.input, minHeight: '52px' },
+                    rows: 2,
                     'data-field': 'base-branches',
                     value: ruleDraft.baseBranchesText,
-                    placeholder: '如 main, release（留空表示所有分支）',
+                    placeholder: '每行一个分支名，如：\nmain\nrelease',
                     onChange: (e: { target: { value: string } }) =>
                       setRuleDraft({ ...ruleDraft, baseBranchesText: e.target.value }),
                   }),
@@ -1331,12 +1373,13 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   null,
-                  h('label', { style: STYLES.label }, '作者白名单（逗号分隔）'),
-                  h('input', {
-                    style: STYLES.input,
+                  h('label', { style: STYLES.label }, '作者白名单（每行一个）'),
+                  h('textarea', {
+                    style: { ...STYLES.input, minHeight: '52px' },
+                    rows: 2,
                     'data-field': 'author-allowlist',
                     value: ruleDraft.authorAllowlistText,
-                    placeholder: '留空不限制',
+                    placeholder: '留空不限制，每行一个 GitHub 账号',
                     onChange: (e: { target: { value: string } }) =>
                       setRuleDraft({ ...ruleDraft, authorAllowlistText: e.target.value }),
                   }),
@@ -1344,12 +1387,13 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   null,
-                  h('label', { style: STYLES.label }, '作者黑名单（逗号分隔）'),
-                  h('input', {
-                    style: STYLES.input,
+                  h('label', { style: STYLES.label }, '作者黑名单（每行一个）'),
+                  h('textarea', {
+                    style: { ...STYLES.input, minHeight: '52px' },
+                    rows: 2,
                     'data-field': 'author-denylist',
                     value: ruleDraft.authorDenylistText,
-                    placeholder: '例如 dependabot[bot]',
+                    placeholder: '例如每行一个：\ndependabot[bot]',
                     onChange: (e: { target: { value: string } }) =>
                       setRuleDraft({ ...ruleDraft, authorDenylistText: e.target.value }),
                   }),
@@ -1357,12 +1401,13 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   null,
-                  h('label', { style: STYLES.label }, '标签白名单（逗号分隔）'),
-                  h('input', {
-                    style: STYLES.input,
+                  h('label', { style: STYLES.label }, '标签白名单（每行一个）'),
+                  h('textarea', {
+                    style: { ...STYLES.input, minHeight: '52px' },
+                    rows: 2,
                     'data-field': 'label-allowlist',
                     value: ruleDraft.labelAllowlistText,
-                    placeholder: '留空不限制',
+                    placeholder: '留空不限制，每行一个标签名',
                     onChange: (e: { target: { value: string } }) =>
                       setRuleDraft({ ...ruleDraft, labelAllowlistText: e.target.value }),
                   }),
@@ -1370,12 +1415,13 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   null,
-                  h('label', { style: STYLES.label }, '标签黑名单（逗号分隔）'),
-                  h('input', {
-                    style: STYLES.input,
+                  h('label', { style: STYLES.label }, '标签黑名单（每行一个）'),
+                  h('textarea', {
+                    style: { ...STYLES.input, minHeight: '52px' },
+                    rows: 2,
                     'data-field': 'label-denylist',
                     value: ruleDraft.labelDenylistText,
-                    placeholder: '例如 wip',
+                    placeholder: '例如每行一个：\nwip',
                     onChange: (e: { target: { value: string } }) =>
                       setRuleDraft({ ...ruleDraft, labelDenylistText: e.target.value }),
                   }),
@@ -1746,8 +1792,10 @@ export default function GitHubPluginDashboard(props: {
                       style: STYLES.input,
                       'data-field': 'auth-mode',
                       value: authMode,
-                      onChange: (e: { target: { value: string } }) =>
-                        setAuthMode(e.target.value as GitHubAuthMode),
+                      onChange: (e: { target: { value: string } }) => {
+                        dirtyTracker.auth = true;
+                        setAuthMode(e.target.value as GitHubAuthMode);
+                      },
                     },
                     h('option', { value: 'gh_cli' }, '本机 gh CLI 登录态（默认免配推荐）'),
                     h('option', { value: 'pat' }, 'Personal Access Token (Fine-grained / Classic)'),
@@ -1764,7 +1812,10 @@ export default function GitHubPluginDashboard(props: {
                     'data-field': 'api-base-url',
                     value: apiBaseUrl,
                     placeholder: DEFAULT_GITHUB_API_BASE_URL,
-                    onChange: (e: { target: { value: string } }) => setApiBaseUrl(e.target.value),
+                    onChange: (e: { target: { value: string } }) => {
+                      dirtyTracker.auth = true;
+                      setApiBaseUrl(e.target.value);
+                    },
                   }),
                 ),
               ),
@@ -1780,7 +1831,10 @@ export default function GitHubPluginDashboard(props: {
                       'data-field': 'gh-hostname',
                       value: ghHostname,
                       placeholder: 'github.com',
-                      onChange: (e: { target: { value: string } }) => setGhHostname(e.target.value),
+                      onChange: (e: { target: { value: string } }) => {
+                        dirtyTracker.auth = true;
+                        setGhHostname(e.target.value);
+                      },
                     }),
                   )
                 : null,
@@ -1808,6 +1862,7 @@ export default function GitHubPluginDashboard(props: {
                         ? '已保存，留空保持不变'
                         : 'github_pat_... 或 ghp_...',
                       onChange: (e: { target: { value: string } }) => {
+                        dirtyTracker.auth = true;
                         setPatInput(e.target.value);
                         if (e.target.value) setClearPat(false);
                       },
@@ -1826,8 +1881,10 @@ export default function GitHubPluginDashboard(props: {
                           h('input', {
                             type: 'checkbox',
                             checked: clearPat,
-                            onChange: (e: { target: { checked: boolean } }) =>
-                              setClearPat(e.target.checked),
+                            onChange: (e: { target: { checked: boolean } }) => {
+                              dirtyTracker.auth = true;
+                              setClearPat(e.target.checked);
+                            },
                           }),
                           '清除已保存的 PAT',
                         )
@@ -1852,7 +1909,10 @@ export default function GitHubPluginDashboard(props: {
                           'data-field': 'app-id',
                           value: appId,
                           placeholder: '例如 123456',
-                          onChange: (e: { target: { value: string } }) => setAppId(e.target.value),
+                          onChange: (e: { target: { value: string } }) => {
+                            dirtyTracker.auth = true;
+                            setAppId(e.target.value);
+                          },
                         }),
                       ),
                       h(
@@ -1864,8 +1924,10 @@ export default function GitHubPluginDashboard(props: {
                           'data-field': 'installation-id',
                           value: installationId,
                           placeholder: '例如 98765432',
-                          onChange: (e: { target: { value: string } }) =>
-                            setInstallationId(e.target.value),
+                          onChange: (e: { target: { value: string } }) => {
+                            dirtyTracker.auth = true;
+                            setInstallationId(e.target.value);
+                          },
                         }),
                       ),
                     ),
@@ -1888,6 +1950,7 @@ export default function GitHubPluginDashboard(props: {
                           ? '已保存 RSA 私钥，留空保持不变'
                           : '-----BEGIN PRIVATE KEY-----',
                         onChange: (e: { target: { value: string } }) => {
+                          dirtyTracker.auth = true;
                           setPrivateKeyInput(e.target.value);
                           if (e.target.value) setClearPrivateKey(false);
                         },
@@ -1906,8 +1969,10 @@ export default function GitHubPluginDashboard(props: {
                             h('input', {
                               type: 'checkbox',
                               checked: clearPrivateKey,
-                              onChange: (e: { target: { checked: boolean } }) =>
-                                setClearPrivateKey(e.target.checked),
+                              onChange: (e: { target: { checked: boolean } }) => {
+                                dirtyTracker.auth = true;
+                                setClearPrivateKey(e.target.checked);
+                              },
                             }),
                             '清除已保存的私钥',
                           )
@@ -2165,7 +2230,10 @@ export default function GitHubPluginDashboard(props: {
                   'data-field': 'proxy-url',
                   value: proxyUrl,
                   placeholder: 'http://proxy.example.com:8080（留空直连）',
-                  onChange: (e: { target: { value: string } }) => setProxyUrl(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setProxyUrl(e.target.value);
+                  },
                 }),
               ),
               h(
@@ -2177,7 +2245,10 @@ export default function GitHubPluginDashboard(props: {
                   'data-field': 'proxy-username',
                   value: proxyUsername,
                   placeholder: '可选',
-                  onChange: (e: { target: { value: string } }) => setProxyUsername(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setProxyUsername(e.target.value);
+                  },
                 }),
               ),
               h(
@@ -2199,6 +2270,7 @@ export default function GitHubPluginDashboard(props: {
                   value: proxyPasswordInput,
                   placeholder: cfg?.proxy.hasPassword ? '已保存，留空保持不变' : '可选',
                   onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
                     setProxyPasswordInput(e.target.value);
                     if (e.target.value) setClearProxyPassword(false);
                   },
@@ -2217,8 +2289,10 @@ export default function GitHubPluginDashboard(props: {
                       h('input', {
                         type: 'checkbox',
                         checked: clearProxyPassword,
-                        onChange: (e: { target: { checked: boolean } }) =>
-                          setClearProxyPassword(e.target.checked),
+                        onChange: (e: { target: { checked: boolean } }) => {
+                          dirtyTracker.global = true;
+                          setClearProxyPassword(e.target.checked);
+                        },
                       }),
                       '清除已保存的代理密码',
                     )
@@ -2243,8 +2317,10 @@ export default function GitHubPluginDashboard(props: {
                     type: 'checkbox',
                     'data-field': 'webhook-enabled',
                     checked: webhookEnabled,
-                    onChange: (e: { target: { checked: boolean } }) =>
-                      setWebhookEnabled(e.target.checked),
+                    onChange: (e: { target: { checked: boolean } }) => {
+                      dirtyTracker.global = true;
+                      setWebhookEnabled(e.target.checked);
+                    },
                   }),
                   `开启 127.0.0.1:${servicePort}${webhookPath}`,
                 ),
@@ -2258,7 +2334,10 @@ export default function GitHubPluginDashboard(props: {
                   'data-field': 'webhook-path',
                   value: webhookPath,
                   placeholder: DEFAULT_WEBHOOK_PATH,
-                  onChange: (e: { target: { value: string } }) => setWebhookPath(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setWebhookPath(e.target.value);
+                  },
                 }),
               ),
               h(
@@ -2282,6 +2361,7 @@ export default function GitHubPluginDashboard(props: {
                     ? '已保存，留空保持不变'
                     : '至少 32 字节高熵密钥',
                   onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
                     setWebhookSecretInput(e.target.value);
                     if (e.target.value) setClearWebhookSecret(false);
                   },
@@ -2300,8 +2380,10 @@ export default function GitHubPluginDashboard(props: {
                       h('input', {
                         type: 'checkbox',
                         checked: clearWebhookSecret,
-                        onChange: (e: { target: { checked: boolean } }) =>
-                          setClearWebhookSecret(e.target.checked),
+                        onChange: (e: { target: { checked: boolean } }) => {
+                          dirtyTracker.global = true;
+                          setClearWebhookSecret(e.target.checked);
+                        },
                       }),
                       '清除已保存的 Webhook Secret',
                     )
@@ -2316,7 +2398,10 @@ export default function GitHubPluginDashboard(props: {
                   type: 'number',
                   'data-field': 'service-port',
                   value: servicePort,
-                  onChange: (e: { target: { value: string } }) => setServicePort(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setServicePort(e.target.value);
+                  },
                 }),
               ),
               h(
@@ -2328,8 +2413,10 @@ export default function GitHubPluginDashboard(props: {
                   type: 'number',
                   'data-field': 'poll-interval-sec',
                   value: pollIntervalSec,
-                  onChange: (e: { target: { value: string } }) =>
-                    setPollIntervalSec(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setPollIntervalSec(e.target.value);
+                  },
                 }),
               ),
               h(
@@ -2341,8 +2428,10 @@ export default function GitHubPluginDashboard(props: {
                   type: 'number',
                   'data-field': 'max-creates-per-hour',
                   value: maxCreatesPerHour,
-                  onChange: (e: { target: { value: string } }) =>
-                    setMaxCreatesPerHour(e.target.value),
+                  onChange: (e: { target: { value: string } }) => {
+                    dirtyTracker.global = true;
+                    setMaxCreatesPerHour(e.target.value);
+                  },
                 }),
               ),
             ),

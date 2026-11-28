@@ -155,8 +155,9 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
     const workflowPath = join(rootDir, '.github', 'workflows', 'publish.yml');
     const yml = await fsp.readFile(workflowPath, 'utf8');
 
-    // Trigger strictly on v* tags
+    // Trigger strictly on v* tags with least-privilege top-level permissions
     assert.match(yml, /tags:\s*\n\s*-\s*['"]v\*['"]/);
+    assert.match(yml, /^permissions:\s*\{\}/m);
 
     // Split into two independent top-level jobs
     const releaseStart = yml.indexOf('\n  release-github:');
@@ -174,8 +175,10 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
 
     // release-github invariants
     assert.match(releaseSection, /permissions:\s*\n\s+contents:\s*write/);
+    assert.ok(releaseSection.includes('fetch-depth: 0'));
     assert.ok(releaseSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main'));
     assert.ok(releaseSection.includes("require('./package.json').version"));
+    assert.ok(releaseSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"'));
     assert.ok(releaseSection.includes('npm ci --no-audit --no-fund'));
     assert.ok(releaseSection.includes('npm test'));
     assert.ok(releaseSection.includes('npm pack'));
@@ -183,17 +186,34 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
     assert.ok(releaseSection.includes('package/dist/'));
     assert.ok(releaseSection.includes('createHash("sha512")'));
     assert.ok(releaseSection.includes('.sha512'));
+    assert.ok(releaseSection.includes('GH_TOKEN: ${{ github.token }}'));
+    assert.ok(releaseSection.includes('gh release view "${GITHUB_REF_NAME}"'));
     assert.ok(releaseSection.includes('gh release create "${GITHUB_REF_NAME}"'));
-    assert.ok(releaseSection.includes('gh release upload "${GITHUB_REF_NAME}"'));
+    assert.ok(releaseSection.includes('--verify-tag'));
     assert.ok(releaseSection.includes('--generate-notes'));
+    assert.ok(releaseSection.includes('gh release upload "${GITHUB_REF_NAME}"'));
+    assert.ok(releaseSection.includes('--clobber'));
 
     // publish-npm invariants (OIDC Trusted Publishing + npm@^11.5.1 upgrade)
     assert.match(npmSection, /permissions:\s*\n\s+contents:\s*read\s*\n\s+id-token:\s*write/);
+    assert.ok(npmSection.includes('fetch-depth: 0'));
     assert.ok(npmSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main'));
     assert.ok(npmSection.includes("require('./package.json').version"));
+    assert.ok(npmSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"'));
     assert.ok(npmSection.includes('npm install -g npm@^11.5.1'));
     assert.ok(npmSection.includes('npm ci --no-audit --no-fund'));
     assert.ok(npmSection.includes('npm test'));
     assert.ok(npmSection.includes('npm publish --access public --provenance'));
+
+    // README GitHub Release install snippets (EN & ZH) must fail-closed before botmux plugin install
+    const readme = await fsp.readFile(join(rootDir, 'README.md'), 'utf8');
+    const gatedMatches = readme.match(
+      /test -n "\$\{EXPECTED\}" \\\n\s+&& test "\$\{ACTUAL\}" = "\$\{EXPECTED\}" \\\n\s+&& botmux plugin install "\.\/botmux-ai-plugin-github-\$\{VERSION\}\.tgz"/g,
+    );
+    assert.equal(
+      gatedMatches?.length,
+      2,
+      'Both English and Chinese README install snippets must fail-closed gate install with && after SRI verification',
+    );
   });
 });
