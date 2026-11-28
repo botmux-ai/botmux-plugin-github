@@ -94,6 +94,15 @@ function signWebhook(body: Buffer, secret = WH_SECRET): string {
   return `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
 }
 
+async function waitFor(pred: () => Promise<boolean> | boolean, timeoutMs = 4000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await pred()) return;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
 describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)', () => {
   it('[R3-1 P1] saveSettings fails closed without overwriting when existing repo rules have wrong-typed boolean/array/enum fields', async () => {
     const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-r3-p1-cfg-'));
@@ -415,8 +424,8 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       stdio: 'ignore',
     });
     assert.ok(unrelatedChild.pid && unrelatedChild.pid > 1);
-    // Wait briefly so child is running and has its own /proc/<pid>/stat entry
-    await new Promise(r => setTimeout(r, 80));
+    // Wait deterministically until the child process identity is readable
+    await waitFor(() => Boolean(readDurableProcessIdentity(unrelatedChild.pid!)));
 
     try {
       const childIdentity = readDurableProcessIdentity(unrelatedChild.pid);
@@ -608,7 +617,14 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       // Release blocker -> pre-disable queued webhook MUST abort due to per-repo epoch change!
       releaseBlocker();
       await blockerDone;
-      await new Promise(r => setTimeout(r, 80));
+      await waitFor(() => {
+        const stats = svc.watcher.getQueueStats();
+        return (
+          stats.active === 0 &&
+          stats.pending === 0 &&
+          svc.watcher.deliveryDedup.inFlightSize() === 0
+        );
+      });
 
       const st = await stateStore.load();
       assert.equal(closeMessagesSent, 0, 'Pre-disable queued webhook MUST NOT run after disable -> re-enable');
