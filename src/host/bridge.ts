@@ -16,7 +16,12 @@ import {
   buildKickoffPrompt,
   makeCanonicalPrGroupPrefix,
   renderSafeGroupName,
+  truncateUtf8Bytes,
 } from '../security/sanitize.ts';
+import {
+  buildStrictPrefixRegex,
+  deriveGroupPrefixTemplateFromGroupNameTemplate,
+} from '../config/prefix.ts';
 import type { StateStore } from '../state/store.ts';
 import { makePrKey } from '../state/store.ts';
 import type { GitHubClient } from '../github/client.ts';
@@ -32,7 +37,7 @@ import {
 } from './discovery.ts';
 import { LarkOpenApiClient, normalizeTrustedLarkShareLink } from './lark.ts';
 
-const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
+export const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/;
 export const DEFAULT_UNKNOWN_OUTCOME_SETTLE_MS = 120_000;
@@ -69,11 +74,33 @@ export interface GroupOrchestrationResult {
   warnings: string[];
 }
 
-interface DaemonGroupItem {
+export interface DaemonGroupItem {
   chatId: string;
   name?: string;
   description?: string;
   chatStatus?: string;
+}
+
+export interface GroupNameMatchOptions {
+  existingGroupPrefixTemplate?: string;
+  groupNameTemplate?: string;
+}
+
+export interface SendFollowUpUpdateOptions {
+  creatorLarkAppId: string;
+  chatId: string;
+  dedupSeed: string;
+  content: string;
+  kickoffBotAppId?: string;
+  repo?: string;
+  prNumber?: number;
+}
+
+export interface SendFollowUpUpdateResult {
+  messageId: string;
+  replayed: boolean;
+  mentionedOpenId?: string;
+  warning?: string;
 }
 
 interface DaemonCreateGroupResponse {
@@ -174,6 +201,55 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function prependPrefixWithinUtf8Limit(
+  prefix: string,
+  content: string,
+  maxBytes: number,
+): string {
+  if (!prefix) {
+    return content;
+  }
+  const combined = `${prefix}${content}`;
+  if (Buffer.byteLength(combined, 'utf8') <= maxBytes) {
+    return combined;
+  }
+
+  const allowedContentBytes = Math.max(0, maxBytes - Buffer.byteLength(prefix, 'utf8'));
+  const xmlStart = content.indexOf('<untrusted_pr_metadata');
+  const xmlCloseTag = '</untrusted_pr_metadata>';
+  if (xmlStart >= 0 && content.endsWith(xmlCloseTag)) {
+    const bodyOpenIdx = content.indexOf('<body>', xmlStart);
+    const bodyCloseIdx = bodyOpenIdx >= 0 ? content.indexOf('</body>', bodyOpenIdx) : -1;
+    if (bodyOpenIdx >= 0 && bodyCloseIdx > bodyOpenIdx) {
+      const beforeBody = content.slice(0, bodyOpenIdx + '<body>'.length);
+      const bodyText = content.slice(bodyOpenIdx + '<body>'.length, bodyCloseIdx);
+      const afterBody = content.slice(bodyCloseIdx);
+      const frameBytes = Buffer.byteLength(beforeBody, 'utf8') + Buffer.byteLength(afterBody, 'utf8');
+      if (frameBytes <= allowedContentBytes) {
+        let trimmedBody = truncateUtf8Bytes(bodyText, allowedContentBytes - frameBytes);
+        // Never slice an XML character entity (e.g. &lt;) mid-sequence
+        trimmedBody = trimmedBody.replace(/&[a-zA-Z0-9#]*$/, '');
+        return `${prefix}${beforeBody}${trimmedBody}${afterBody}`;
+      }
+      // Even empty body exceeded budget: trim the pre-XML header while preserving the full XML envelope
+      const xmlWithEmptyBody = `${content.slice(xmlStart, bodyOpenIdx + '<body>'.length)}${afterBody}`;
+      const preXml = content.slice(0, xmlStart);
+      const sep = '\n\n';
+      const xmlAndSepBytes =
+        Buffer.byteLength(xmlWithEmptyBody, 'utf8') + Buffer.byteLength(sep, 'utf8');
+      if (xmlAndSepBytes <= allowedContentBytes) {
+        const trimmedHeader = truncateUtf8Bytes(
+          preXml.trimEnd(),
+          allowedContentBytes - xmlAndSepBytes,
+        );
+        return `${prefix}${trimmedHeader}${sep}${xmlWithEmptyBody}`;
+      }
+    }
+  }
+
+  return `${prefix}${truncateUtf8Bytes(content, allowedContentBytes)}`;
+}
+
 /**
  * Returns true iff a PR group record has completed every required orchestration
  * step for `rule` (chat created, kickoff verified when present, top notice pinned
@@ -188,6 +264,11 @@ export function isPrGroupComplete(
   }
   if (record.createAttempt?.outcomeUnknown) {
     return false;
+  }
+  // Adopted pre-existing review groups already completed historical setup outside
+  // the plugin and may not have a plugin-recorded kickoffMessageId.
+  if (record.adopted === true) {
+    return record.kickoffVerified === true && record.topNoticeSet === true;
   }
   if ((rule.kickoffBotAppId || rule.setTopNotice) && !record.kickoffMessageId) {
     return false;
@@ -206,21 +287,27 @@ export function isPrGroupComplete(
 
 /**
  * Checks whether an existing Feishu group name matches the exact expected group
- * name or starts with the trusted canonical prefix `[owner/repo#N]`,
- * `PR #N owner/repo`, or the bounded hashed canonical prefix for long owner/repo
- * names. Strictly anchored to the start so untrusted PR titles mentioning other
- * PR numbers (e.g. "see owner/repo#51") can NEVER hijack deduplication!
+ * name or starts with a trusted PR prefix:
+ * - Canonical `[owner/repo#N]` or bounded hashed canonical prefix
+ * - `PR #N owner/repo` (with boundary delimiter)
+ * - Optional `existingGroupPrefixTemplate` (rendered with `prNumber`/`repo`,
+ *   strictly start-anchored with delimiter boundary `(?=$|[\s\-:：])`)
+ * - Optional start-anchored prefix derived from `groupNameTemplate` when it starts
+ *   with a fixed prefix + `{{prNumber}}` followed by a delimiter
+ * Strictly anchored to the start so untrusted PR titles mentioning other PR numbers
+ * (e.g. "see owner/repo#51" or "see pr 51") can NEVER hijack deduplication!
  */
 export function groupNameMatchesPr(
   existingName: string | undefined,
   expectedGroupName: string,
   repo: string,
   prNumber: number,
+  opts?: GroupNameMatchOptions,
 ): boolean {
   if (!existingName) return false;
   const normExisting = existingName.trim();
   const normExpected = expectedGroupName.trim();
-  if (normExisting === normExpected) return true;
+  if (normExpected && normExisting === normExpected) return true;
 
   const repoEsc = escapeRegExp(repo);
   // Closing ']' is already an unambiguous delimiter, so no extra trailing whitespace lookahead needed.
@@ -232,8 +319,24 @@ export function groupNameMatchesPr(
   const bracketPrefixRe = new RegExp(`^\\[${repoEsc}#${prNumber}\\]`, 'i');
   if (bracketPrefixRe.test(normExisting)) return true;
 
-  const prPrefixRe = new RegExp(`^PR\\s*#${prNumber}\\s+${repoEsc}(?=$|[\\s\\-:])`, 'i');
-  return prPrefixRe.test(normExisting);
+  // Exclude `-` from boundary after repo slug because `-` is a valid GitHub repo character
+  // (prevents `PR #1 acme/botmux` from matching `PR #1 acme/botmux-plugin-github`).
+  const prPrefixRe = new RegExp(`^PR\\s*#${prNumber}\\s+${repoEsc}(?=$|[\\s:：])`, 'i');
+  if (prPrefixRe.test(normExisting)) return true;
+
+  const explicitPrefix = opts?.existingGroupPrefixTemplate?.trim() ?? '';
+  const effectiveCustomTemplate = explicitPrefix
+    ? explicitPrefix
+    : deriveGroupPrefixTemplateFromGroupNameTemplate(opts?.groupNameTemplate);
+
+  if (effectiveCustomTemplate) {
+    const re = buildStrictPrefixRegex(effectiveCustomTemplate, repo, prNumber);
+    if (re && re.test(normExisting)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -979,11 +1082,17 @@ export class HostBridge {
       }
       const listed = await this.listCreatorGroups(rule.creatorBotAppId);
       if (listed) {
-        const matched = listed.groups.find(
+        const matchOpts: GroupNameMatchOptions = {
+          existingGroupPrefixTemplate: rule.existingGroupPrefixTemplate,
+          groupNameTemplate: rule.groupNameTemplate,
+        };
+        const matches = listed.groups.filter(
           g =>
             !chatIdsBoundToOtherPrs.has(g.chatId) &&
-            groupNameMatchesPr(g.name, groupName, rule.repo, pr.number),
+            groupNameMatchesPr(g.name, groupName, rule.repo, pr.number, matchOpts),
         );
+        const matched =
+          matches.find(g => g.name?.trim() === groupName.trim()) ?? matches[0];
         if (matched && CHAT_ID_RE.test(matched.chatId)) {
           reusedExisting = true;
           record = await this.stateStore.update(state => {
@@ -1519,18 +1628,78 @@ export class HostBridge {
     return { record, reusedExisting, warnings };
   }
 
-  async sendFollowUpUpdate(opts: {
-    creatorLarkAppId: string;
-    chatId: string;
-    dedupSeed: string;
-    content: string;
-  }): Promise<{ messageId: string; replayed: boolean }> {
+  async sendFollowUpUpdate(
+    opts: SendFollowUpUpdateOptions,
+  ): Promise<SendFollowUpUpdateResult> {
+    if (!CHAT_ID_RE.test(opts.chatId)) {
+      throw new Error(`Invalid chatId: ${opts.chatId}`);
+    }
+
+    const daemons = await discoverOnlineDaemons(this.discovery);
+    const ipcPort = daemons.get(opts.creatorLarkAppId)?.ipcPort;
+    const secret = (await loadDashboardSecret(this.discovery, this.registry)) ?? undefined;
+    if (!ipcPort || !secret) {
+      throw new Error(`Creator daemon IPC unavailable for ${opts.creatorLarkAppId}`);
+    }
+
+    let finalContent = opts.content;
+    let mentionedOpenId: string | undefined;
+    let warning: string | undefined;
+
+    if (opts.kickoffBotAppId) {
+      if (opts.kickoffBotAppId === opts.creatorLarkAppId) {
+        warning = `kickoff_bot_equals_creator_bot: refusing to self-mention ${opts.kickoffBotAppId} in chat ${opts.chatId}; sending update without @mention`;
+        await this.stateStore
+          .appendEvent({
+            level: 'warn',
+            kind: 'followup_mention_unresolved',
+            ...(opts.repo ? { repo: opts.repo } : {}),
+            ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+            chatId: opts.chatId,
+            message: warning,
+          })
+          .catch(() => {});
+      } else {
+        const creatorScopedOpenId = await this.resolveCreatorScopedKickoffOpenId(
+          opts.creatorLarkAppId,
+          opts.kickoffBotAppId,
+          opts.chatId,
+          ipcPort,
+          secret,
+        );
+        if (creatorScopedOpenId) {
+          const prefix = `<at user_id="${creatorScopedOpenId}"></at> `;
+          finalContent = prependPrefixWithinUtf8Limit(prefix, opts.content, MAX_IPC_TEXT_BYTES);
+          mentionedOpenId = creatorScopedOpenId;
+        } else {
+          warning = `kickoff_bot_cross_app_openid_unknown: failed to resolve creator-scoped open_id for ${opts.kickoffBotAppId} under creator ${opts.creatorLarkAppId} in chat ${opts.chatId}; sending update without @mention`;
+          await this.stateStore
+            .appendEvent({
+              level: 'warn',
+              kind: 'followup_mention_unresolved',
+              ...(opts.repo ? { repo: opts.repo } : {}),
+              ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+              chatId: opts.chatId,
+              message: warning,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
     const requestId = makeDeterministicRequestId(opts.dedupSeed);
-    return this.sendGroupMessage({
+    const sent = await this.sendGroupMessage({
       creatorLarkAppId: opts.creatorLarkAppId,
       chatId: opts.chatId,
       requestId,
-      content: opts.content,
+      content: finalContent,
+      ipcPort,
+      secret,
     });
+    return {
+      ...sent,
+      ...(mentionedOpenId ? { mentionedOpenId } : {}),
+      ...(warning ? { warning } : {}),
+    };
   }
 }

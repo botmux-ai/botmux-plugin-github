@@ -26,6 +26,7 @@ import {
   validateGitHubApiBaseUrl,
 } from '../security/net.ts';
 import { SecretRegistry, defaultSecretRegistry } from '../security/redact.ts';
+import { validateExistingGroupPrefixTemplate } from './prefix.ts';
 
 export const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})\/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
 export const LARK_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
@@ -255,6 +256,21 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
   const groupNameTemplate =
     groupTplField && groupTplField.trim() ? groupTplField.trim() : DEFAULT_GROUP_NAME_TEMPLATE;
 
+  const existingPrefixField = assertOptionalStringField(
+    raw.existingGroupPrefixTemplate,
+    `${prefix}.existingGroupPrefixTemplate`,
+  );
+  let existingGroupPrefixTemplate: string | undefined;
+  if (existingPrefixField !== undefined) {
+    const check = validateExistingGroupPrefixTemplate(existingPrefixField);
+    if (!check.ok) {
+      throw new ConfigValidationError(`Repo "${repo}": ${check.error}`);
+    }
+    if (check.normalized) {
+      existingGroupPrefixTemplate = check.normalized;
+    }
+  }
+
   const kickoffTplField = assertOptionalStringField(
     raw.kickoffPromptTemplate,
     `${prefix}.kickoffPromptTemplate`,
@@ -263,6 +279,29 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     kickoffTplField && kickoffTplField.trim()
       ? kickoffTplField.trim()
       : DEFAULT_KICKOFF_PROMPT_TEMPLATE;
+
+  const newCommitTplField = assertOptionalStringField(
+    raw.newCommitPromptTemplate,
+    `${prefix}.newCommitPromptTemplate`,
+  );
+  let newCommitPromptTemplate: string | undefined;
+  if (newCommitTplField !== undefined) {
+    if (newCommitTplField.includes('\0')) {
+      throw new ConfigValidationError(
+        `Repo "${repo}": newCommitPromptTemplate must not contain NUL bytes`,
+      );
+    }
+    const trimmed = newCommitTplField.trim();
+    if (trimmed) {
+      newCommitPromptTemplate = trimmed;
+    }
+  }
+
+  const mentionKickoffOnNewCommit = assertOptionalBoolean(
+    raw.mentionKickoffOnNewCommit,
+    `${prefix}.mentionKickoffOnNewCommit`,
+    false,
+  );
 
   const bindDirField = assertOptionalStringField(raw.bindWorkingDir, `${prefix}.bindWorkingDir`);
   let bindWorkingDir: string | undefined;
@@ -310,6 +349,7 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     ...(kickoffBotAppId ? { kickoffBotAppId } : {}),
     chatMode,
     groupNameTemplate,
+    ...(existingGroupPrefixTemplate ? { existingGroupPrefixTemplate } : {}),
     kickoffPromptTemplate,
     ...(bindWorkingDir ? { bindWorkingDir } : {}),
     setTopNotice: assertOptionalBoolean(raw.setTopNotice, `${prefix}.setTopNotice`, true),
@@ -319,6 +359,8 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
       false,
     ),
     onNewCommit: assertOptionalBoolean(raw.onNewCommit, `${prefix}.onNewCommit`, false),
+    ...(mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
+    ...(newCommitPromptTemplate ? { newCommitPromptTemplate } : {}),
     onPrClosed: assertOptionalBoolean(raw.onPrClosed, `${prefix}.onPrClosed`, false),
     ...(pollIntervalSec !== undefined ? { pollIntervalSec } : {}),
   };

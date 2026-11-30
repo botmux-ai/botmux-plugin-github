@@ -477,6 +477,73 @@ export async function startGitHubService(
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/adopt-group') {
+        const raw = await readRawBodyBounded(req, {
+          maxBytes: MAX_CONTROL_BODY_BYTES,
+          timeoutMs: 5_000,
+        });
+        let body: {
+          repo?: unknown;
+          prNumber?: unknown;
+          chatId?: unknown;
+          dryRun?: unknown;
+        } = {};
+        if (raw.length > 0) {
+          try {
+            const parsed: unknown = JSON.parse(raw.toString('utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { ok: false, error: 'Request body must be a JSON object' });
+              return;
+            }
+            body = parsed as typeof body;
+          } catch {
+            sendJson(res, 400, { ok: false, error: 'Invalid JSON request body' });
+            return;
+          }
+        }
+        const result = await watcher.adoptGroup({
+          repo: typeof body.repo === 'string' ? body.repo : '',
+          prNumber: Number(body.prNumber ?? 0),
+          chatId: typeof body.chatId === 'string' ? body.chatId : '',
+          dryRun: body.dryRun === true,
+        });
+        const status = result.ok ? 200 : result.action === 'conflict' ? 409 : 400;
+        sendJson(res, status, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/adopt-groups') {
+        const raw = await readRawBodyBounded(req, {
+          maxBytes: MAX_CONTROL_BODY_BYTES,
+          timeoutMs: 5_000,
+        });
+        let body: {
+          repo?: unknown;
+          dryRun?: unknown;
+        } = {};
+        if (raw.length > 0) {
+          try {
+            const parsed: unknown = JSON.parse(raw.toString('utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { ok: false, error: 'Request body must be a JSON object' });
+              return;
+            }
+            body = parsed as typeof body;
+          } catch {
+            sendJson(res, 400, { ok: false, error: 'Invalid JSON request body' });
+            return;
+          }
+        }
+        const repo =
+          typeof body.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined;
+        const result = await watcher.adoptGroups({
+          ...(repo ? { repo } : {}),
+          dryRun: body.dryRun === true,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
       sendJson(res, 404, { ok: false, error: 'not_found' });
       return;
     }

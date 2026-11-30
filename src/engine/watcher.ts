@@ -1,4 +1,7 @@
 import type {
+  AdoptGroupResult,
+  AdoptGroupsItem,
+  AdoptGroupsResult,
   AuthTestResult,
   EventKind,
   OpenPrResult,
@@ -10,6 +13,7 @@ import type {
   SyncActionPreview,
   SyncResult,
 } from '../types.ts';
+import { MAX_IPC_TEXT_BYTES } from '../types.ts';
 import {
   computeRuleFilterHash,
   normalizeRepoKey,
@@ -22,10 +26,17 @@ import {
   GitHubRateLimitPausedError,
 } from '../github/client.ts';
 import type { GhCliRunner } from '../github/auth.ts';
-import { HostBridge, isPrGroupComplete } from '../host/bridge.ts';
+import {
+  CHAT_ID_RE,
+  HostBridge,
+  groupNameMatchesPr,
+  isPrGroupComplete,
+  type CliExecFn,
+  type DaemonGroupItem,
+  type GroupNameMatchOptions,
+} from '../host/bridge.ts';
 import type { DiscoveryOptions } from '../host/discovery.ts';
 import type { LarkOpenApiClient } from '../host/lark.ts';
-import type { CliExecFn } from '../host/bridge.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { buildKickoffPrompt, renderSafeGroupName } from '../security/sanitize.ts';
 import { buildNewCommitMessage, buildPrClosedMessage, evaluateRepoRule } from './rules.ts';
@@ -916,12 +927,24 @@ export class GitHubWatcher {
 
     this.assertGenerationCurrent(guard);
     const { bridge } = this.ensureClients(state.rateLimits);
-    const content = buildNewCommitMessage(pr, previousHeadSha);
-    await bridge.sendFollowUpUpdate({
+    const kickoffBotAppId =
+      rule.mentionKickoffOnNewCommit === true && rule.kickoffBotAppId
+        ? rule.kickoffBotAppId
+        : undefined;
+    // Reserve headroom for `<at user_id="ou_..."></at> ` so XML metadata shrinks cleanly without exceeding MAX_IPC_TEXT_BYTES.
+    const reservedMentionBytes = kickoffBotAppId ? 180 : 0;
+    const content = buildNewCommitMessage(pr, previousHeadSha, {
+      template: rule.newCommitPromptTemplate,
+      maxUtf8Bytes: MAX_IPC_TEXT_BYTES - reservedMentionBytes,
+    });
+    const sendRes = await bridge.sendFollowUpUpdate({
       creatorLarkAppId: group.creatorLarkAppId,
       chatId: group.chatId,
       dedupSeed: dedupKey,
       content,
+      ...(kickoffBotAppId ? { kickoffBotAppId } : {}),
+      repo: rule.repo,
+      prNumber: pr.number,
     });
 
     await this.stateStore.update(s => {
@@ -944,7 +967,12 @@ export class GitHubWatcher {
       repo: rule.repo,
       prNumber: pr.number,
       chatId: group.chatId,
-      message: `Notified group ${group.chatId} of new head ${pr.headSha.slice(0, 12)}`,
+      message: `Notified group ${group.chatId} of new head ${pr.headSha.slice(0, 12)}${sendRes.mentionedOpenId ? ' (mentioned kickoff bot)' : ''}`,
+      details: {
+        ...(sendRes.mentionedOpenId ? { mentionedOpenId: sendRes.mentionedOpenId } : {}),
+        ...(sendRes.warning ? { mentionWarning: sendRes.warning } : {}),
+        customTemplate: Boolean(rule.newCommitPromptTemplate),
+      },
     });
 
     return {
@@ -1744,6 +1772,751 @@ export class GitHubWatcher {
         error: formatSafeError(err, this.registry),
       };
     }
+  }
+
+  /**
+   * Safely adopts a single pre-existing Feishu/Lark PR review group into plugin state
+   * (`botmux github:adopt-group <owner/repo#N> <oc_chatId> [--dry-run] [--json]`):
+   * - Validates repo matches a configured rule, chatId has valid `oc_...` format and
+   *   actually exists in creator bot's `listCreatorGroups` (prevents forged / non-member chatId).
+   * - Fetches current PR headSha/state/draft from GitHub and atomically writes
+   *   `state.prGroups[prKey]` (with `adopted: true` and completion flags so no duplicate
+   *   kickoff/top-notice/PR-comment is ever posted) plus `state.repos[repoKey].knownPrs[N]`.
+   * - `--dry-run` performs zero writes to `state.json` or `events.jsonl` and sends zero messages.
+   */
+  async adoptGroup(opts: {
+    repo: string;
+    prNumber: number;
+    chatId: string;
+    dryRun?: boolean;
+  }): Promise<AdoptGroupResult> {
+    const dryRun = opts.dryRun === true;
+    const rawChatId = typeof opts.chatId === 'string' ? opts.chatId.trim() : '';
+
+    let canonicalRepo: string;
+    try {
+      canonicalRepo = validateRepoSlug(opts.repo);
+    } catch (err) {
+      return {
+        ok: false,
+        dryRun,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: formatSafeError(err, this.registry),
+      };
+    }
+
+    if (!Number.isSafeInteger(opts.prNumber) || opts.prNumber < 1) {
+      return {
+        ok: false,
+        dryRun,
+        repo: canonicalRepo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: 'PR number must be a positive safe integer',
+      };
+    }
+
+    if (!CHAT_ID_RE.test(rawChatId)) {
+      return {
+        ok: false,
+        dryRun,
+        repo: canonicalRepo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: `Invalid chatId "${rawChatId}" (expected oc_...)`,
+      };
+    }
+
+    const rule = this.findRuleByRepo(canonicalRepo);
+    if (!rule) {
+      return {
+        ok: false,
+        dryRun,
+        repo: canonicalRepo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: `No repository rule configured for ${canonicalRepo}`,
+      };
+    }
+    if (!rule.creatorBotAppId) {
+      return {
+        ok: false,
+        dryRun,
+        repo: canonicalRepo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: `Repository rule ${canonicalRepo} has no creatorBotAppId configured`,
+      };
+    }
+
+    try {
+      const state = await this.stateStore.load();
+      const { github, bridge } = this.ensureClients(state.rateLimits);
+
+      const listed = await bridge.listCreatorGroups(rule.creatorBotAppId);
+      if (!listed) {
+        return {
+          ok: false,
+          dryRun,
+          repo: rule.repo,
+          prNumber: opts.prNumber,
+          chatId: rawChatId,
+          action: 'error',
+          error: `Creator bot daemon IPC is unavailable for ${rule.creatorBotAppId}; cannot verify chatId membership`,
+        };
+      }
+
+      const matchedGroup = listed.groups.find(g => g.chatId === rawChatId);
+      if (!matchedGroup) {
+        return {
+          ok: false,
+          dryRun,
+          repo: rule.repo,
+          prNumber: opts.prNumber,
+          chatId: rawChatId,
+          action: 'error',
+          error: `Chat ID ${rawChatId} was not found in creator bot ${rule.creatorBotAppId} group list`,
+        };
+      }
+
+      const prKey = makePrKey(rule.repo, opts.prNumber);
+      const repoKey = normalizeRepoKey(rule.repo);
+
+      for (const [otherKey, otherGroup] of Object.entries(state.prGroups)) {
+        if (otherKey !== prKey && otherGroup.chatId === rawChatId) {
+          return {
+            ok: false,
+            dryRun,
+            repo: rule.repo,
+            prNumber: opts.prNumber,
+            chatId: rawChatId,
+            action: 'conflict',
+            reason: 'chat_already_bound_to_other_pr',
+            error: `Chat ID ${rawChatId} is already tracked by another PR (${otherKey})`,
+          };
+        }
+      }
+
+      const existing = state.prGroups[prKey];
+      if (existing?.status === 'creating' && existing.createAttempt?.outcomeUnknown) {
+        return {
+          ok: false,
+          dryRun,
+          repo: rule.repo,
+          prNumber: opts.prNumber,
+          chatId: rawChatId,
+          action: 'conflict',
+          reason: 'group_creation_in_progress',
+          error: `${prKey} has an in-flight group creation with unknown outcome; refusing to overwrite`,
+        };
+      }
+      if (existing?.chatId && existing.chatId !== rawChatId) {
+        return {
+          ok: false,
+          dryRun,
+          repo: rule.repo,
+          prNumber: opts.prNumber,
+          chatId: rawChatId,
+          existingChatId: existing.chatId,
+          action: 'conflict',
+          reason: 'pr_already_tracked_different_chat',
+          error: `${prKey} is already tracked with a different chatId (${existing.chatId})`,
+        };
+      }
+
+      const [owner, repo] = canonicalRepo.split('/');
+      const pr = await github.getPullRequest(owner!, repo!, opts.prNumber, {
+        priority: 'core',
+        bypassPauseCheck: true,
+      });
+
+      const groupName =
+        matchedGroup.name?.trim() || renderSafeGroupName(rule.groupNameTemplate, pr);
+
+      if (
+        existing &&
+        existing.chatId === rawChatId &&
+        ((pr.state === 'open' && isPrGroupComplete(existing, rule)) ||
+          (pr.state === 'closed' && existing.status === 'closed'))
+      ) {
+        return {
+          ok: true,
+          dryRun,
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: rawChatId,
+          groupName: existing.groupName,
+          headSha: existing.lastHeadSha,
+          prState: pr.state,
+          draft: pr.draft,
+          action: 'already_adopted',
+          reason: 'already_tracked_same_chat',
+        };
+      }
+
+      if (dryRun) {
+        return {
+          ok: true,
+          dryRun: true,
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: rawChatId,
+          groupName,
+          headSha: pr.headSha,
+          prState: pr.state,
+          draft: pr.draft,
+          action: 'would_adopt',
+        };
+      }
+
+      return await this.queue.enqueue<AdoptGroupResult>(prKey, async () => {
+        const nowIso = new Date(this.now()).toISOString();
+        const outcome = await this.stateStore.update<
+          | { kind: 'conflict'; reason: string; error: string; existingChatId?: string }
+          | { kind: 'already_adopted'; groupName: string; headSha: string }
+          | { kind: 'adopted'; groupName: string }
+        >(s => {
+          for (const [otherKey, otherGroup] of Object.entries(s.prGroups)) {
+            if (otherKey !== prKey && otherGroup.chatId === rawChatId) {
+              return {
+                kind: 'conflict',
+                reason: 'chat_already_bound_to_other_pr',
+                error: `Chat ID ${rawChatId} is already tracked by another PR (${otherKey})`,
+              };
+            }
+          }
+          const cur = s.prGroups[prKey];
+          if (cur?.status === 'creating' && cur.createAttempt?.outcomeUnknown) {
+            return {
+              kind: 'conflict',
+              reason: 'group_creation_in_progress',
+              error: `${prKey} has an in-flight group creation with unknown outcome; refusing to overwrite`,
+            };
+          }
+          if (cur?.chatId && cur.chatId !== rawChatId) {
+            return {
+              kind: 'conflict',
+              reason: 'pr_already_tracked_different_chat',
+              existingChatId: cur.chatId,
+              error: `${prKey} is already tracked with a different chatId (${cur.chatId})`,
+            };
+          }
+          if (
+            cur &&
+            cur.chatId === rawChatId &&
+            ((pr.state === 'open' && isPrGroupComplete(cur, rule)) ||
+              (pr.state === 'closed' && cur.status === 'closed'))
+          ) {
+            return {
+              kind: 'already_adopted',
+              groupName: cur.groupName,
+              headSha: cur.lastHeadSha,
+            };
+          }
+
+          s.prGroups[prKey] = {
+            status: pr.state === 'closed' ? 'closed' : 'active',
+            repo: rule.repo,
+            prNumber: pr.number,
+            chatId: rawChatId,
+            groupName,
+            creatorLarkAppId: rule.creatorBotAppId,
+            ...(rule.kickoffBotAppId ? { kickoffBotAppId: rule.kickoffBotAppId } : {}),
+            adopted: true,
+            kickoffVerified: true,
+            topNoticeSet: true,
+            shareLinkPosted: true,
+            lifecycleGeneration: cur?.lifecycleGeneration ?? 1,
+            lastHeadSha: pr.headSha,
+            createdAt: cur?.createdAt ?? nowIso,
+            updatedAt: nowIso,
+          };
+
+          const r = s.repos[repoKey] ?? { knownPrs: {} };
+          r.knownPrs[String(pr.number)] = {
+            headSha: pr.headSha,
+            draft: pr.draft,
+            state: pr.state,
+            updatedAt: pr.updatedAt || nowIso,
+          };
+          delete r.etag;
+          delete r.etagKey;
+          s.repos[repoKey] = r;
+
+          return { kind: 'adopted', groupName };
+        });
+
+        if (outcome.kind === 'conflict') {
+          return {
+            ok: false,
+            dryRun: false,
+            repo: rule.repo,
+            prNumber: pr.number,
+            chatId: rawChatId,
+            ...(outcome.existingChatId ? { existingChatId: outcome.existingChatId } : {}),
+            action: 'conflict',
+            reason: outcome.reason,
+            error: outcome.error,
+          };
+        }
+
+        if (outcome.kind === 'already_adopted') {
+          return {
+            ok: true,
+            dryRun: false,
+            repo: rule.repo,
+            prNumber: pr.number,
+            chatId: rawChatId,
+            groupName: outcome.groupName,
+            headSha: outcome.headSha,
+            prState: pr.state,
+            draft: pr.draft,
+            action: 'already_adopted',
+            reason: 'already_tracked_same_chat',
+          };
+        }
+
+        this.githubClient?.clearEtagCache();
+        await this.persistRateLimits();
+        await this.stateStore.appendEvent({
+          level: 'info',
+          kind: 'group_adopted',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: rawChatId,
+          message: `Adopted existing review group ${rawChatId} (${groupName}) for ${prKey} at ${pr.headSha.slice(0, 12)}`,
+        });
+
+        return {
+          ok: true,
+          dryRun: false,
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: rawChatId,
+          groupName,
+          headSha: pr.headSha,
+          prState: pr.state,
+          draft: pr.draft,
+          action: 'adopted',
+        };
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        dryRun,
+        repo: rule.repo,
+        prNumber: opts.prNumber,
+        chatId: rawChatId,
+        action: 'error',
+        error: formatSafeError(err, this.registry),
+      };
+    }
+  }
+
+  /**
+   * Scans enabled repository rules, fetches open GitHub PRs and creator bot's existing
+   * Feishu/Lark groups, matches untracked PRs via `groupNameMatchesPr()` (including
+   * `existingGroupPrefixTemplate` and derived prefixes), skips ambiguous/conflicting
+   * matches with detailed reporting, and atomically adopts unambiguous matches.
+   * `--dry-run` performs zero writes to `state.json` or `events.jsonl` and sends zero messages.
+   */
+  async adoptGroups(opts?: { repo?: string; dryRun?: boolean }): Promise<AdoptGroupsResult> {
+    const dryRun = opts?.dryRun === true;
+    const summary = {
+      scannedRepos: 0,
+      scannedOpenPrs: 0,
+      adopted: 0,
+      wouldAdopt: 0,
+      skipped: 0,
+      conflicts: 0,
+      errors: 0,
+    };
+    const items: AdoptGroupsItem[] = [];
+    const warnings: string[] = [];
+    const errors: string[] = [];
+
+    let targetRules: RepoRule[];
+    if (opts?.repo) {
+      let canonicalRepo: string;
+      try {
+        canonicalRepo = validateRepoSlug(opts.repo);
+      } catch (err) {
+        const msg = formatSafeError(err, this.registry);
+        errors.push(msg);
+        summary.errors = errors.length;
+        return { ok: false, dryRun, items, summary, warnings, errors };
+      }
+      const rule = this.findRuleByRepo(canonicalRepo);
+      if (!rule) {
+        errors.push(`No configured rule found for repository "${canonicalRepo}"`);
+        summary.errors = errors.length;
+        return { ok: false, dryRun, items, summary, warnings, errors };
+      }
+      if (!rule.enabled) {
+        errors.push(
+          `Repository rule "${canonicalRepo}" is disabled; enable it before scanning groups or use github:adopt-group for a single PR`,
+        );
+        summary.errors = errors.length;
+        return { ok: false, dryRun, items, summary, warnings, errors };
+      }
+      targetRules = [rule];
+    } else {
+      targetRules = this.getEnabledRules();
+    }
+
+    if (targetRules.length === 0) {
+      return { ok: true, dryRun, items, summary, warnings, errors };
+    }
+
+    const state = await this.stateStore.load();
+    const { github, bridge } = this.ensureClients(state.rateLimits);
+
+    // Map already-bound chatIds -> prKey so we never steal a group belonging to another PR
+    const boundChatIds = new Map<string, string>();
+    for (const [prKey, rec] of Object.entries(state.prGroups)) {
+      if (rec.chatId) {
+        boundChatIds.set(rec.chatId, prKey);
+      }
+    }
+
+    // Cache creator group listings per creatorBotAppId
+    const creatorGroupsCache = new Map<
+      string,
+      { ok: true; groups: DaemonGroupItem[] } | { ok: false; error: string }
+    >();
+
+    interface PendingAdoptCandidate {
+      rule: RepoRule;
+      pr: PullRequestInfo;
+      prKey: string;
+      chatId: string;
+      groupName: string;
+    }
+    const candidatesByChatId = new Map<string, PendingAdoptCandidate[]>();
+
+    for (const rule of targetRules) {
+      summary.scannedRepos++;
+
+      let creatorRes = creatorGroupsCache.get(rule.creatorBotAppId);
+      if (!creatorRes) {
+        try {
+          const listed = await bridge.listCreatorGroups(rule.creatorBotAppId);
+          if (!listed) {
+            creatorRes = {
+              ok: false,
+              error: `Creator bot daemon IPC is unavailable for ${rule.creatorBotAppId}`,
+            };
+          } else {
+            creatorRes = {
+              ok: true,
+              groups: listed.groups.filter(g => CHAT_ID_RE.test(g.chatId)),
+            };
+          }
+        } catch (err) {
+          creatorRes = {
+            ok: false,
+            error: formatSafeError(err, this.registry),
+          };
+        }
+        creatorGroupsCache.set(rule.creatorBotAppId, creatorRes);
+      }
+
+      if (!creatorRes.ok) {
+        const msg = `${rule.repo}: ${creatorRes.error}`;
+        errors.push(msg);
+        summary.errors++;
+        continue;
+      }
+
+      const [owner, repo] = rule.repo.split('/');
+      if (!owner || !repo) {
+        errors.push(`${rule.repo}: invalid repository slug`);
+        summary.errors++;
+        continue;
+      }
+
+      let pulls: PullRequestInfo[];
+      try {
+        const listRes = await github.listOpenPullRequests(owner, repo, {
+          bypassEtag: true,
+          skipCacheWrite: true,
+          priority: 'core',
+        });
+        pulls = listRes.pulls;
+        if (listRes.truncated) {
+          warnings.push(
+            `${rule.repo}: open PR list hit pagination cap (${listRes.pulls.length} PRs scanned)`,
+          );
+        }
+      } catch (err) {
+        const msg = `${rule.repo}: ${formatSafeError(err, this.registry)}`;
+        errors.push(msg);
+        summary.errors++;
+        continue;
+      }
+
+      const matchOpts: GroupNameMatchOptions = {
+        existingGroupPrefixTemplate: rule.existingGroupPrefixTemplate,
+        groupNameTemplate: rule.groupNameTemplate,
+      };
+
+      for (const pr of pulls) {
+        summary.scannedOpenPrs++;
+        const prKey = makePrKey(rule.repo, pr.number);
+        const existing = state.prGroups[prKey];
+
+        if (existing?.chatId) {
+          summary.skipped++;
+          items.push({
+            repo: rule.repo,
+            prNumber: pr.number,
+            action: 'skipped',
+            chatId: existing.chatId,
+            groupName: existing.groupName,
+            reason: 'already_tracked',
+          });
+          continue;
+        }
+        if (existing?.status === 'creating' && existing.createAttempt?.outcomeUnknown) {
+          summary.skipped++;
+          items.push({
+            repo: rule.repo,
+            prNumber: pr.number,
+            action: 'skipped',
+            reason: 'group_creation_in_progress',
+          });
+          continue;
+        }
+
+        const expectedGroupName = renderSafeGroupName(rule.groupNameTemplate, pr);
+        const matched = creatorRes.groups.filter(g =>
+          groupNameMatchesPr(g.name, expectedGroupName, rule.repo, pr.number, matchOpts),
+        );
+
+        if (matched.length === 0) {
+          continue;
+        }
+
+        if (matched.length > 1) {
+          summary.conflicts++;
+          items.push({
+            repo: rule.repo,
+            prNumber: pr.number,
+            action: 'conflict',
+            reason: 'multiple_matching_groups',
+            candidateChatIds: matched.map(m => m.chatId),
+          });
+          continue;
+        }
+
+        const onlyMatch = matched[0]!;
+        const existingOwner = boundChatIds.get(onlyMatch.chatId);
+        if (existingOwner && existingOwner !== prKey) {
+          summary.conflicts++;
+          items.push({
+            repo: rule.repo,
+            prNumber: pr.number,
+            action: 'conflict',
+            chatId: onlyMatch.chatId,
+            groupName: onlyMatch.name?.trim() || expectedGroupName,
+            reason: 'chat_already_bound_to_other_pr',
+            conflictPrKeys: [existingOwner],
+          });
+          continue;
+        }
+
+        const list = candidatesByChatId.get(onlyMatch.chatId) ?? [];
+        list.push({
+          rule,
+          pr,
+          prKey,
+          chatId: onlyMatch.chatId,
+          groupName: onlyMatch.name?.trim() || expectedGroupName,
+        });
+        candidatesByChatId.set(onlyMatch.chatId, list);
+      }
+    }
+
+    // Phase 2: Detect cross-PR collisions where a single chatId matched multiple PRs
+    const confirmed: PendingAdoptCandidate[] = [];
+    for (const [chatId, list] of candidatesByChatId.entries()) {
+      if (list.length > 1) {
+        const allPrKeys = list.map(c => c.prKey);
+        for (const c of list) {
+          summary.conflicts++;
+          items.push({
+            repo: c.rule.repo,
+            prNumber: c.pr.number,
+            action: 'conflict',
+            chatId,
+            groupName: c.groupName,
+            reason: 'chat_matched_multiple_prs',
+            conflictPrKeys: allPrKeys.filter(k => k !== c.prKey),
+          });
+        }
+        continue;
+      }
+      confirmed.push(list[0]!);
+    }
+
+    // Phase 3: Preview (dry-run) OR atomic adoption into state.json
+    if (dryRun) {
+      for (const c of confirmed) {
+        summary.wouldAdopt++;
+        items.push({
+          repo: c.rule.repo,
+          prNumber: c.pr.number,
+          action: 'would_adopt',
+          chatId: c.chatId,
+          groupName: c.groupName,
+          headSha: c.pr.headSha,
+        });
+      }
+      return {
+        ok: errors.length === 0,
+        dryRun: true,
+        items,
+        summary,
+        warnings,
+        errors,
+      };
+    }
+
+    let adoptedAny = false;
+    for (const c of confirmed) {
+      try {
+        const item = await this.queue.enqueue<AdoptGroupsItem>(c.prKey, async () => {
+          const repoKey = normalizeRepoKey(c.rule.repo);
+          const nowIso = new Date(this.now()).toISOString();
+          const res = await this.stateStore.update<AdoptGroupsItem>(s => {
+            for (const [otherKey, otherGroup] of Object.entries(s.prGroups)) {
+              if (otherKey !== c.prKey && otherGroup.chatId === c.chatId) {
+                return {
+                  repo: c.rule.repo,
+                  prNumber: c.pr.number,
+                  action: 'conflict',
+                  chatId: c.chatId,
+                  groupName: c.groupName,
+                  reason: 'chat_already_bound_to_other_pr',
+                  conflictPrKeys: [otherKey],
+                };
+              }
+            }
+            const cur = s.prGroups[c.prKey];
+            if (cur?.status === 'creating' && cur.createAttempt?.outcomeUnknown) {
+              return {
+                repo: c.rule.repo,
+                prNumber: c.pr.number,
+                action: 'skipped',
+                reason: 'group_creation_in_progress',
+              };
+            }
+            if (cur?.chatId) {
+              return {
+                repo: c.rule.repo,
+                prNumber: c.pr.number,
+                action: 'skipped',
+                chatId: cur.chatId,
+                groupName: cur.groupName,
+                reason: 'already_tracked',
+              };
+            }
+
+            s.prGroups[c.prKey] = {
+              status: 'active',
+              repo: c.rule.repo,
+              prNumber: c.pr.number,
+              chatId: c.chatId,
+              groupName: c.groupName,
+              creatorLarkAppId: c.rule.creatorBotAppId,
+              ...(c.rule.kickoffBotAppId ? { kickoffBotAppId: c.rule.kickoffBotAppId } : {}),
+              adopted: true,
+              kickoffVerified: true,
+              topNoticeSet: true,
+              shareLinkPosted: true,
+              lifecycleGeneration: cur?.lifecycleGeneration ?? 1,
+              lastHeadSha: c.pr.headSha,
+              createdAt: cur?.createdAt ?? nowIso,
+              updatedAt: nowIso,
+            };
+
+            const r = s.repos[repoKey] ?? { knownPrs: {} };
+            r.knownPrs[String(c.pr.number)] = {
+              headSha: c.pr.headSha,
+              draft: c.pr.draft,
+              state: c.pr.state,
+              updatedAt: c.pr.updatedAt || nowIso,
+            };
+            delete r.etag;
+            delete r.etagKey;
+            s.repos[repoKey] = r;
+
+            return {
+              repo: c.rule.repo,
+              prNumber: c.pr.number,
+              action: 'adopted',
+              chatId: c.chatId,
+              groupName: c.groupName,
+              headSha: c.pr.headSha,
+            };
+          });
+
+          if (res.action === 'adopted') {
+            await this.stateStore.appendEvent({
+              level: 'info',
+              kind: 'group_adopted',
+              repo: c.rule.repo,
+              prNumber: c.pr.number,
+              chatId: c.chatId,
+              message: `Batch-adopted existing review group ${c.chatId} (${c.groupName}) for ${c.prKey} at ${c.pr.headSha.slice(0, 12)}`,
+            });
+          }
+          return res;
+        });
+
+        items.push(item);
+        if (item.action === 'adopted') {
+          summary.adopted++;
+          adoptedAny = true;
+        } else if (item.action === 'skipped') {
+          summary.skipped++;
+        } else if (item.action === 'conflict') {
+          summary.conflicts++;
+        }
+      } catch (err) {
+        const msg = formatSafeError(err, this.registry);
+        summary.errors++;
+        errors.push(`${c.prKey}: ${msg}`);
+        items.push({
+          repo: c.rule.repo,
+          prNumber: c.pr.number,
+          action: 'error',
+          chatId: c.chatId,
+          reason: msg,
+        });
+      }
+    }
+
+    if (adoptedAny) {
+      this.githubClient?.clearEtagCache();
+    }
+    await this.persistRateLimits();
+
+    return {
+      ok: errors.length === 0,
+      dryRun: false,
+      items,
+      summary,
+      warnings,
+      errors,
+    };
   }
 
   async testAuth(opts?: { repo?: string; timeoutMs?: number }): Promise<AuthTestResult> {

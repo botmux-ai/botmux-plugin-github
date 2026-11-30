@@ -488,6 +488,95 @@ export async function saveSettings(
       };
     }
 
+    if (action === 'adoptGroup') {
+      const repo = typeof payload.repo === 'string' ? payload.repo.trim() : '';
+      const prNumber = Number(payload.prNumber ?? 0);
+      const chatId = typeof payload.chatId === 'string' ? payload.chatId.trim() : '';
+      const dryRun = payload.dryRun === true;
+
+      const viaService = await callLocalService({
+        pluginHome,
+        ports: candidatePorts,
+        method: 'POST',
+        path: '/api/adopt-group',
+        body: { repo, prNumber, chatId, dryRun },
+        timeoutMs: 8_000,
+      });
+      if (
+        (viaService.kind === 'ok' || viaService.kind === 'http_error') &&
+        viaService.json &&
+        typeof viaService.json === 'object'
+      ) {
+        return viaService.json as Record<string, unknown>;
+      }
+      if (viaService.kind === 'timeout') {
+        return {
+          ok: false,
+          error:
+            'Background plugin service timed out responding to adopt-group; check PR mappings before retrying.',
+        };
+      }
+      if (dryRun) {
+        const watcher = new GitHubWatcher({
+          config: current,
+          stateStore,
+          registry,
+          allowInsecureLocalApiForTests: allowInsecure,
+        });
+        const res = await watcher.adoptGroup({ repo, prNumber, chatId, dryRun: true });
+        return res as unknown as Record<string, unknown>;
+      }
+      return {
+        ok: false,
+        error:
+          'Background plugin service is not running; start the GitHub service or run `botmux github:adopt-group <owner/repo#N> <oc_chatId>`.',
+      };
+    }
+
+    if (action === 'adoptGroups') {
+      const repo =
+        typeof payload.repo === 'string' && payload.repo.trim() ? payload.repo.trim() : undefined;
+      const dryRun = payload.dryRun === true;
+
+      const viaService = await callLocalService({
+        pluginHome,
+        ports: candidatePorts,
+        method: 'POST',
+        path: '/api/adopt-groups',
+        body: { ...(repo ? { repo } : {}), dryRun },
+        timeoutMs: 12_000,
+      });
+      if (
+        (viaService.kind === 'ok' || viaService.kind === 'http_error') &&
+        viaService.json &&
+        typeof viaService.json === 'object'
+      ) {
+        return viaService.json as Record<string, unknown>;
+      }
+      if (viaService.kind === 'timeout') {
+        return {
+          ok: false,
+          error:
+            'Background plugin service timed out responding to adopt-groups; check PR mappings before retrying.',
+        };
+      }
+      if (dryRun) {
+        const watcher = new GitHubWatcher({
+          config: current,
+          stateStore,
+          registry,
+          allowInsecureLocalApiForTests: allowInsecure,
+        });
+        const res = await watcher.adoptGroups({ ...(repo ? { repo } : {}), dryRun: true });
+        return res as unknown as Record<string, unknown>;
+      }
+      return {
+        ok: false,
+        error:
+          'Background plugin service is not running; start the GitHub service or run `botmux github:adopt-groups`.',
+      };
+    }
+
     // Default: saveConfig
     let patch: PluginConfigPatch;
     if (Object.hasOwn(payload, 'patch') && payload.patch !== undefined) {

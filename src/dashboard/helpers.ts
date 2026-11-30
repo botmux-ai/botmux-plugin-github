@@ -11,6 +11,7 @@ import {
   DEFAULT_SERVICE_PORT,
   MIN_POLL_INTERVAL_SEC,
 } from '../types.ts';
+import { validateExistingGroupPrefixTemplate } from '../config/prefix.ts';
 
 export const PRESET_RULE_NAME = 'PR 自动拉群评审';
 export const PRESET_GROUP_NAME_TEMPLATE = 'pr {{prNumber}} {{title}}';
@@ -59,11 +60,14 @@ export interface RuleDraft {
   kickoffBotAppId: string;
   chatMode: ChatMode;
   groupNameTemplate: string;
+  existingGroupPrefixTemplate: string;
   kickoffPromptTemplate: string;
   bindWorkingDir: string;
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
   onNewCommit: boolean;
+  mentionKickoffOnNewCommit: boolean;
+  newCommitPromptTemplate: string;
   onPrClosed: boolean;
   pollIntervalSecText: string;
 }
@@ -222,11 +226,14 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     kickoffBotAppId: '',
     chatMode: 'group',
     groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
+    existingGroupPrefixTemplate: '',
     kickoffPromptTemplate: PRESET_KICKOFF_PROMPT_TEMPLATE,
     bindWorkingDir: '',
     setTopNotice: true,
     postShareLinkToPr: true,
     onNewCommit: false,
+    mentionKickoffOnNewCommit: false,
+    newCommitPromptTemplate: '',
     onPrClosed: false,
     pollIntervalSecText: '',
   };
@@ -250,11 +257,14 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     kickoffBotAppId: rule.kickoffBotAppId ?? '',
     chatMode: rule.chatMode,
     groupNameTemplate: rule.groupNameTemplate,
+    existingGroupPrefixTemplate: rule.existingGroupPrefixTemplate ?? '',
     kickoffPromptTemplate: rule.kickoffPromptTemplate,
     bindWorkingDir: rule.bindWorkingDir ?? '',
     setTopNotice: rule.setTopNotice,
     postShareLinkToPr: rule.postShareLinkToPr,
     onNewCommit: rule.onNewCommit,
+    mentionKickoffOnNewCommit: rule.mentionKickoffOnNewCommit === true,
+    newCommitPromptTemplate: rule.newCommitPromptTemplate ?? '',
     onPrClosed: rule.onPrClosed,
     pollIntervalSecText: rule.pollIntervalSec !== undefined ? String(rule.pollIntervalSec) : '',
   };
@@ -274,6 +284,8 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     new Set(draft.memberBotAppIds.map(id => id.trim()).filter(Boolean)),
   );
   const kickoff = draft.kickoffBotAppId.trim();
+  const existingPrefix = draft.existingGroupPrefixTemplate.trim();
+  const newCommitTpl = draft.newCommitPromptTemplate.trim();
 
   return {
     id: draft.id || draft.repo.trim().toLowerCase(),
@@ -291,11 +303,14 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     ...(kickoff ? { kickoffBotAppId: kickoff } : {}),
     chatMode: draft.chatMode,
     groupNameTemplate: draft.groupNameTemplate.trim() || PRESET_GROUP_NAME_TEMPLATE,
+    ...(existingPrefix ? { existingGroupPrefixTemplate: existingPrefix } : {}),
     kickoffPromptTemplate: draft.kickoffPromptTemplate.trim() || PRESET_KICKOFF_PROMPT_TEMPLATE,
     ...(draft.bindWorkingDir.trim() ? { bindWorkingDir: draft.bindWorkingDir.trim() } : {}),
     setTopNotice: draft.setTopNotice,
     postShareLinkToPr: draft.postShareLinkToPr,
     onNewCommit: draft.onNewCommit,
+    ...(draft.mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
+    ...(newCommitTpl ? { newCommitPromptTemplate: newCommitTpl } : {}),
     onPrClosed: draft.onPrClosed,
     ...(parsedPoll !== undefined && Number.isInteger(parsedPoll)
       ? { pollIntervalSec: parsedPoll }
@@ -369,12 +384,15 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.chatMode !== 'group') count++;
   const groupTpl = draft.groupNameTemplate.trim();
   if (groupTpl && groupTpl !== PRESET_GROUP_NAME_TEMPLATE) count++;
+  if (draft.existingGroupPrefixTemplate.trim().length > 0) count++;
   const kickoffTpl = draft.kickoffPromptTemplate.trim();
   if (kickoffTpl && kickoffTpl !== PRESET_KICKOFF_PROMPT_TEMPLATE) count++;
   if (draft.bindWorkingDir.trim().length > 0) count++;
   if (draft.setTopNotice !== true) count++;
   if (draft.postShareLinkToPr !== true) count++;
   if (draft.onNewCommit !== false) count++;
+  if (draft.mentionKickoffOnNewCommit === true) count++;
+  if (draft.newCommitPromptTemplate.trim().length > 0) count++;
   if (draft.onPrClosed !== false) count++;
   if (draft.pollIntervalSecText.trim().length > 0) count++;
   return count;
@@ -427,6 +445,17 @@ export function validateRuleDraft(
   const bindDir = draft.bindWorkingDir.trim();
   if (bindDir && (!bindDir.startsWith('/') || bindDir.includes('\0'))) {
     return '绑定工作目录必须是绝对路径（以 / 开头）';
+  }
+
+  const existingPrefix = draft.existingGroupPrefixTemplate.trim();
+  if (existingPrefix) {
+    const prefixCheck = validateExistingGroupPrefixTemplate(existingPrefix);
+    if (!prefixCheck.ok) {
+      return `既有群名前缀模板无效：${prefixCheck.error}`;
+    }
+  }
+  if (draft.newCommitPromptTemplate.includes('\0')) {
+    return '新提交提醒模板不能包含 NUL 字符';
   }
 
   const pollText = draft.pollIntervalSecText.trim();
