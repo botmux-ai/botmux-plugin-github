@@ -54,11 +54,14 @@ export interface RepoRule {
   kickoffBotAppId?: string;
   chatMode: ChatMode;
   groupNameTemplate: string;
+  existingGroupPrefixTemplate?: string;
   kickoffPromptTemplate: string;
   bindWorkingDir?: string;
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
   onNewCommit: boolean;
+  mentionKickoffOnNewCommit?: boolean;
+  newCommitPromptTemplate?: string;
   onPrClosed: boolean;
   pollIntervalSec?: number;
 }
@@ -176,6 +179,7 @@ export interface PrGroupRecord {
   topNoticeSet: boolean;
   shareLinkPosted?: boolean;
   shareLinkCommentId?: number;
+  adopted?: boolean;
   lifecycleGeneration?: number;
   createAttempt?: GroupCreateAttempt;
   lastHeadSha: string;
@@ -308,6 +312,51 @@ export interface OpenPrResult {
   groupName?: string;
   kickoffPreview?: string;
   error?: string;
+}
+
+export interface AdoptGroupResult {
+  ok: boolean;
+  dryRun: boolean;
+  repo: string;
+  prNumber: number;
+  chatId: string;
+  action: 'adopted' | 'would_adopt' | 'already_adopted' | 'conflict' | 'error';
+  groupName?: string;
+  headSha?: string;
+  prState?: 'open' | 'closed';
+  draft?: boolean;
+  existingChatId?: string;
+  reason?: string;
+  error?: string;
+}
+
+export interface AdoptGroupsItem {
+  repo: string;
+  prNumber: number;
+  action: 'adopted' | 'would_adopt' | 'skipped' | 'conflict' | 'error';
+  chatId?: string;
+  groupName?: string;
+  headSha?: string;
+  reason?: string;
+  candidateChatIds?: string[];
+  conflictPrKeys?: string[];
+}
+
+export interface AdoptGroupsResult {
+  ok: boolean;
+  dryRun: boolean;
+  items: AdoptGroupsItem[];
+  summary: {
+    scannedRepos: number;
+    scannedOpenPrs: number;
+    adopted: number;
+    wouldAdopt: number;
+    skipped: number;
+    conflicts: number;
+    errors: number;
+  };
+  warnings: string[];
+  errors: string[];
 }
 
 export interface BotConfigEntry {

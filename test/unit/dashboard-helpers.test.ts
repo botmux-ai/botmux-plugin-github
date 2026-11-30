@@ -227,4 +227,58 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     const patCfg = { ...baseCfg, github: { ...baseCfg.github, mode: 'pat' as const, hasPat: true } };
     assert.notEqual(getAuthConfigSignature(baseCfg), getAuthConfigSignature(patCfg));
   });
+
+  it('tracks customized badge counts, validates, and round-trips mentionKickoffOnNewCommit, newCommitPromptTemplate, and existingGroupPrefixTemplate', () => {
+    const preset = createPresetRuleDraft('cli_creator_1');
+    assert.equal(countCustomizedAdvancedFields(preset), 0);
+    assert.equal(preset.mentionKickoffOnNewCommit, false);
+    assert.equal(preset.newCommitPromptTemplate, '');
+    assert.equal(preset.existingGroupPrefixTemplate, '');
+
+    const customized = {
+      ...preset,
+      repo: 'acme/enhanced',
+      onNewCommit: true,
+      mentionKickoffOnNewCommit: true,
+      newCommitPromptTemplate: 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}',
+      existingGroupPrefixTemplate: 'pr {{prNumber}}',
+    };
+    assert.equal(
+      countCustomizedAdvancedFields(customized),
+      4,
+      'onNewCommit + mentionKickoffOnNewCommit + newCommitPromptTemplate + existingGroupPrefixTemplate = 4',
+    );
+    assert.equal(validateRuleDraft(customized, [], null), null);
+
+    // Invalid existingGroupPrefixTemplate blocked on client validation too
+    const invalidPrefixDraft = {
+      ...customized,
+      existingGroupPrefixTemplate: '{{prNumber}}',
+    };
+    assert.ok(
+      validateRuleDraft(invalidPrefixDraft, [], null)?.includes('既有群名前缀模板无效'),
+    );
+
+    // Round-trip through draftToRule -> validateRepoRule -> ruleToDraft -> draftToRule
+    const rule = validateRepoRule(draftToRule(customized), 0);
+    assert.equal(rule.mentionKickoffOnNewCommit, true);
+    assert.equal(rule.newCommitPromptTemplate, 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}');
+    assert.equal(rule.existingGroupPrefixTemplate, 'pr {{prNumber}}');
+    assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(rule)), 0), rule);
+
+    // v0.1.0 legacy rule without new fields still counts identically and round-trips cleanly
+    const legacyRule = validateRepoRule(
+      {
+        repo: 'acme/legacy-v010',
+        enabled: true,
+        creatorBotAppId: 'cli_creator_1',
+        groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
+        setTopNotice: true,
+        postShareLinkToPr: true,
+      },
+      0,
+    );
+    assert.equal(countCustomizedAdvancedFields(ruleToDraft(legacyRule)), 0);
+    assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(legacyRule)), 0), legacyRule);
+  });
 });

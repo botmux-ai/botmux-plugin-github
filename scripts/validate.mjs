@@ -86,7 +86,18 @@ function validateDistLayout() {
 
   const commandsJson = JSON.parse(readFileSync(join(distDir, 'cli', 'commands.json'), 'utf8'));
   assert.equal(commandsJson.schemaVersion, 1);
-  assert.ok(Array.isArray(commandsJson.commands) && commandsJson.commands.length === 4);
+  assert.ok(Array.isArray(commandsJson.commands) && commandsJson.commands.length === 6);
+  const commandNames = commandsJson.commands.map(c => c.name);
+  for (const expectedName of [
+    'github:adopt-group',
+    'github:adopt-groups',
+    'github:open-pr',
+    'github:status',
+    'github:sync',
+    'github:test-auth',
+  ]) {
+    assert.ok(commandNames.includes(expectedName), `Missing CLI command in commands.json: ${expectedName}`);
+  }
   for (const cmd of commandsJson.commands) {
     assert.match(cmd.name, CLI_NAME_RE);
   }

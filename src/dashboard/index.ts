@@ -1,4 +1,5 @@
 import type {
+  AdoptGroupsResult,
   AuthTestResult,
   ChatMode,
   EventLogEntry,
@@ -443,9 +444,10 @@ export default function GitHubPluginDashboard(props: {
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null);
 
-  // Auth probe & manual backfill state
+  // Auth probe, manual backfill & adopt-groups preview state
   const [authTestResult, setAuthTestResult] = useState<AuthTestResult | null>(null);
   const [openPrInput, setOpenPrInput] = useState('');
+  const [adoptResult, setAdoptResult] = useState<AdoptGroupsResult | null>(null);
 
   // Mutable ref-like boxes without React.useRef (compatible with minimal mockReact)
   const dirtyTracker = useMemo(() => ({ auth: false, global: false }), []);
@@ -931,6 +933,46 @@ export default function GitHubPluginDashboard(props: {
       }
     },
     [api, openPrInput, refresh],
+  );
+
+  const handleAdoptGroups = useCallback(
+    async (dryRun: boolean) => {
+      setBusy(true);
+      setNotice(null);
+      try {
+        const raw = await callServiceOrSettingsAction(api, {
+          servicePath: '/api/adopt-groups',
+          serviceMethod: 'POST',
+          serviceBody: { dryRun },
+          settingsAction: 'adoptGroups',
+          settingsPayload: { dryRun },
+        });
+        const res = raw as unknown as AdoptGroupsResult & { error?: string };
+        if (res && typeof res === 'object' && res.summary) {
+          setAdoptResult(res);
+          const s = res.summary;
+          setNotice({
+            kind: res.ok === false ? 'err' : 'ok',
+            text: dryRun
+              ? `存量群预览完成：待接管 ${s.wouldAdopt}、已登记跳过 ${s.skipped}、冲突 ${s.conflicts}${s.errors > 0 ? `、异常 ${s.errors}` : ''}`
+              : `存量群接管完成：已接管 ${s.adopted}、已登记跳过 ${s.skipped}、冲突 ${s.conflicts}${s.errors > 0 ? `、异常 ${s.errors}` : ''}`,
+          });
+          if (!dryRun) {
+            await refresh('status');
+          }
+        } else if (res?.ok === false) {
+          setNotice({ kind: 'err', text: String(res.error ?? '扫描接管存量群失败') });
+        } else {
+          setNotice({ kind: 'ok', text: dryRun ? '存量群预览完成。' : '存量群接管完成。' });
+          if (!dryRun) await refresh('status');
+        }
+      } catch (err) {
+        setNotice({ kind: 'err', text: `扫描接管存量群失败：${String(err)}` });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, refresh],
   );
 
   const handleServiceLifecycle = useCallback(
@@ -1478,6 +1520,28 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'label',
                   { style: STYLES.label },
+                  '既有群名前缀模板（可选，用于查重与存量评审群接管）',
+                ),
+                h('input', {
+                  style: STYLES.input,
+                  'data-field': 'existing-group-prefix-template',
+                  value: ruleDraft.existingGroupPrefixTemplate,
+                  placeholder: '例如 pr {{prNumber}} 或 PR #{{prNumber}}（留空将自动从群名模板推导）',
+                  onChange: (e: { target: { value: string } }) =>
+                    setRuleDraft({ ...ruleDraft, existingGroupPrefixTemplate: e.target.value }),
+                }),
+                h(
+                  'div',
+                  { style: STYLES.hint },
+                  '必须包含 {{prNumber}}（可选 {{repo}}），按严格行首边界匹配既有群名，防止 pr 91 误匹配 pr 919 或被 PR 标题劫持。',
+                ),
+              ),
+              h(
+                'div',
+                { style: { marginTop: '10px' } },
+                h(
+                  'label',
+                  { style: STYLES.label },
                   '首审提示词模板（PR 元数据会自动隔离进 <untrusted_pr_metadata> 防注入）',
                 ),
                 h('textarea', {
@@ -1551,6 +1615,7 @@ export default function GitHubPluginDashboard(props: {
                   { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
                   h('input', {
                     type: 'checkbox',
+                    'data-field': 'on-new-commit',
                     checked: ruleDraft.onNewCommit,
                     onChange: (e: { target: { checked: boolean } }) =>
                       setRuleDraft({ ...ruleDraft, onNewCommit: e.target.checked }),
@@ -1569,6 +1634,88 @@ export default function GitHubPluginDashboard(props: {
                   'PR 关闭/合并通知群内',
                 ),
               ),
+              ruleDraft.onNewCommit
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: '12px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(128,128,128,0.2)',
+                        background: 'rgba(128,128,128,0.03)',
+                      },
+                      'data-section': 'new-commit-options',
+                    },
+                    h(
+                      'label',
+                      {
+                        style: {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          fontSize: '12.5px',
+                          fontWeight: 600,
+                        },
+                      },
+                      h('input', {
+                        type: 'checkbox',
+                        'data-field': 'mention-kickoff-on-new-commit',
+                        checked: ruleDraft.mentionKickoffOnNewCommit,
+                        onChange: (e: { target: { checked: boolean } }) =>
+                          setRuleDraft({
+                            ...ruleDraft,
+                            mentionKickoffOnNewCommit: e.target.checked,
+                          }),
+                      }),
+                      '新提交时 @ 首审 Bot 唤醒复审',
+                    ),
+                    h(
+                      'div',
+                      {
+                        style: {
+                          ...STYLES.hint,
+                          ...(ruleDraft.mentionKickoffOnNewCommit && !ruleDraft.kickoffBotAppId
+                            ? { color: '#ca8a04', opacity: 1 }
+                            : {}),
+                        },
+                      },
+                      ruleDraft.kickoffBotAppId
+                        ? '将自动使用建群 Bot 域内 open_id 在消息开头 @ 首审 Bot；解析失败时记录告警且绝不发错 @。'
+                        : '需先在第 2 步选择「首审触发 Bot」后才会自动 @ 唤醒。',
+                    ),
+                    h(
+                      'div',
+                      { style: { marginTop: '10px' } },
+                      h(
+                        'label',
+                        { style: STYLES.label },
+                        '新提交提醒模板（可选，留空保持默认提醒格式）',
+                      ),
+                      h('textarea', {
+                        style: { ...STYLES.input, minHeight: '56px' },
+                        'data-field': 'new-commit-prompt-template',
+                        value: ruleDraft.newCommitPromptTemplate,
+                        placeholder:
+                          '例如：PR {{repo}}#{{prNumber}} 有新提交 {{shortHeadSha}}（原 {{shortPreviousHeadSha}}），请复审变更。',
+                        onChange: (e: { target: { value: string } }) =>
+                          setRuleDraft({ ...ruleDraft, newCommitPromptTemplate: e.target.value }),
+                      }),
+                      h(
+                        'div',
+                        { style: STYLES.hint },
+                        '支持变量：{{repo}}、{{prNumber}}、{{headSha}}、{{shortHeadSha}}、{{previousHeadSha}}、{{shortPreviousHeadSha}}、{{url}}、{{author}}、{{title}}；不可信元数据仍隔离在 <untrusted_pr_metadata> 内并中和 @ 注入。',
+                      ),
+                    ),
+                  )
+                : ruleDraft.mentionKickoffOnNewCommit ||
+                    ruleDraft.newCommitPromptTemplate.trim().length > 0
+                  ? h(
+                      'div',
+                      { style: { ...STYLES.hint, marginTop: '8px' } },
+                      '已保存新提交唤醒或自定义提醒模板，勾选上方「新提交通知群内」后生效。',
+                    )
+                  : null,
             )
           : null,
       ),
@@ -2539,6 +2686,95 @@ export default function GitHubPluginDashboard(props: {
           ),
         ),
 
+        // Batch Scan & Adopt Pre-existing PR Review Groups
+        h(
+          'div',
+          { style: { marginBottom: '16px' }, 'data-section': 'adopt-groups' },
+          h('div', { style: STYLES.label }, '扫描接管存量 PR 评审群'),
+          h(
+            'div',
+            { style: STYLES.row },
+            h(
+              'button',
+              {
+                style: STYLES.btn,
+                disabled: busy,
+                'data-action': 'adopt-groups-dry-run',
+                onClick: () => void handleAdoptGroups(true),
+              },
+              '预览接管 (Dry-Run)',
+            ),
+            h(
+              'button',
+              {
+                style: STYLES.btnPrimary,
+                disabled: busy,
+                'data-action': 'adopt-groups',
+                onClick: () => void handleAdoptGroups(false),
+              },
+              '扫描并接管存量群',
+            ),
+            h(
+              'span',
+              { style: { fontSize: '12px', opacity: 0.72 } },
+              '按已启用规则精确匹配存量群（不重发首审/置顶，多群冲突自动跳过）。',
+            ),
+          ),
+          adoptResult
+            ? h(
+                'div',
+                {
+                  style: {
+                    marginTop: '8px',
+                    padding: '8px 10px',
+                    borderRadius: '7px',
+                    border: '1px solid rgba(128,128,128,0.2)',
+                    fontSize: '12px',
+                  },
+                  'data-panel': 'adopt-groups-result',
+                },
+                h(
+                  'div',
+                  { style: { fontWeight: 600 } },
+                  `已扫描 ${adoptResult.summary.scannedRepos} 个仓库 / ${adoptResult.summary.scannedOpenPrs} 个 open PR：${adoptResult.dryRun ? `待接管 ${adoptResult.summary.wouldAdopt}` : `已接管 ${adoptResult.summary.adopted}`} · 已登记跳过 ${adoptResult.summary.skipped} · 冲突 ${adoptResult.summary.conflicts}${adoptResult.summary.errors > 0 ? ` · 异常 ${adoptResult.summary.errors}` : ''}`,
+                ),
+                ...adoptResult.items
+                  .filter(it => it.action !== 'skipped')
+                  .slice(0, 10)
+                  .map((it, i) =>
+                    h(
+                      'div',
+                      {
+                        key: `${it.repo}#${it.prNumber}-${i}`,
+                        style: { fontFamily: 'monospace', marginTop: '3px', opacity: 0.88 },
+                      },
+                      `[${it.action}] ${it.repo}#${it.prNumber}${it.chatId ? ` -> ${it.chatId}` : ''}${it.reason ? ` (${it.reason})` : ''}${it.candidateChatIds?.length ? ` candidates=${it.candidateChatIds.join(',')}` : ''}${it.conflictPrKeys?.length ? ` conflictsWith=${it.conflictPrKeys.join(',')}` : ''}`,
+                    ),
+                  ),
+                ...(adoptResult.warnings ?? []).slice(0, 5).map((w, i) =>
+                  h(
+                    'div',
+                    {
+                      key: `adopt-warn-${i}`,
+                      style: { marginTop: '4px', color: '#ca8a04' },
+                    },
+                    `WARN: ${w}`,
+                  ),
+                ),
+                ...(adoptResult.errors ?? []).slice(0, 5).map((e, i) =>
+                  h(
+                    'div',
+                    {
+                      key: `adopt-err-${i}`,
+                      style: { marginTop: '4px', color: '#ef4444' },
+                    },
+                    `ERROR: ${e}`,
+                  ),
+                ),
+              )
+            : null,
+        ),
+
         // PR -> Group Mappings
         h(
           'div',
@@ -2587,6 +2823,13 @@ export default function GitHubPluginDashboard(props: {
                           },
                           g.status,
                         ),
+                        g.adopted
+                          ? h(
+                              'span',
+                              { style: { ...STYLES.badge('info'), marginLeft: '4px' } },
+                              '已接管',
+                            )
+                          : null,
                       ),
                       h(
                         'td',

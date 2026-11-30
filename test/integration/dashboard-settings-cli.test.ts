@@ -879,6 +879,129 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         !afterStaleText.includes('@stale-gh-account'),
         'Stale in-flight gh-cli probe MUST NOT overwrite newly saved PAT auth state',
       );
+
+      // Scenario 8: New advanced rule fields (existingGroupPrefixTemplate, mentionKickoffOnNewCommit,
+      // newCommitPromptTemplate) & diagnostics adopt-groups preview button
+      const adoptCalls: Array<Record<string, unknown>> = [];
+      const hNew = createHarness(dashMod.default, {
+        getSettings: async () => {
+          const base = await settingsMod.getSettings({ config: configApi });
+          return { ...base, botStatus: botStatusFixture };
+        },
+        saveSettings: async (v: Record<string, unknown>) => {
+          if (v.action === 'adoptGroups') {
+            adoptCalls.push(v);
+            return {
+              ok: true,
+              dryRun: v.dryRun === true,
+              items: [
+                {
+                  repo: 'deepcoldy/botmux',
+                  prNumber: 91,
+                  action: v.dryRun ? 'would_adopt' : 'adopted',
+                  chatId: 'oc_legacy_91',
+                  groupName: 'pr 91 feat',
+                },
+              ],
+              summary: {
+                scannedRepos: 1,
+                scannedOpenPrs: 1,
+                adopted: v.dryRun ? 0 : 1,
+                wouldAdopt: v.dryRun ? 1 : 0,
+                skipped: 0,
+                conflicts: 0,
+                errors: 0,
+              },
+              warnings: [],
+              errors: [],
+            };
+          }
+          return settingsMod.saveSettings({ config: configApi }, v);
+        },
+        listBots: async () => botsFixture,
+      });
+
+      hNew.render();
+      await hNew.flushEffects(() =>
+        JSON.stringify(hNew.render()).includes('已配置 Personal Access Token（PAT）鉴权'),
+      );
+
+      // Open Add Rule -> expand rule-advanced -> verify new-commit-options hidden until onNewCommit checked
+      let tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-action'] === 'add-rule')[0]!.props.onClick as () => void)();
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-field'] === 'repo')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'acme/new-features' },
+      });
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-reviewer-bot'] === 'cli_reviewer_a')[0]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
+        target: { checked: true },
+      });
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-toggle'] === 'rule-advanced')[0]!.props.onClick as () => void)();
+      tNew = hNew.render();
+
+      assert.equal(
+        findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length,
+        0,
+        'New commit wake-up/template controls stay hidden until onNewCommit is checked',
+      );
+      (findElements(tNew, el => el.props['data-field'] === 'on-new-commit')[0]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
+        target: { checked: true },
+      });
+      tNew = hNew.render();
+      assert.equal(
+        findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length,
+        1,
+      );
+
+      (findElements(tNew, el => el.props['data-field'] === 'existing-group-prefix-template')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'pr {{prNumber}}' },
+      });
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-field'] === 'mention-kickoff-on-new-commit')[0]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
+        target: { checked: true },
+      });
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-field'] === 'new-commit-prompt-template')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}' },
+      });
+      tNew = hNew.render();
+
+      const badgeNew = findElements(tNew, el => el.props['data-badge'] === 'rule-customized-count')[0]!;
+      assert.ok(JSON.stringify(badgeNew).includes('已自定义 4 项'));
+
+      (findElements(tNew, el => el.props['data-action'] === 'save-rule')[0]!.props.onClick as () => void)();
+      await waitFor(
+        () =>
+          Array.isArray((storedCfg as { repos?: Array<Record<string, unknown>> }).repos) &&
+          (storedCfg as { repos: Array<Record<string, unknown>> }).repos.some(
+            r => r.repo === 'acme/new-features',
+          ),
+      );
+      const persistedNew = (storedCfg as { repos: Array<Record<string, unknown>> }).repos.find(
+        r => r.repo === 'acme/new-features',
+      )!;
+      assert.equal(persistedNew.existingGroupPrefixTemplate, 'pr {{prNumber}}');
+      assert.equal(persistedNew.mentionKickoffOnNewCommit, true);
+      assert.equal(
+        persistedNew.newCommitPromptTemplate,
+        'Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}',
+      );
+
+      // Click diagnostics "预览接管 (Dry-Run)" button -> displays adopt summary panel
+      tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-action'] === 'adopt-groups-dry-run')[0]!.props.onClick as () => void)();
+      await waitFor(() => adoptCalls.length === 1);
+      assert.equal(adoptCalls[0]!.dryRun, true);
+      await waitFor(() =>
+        findElements(hNew.render(), el => el.props['data-panel'] === 'adopt-groups-result').length === 1,
+      );
+      const adoptPanel = findElements(
+        hNew.render(),
+        el => el.props['data-panel'] === 'adopt-groups-result',
+      )[0]!;
+      assert.ok(JSON.stringify(adoptPanel).includes('oc_legacy_91'));
     } finally {
       if (prevPluginHome !== undefined) process.env.BOTMUX_PLUGIN_HOME = prevPluginHome;
       await fsp.rm(tmp, { recursive: true, force: true });

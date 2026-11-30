@@ -164,6 +164,82 @@ describe('Config validation & write-only secret tri-state merging', () => {
     assert.equal(ipv6Proxy.proxy.url, 'http://[::1]:8080');
     assert.equal(redactConfig(ipv6Proxy).proxy.url, 'http://[::1]:8080');
   });
+
+  it('validates new optional RepoRule fields (mentionKickoffOnNewCommit, newCommitPromptTemplate, existingGroupPrefixTemplate) with full v0.1.0 backward compatibility', () => {
+    // v0.1.0 legacy rule without any new fields loads cleanly without breaking changes
+    const legacy = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule()],
+    });
+    assert.equal(legacy.repos[0]?.mentionKickoffOnNewCommit, undefined);
+    assert.equal(legacy.repos[0]?.newCommitPromptTemplate, undefined);
+    assert.equal(legacy.repos[0]?.existingGroupPrefixTemplate, undefined);
+
+    // Valid new fields normalize cleanly
+    const enhanced = applyConfigPatch(createDefaultConfig(), {
+      repos: [
+        makeRule({
+          onNewCommit: true,
+          mentionKickoffOnNewCommit: true,
+          newCommitPromptTemplate: '  Please re-review {{repo}}#{{prNumber}} ({{shortHeadSha}})  ',
+          existingGroupPrefixTemplate: '  pr {{prNumber}}  ',
+        }),
+      ],
+    });
+    assert.equal(enhanced.repos[0]?.mentionKickoffOnNewCommit, true);
+    assert.equal(
+      enhanced.repos[0]?.newCommitPromptTemplate,
+      'Please re-review {{repo}}#{{prNumber}} ({{shortHeadSha}})',
+    );
+    assert.equal(enhanced.repos[0]?.existingGroupPrefixTemplate, 'pr {{prNumber}}');
+
+    // Blank strings & false normalize away cleanly
+    const cleared = applyConfigPatch(createDefaultConfig(), {
+      repos: [
+        makeRule({
+          mentionKickoffOnNewCommit: false,
+          newCommitPromptTemplate: '   ',
+          existingGroupPrefixTemplate: '   ',
+        }),
+      ],
+    });
+    assert.equal(cleared.repos[0]?.mentionKickoffOnNewCommit, undefined);
+    assert.equal(cleared.repos[0]?.newCommitPromptTemplate, undefined);
+    assert.equal(cleared.repos[0]?.existingGroupPrefixTemplate, undefined);
+
+    // Invalid existingGroupPrefixTemplate patterns fail closed with ConfigValidationError
+    for (const badPrefix of [
+      '{{prNumber}}',
+      '#{{prNumber}}',
+      'pr-missing-placeholder',
+      'pr {{prNumber}} {{title}}',
+      'pr {{prNumber}}\nmultiline',
+    ]) {
+      assert.throws(
+        () =>
+          applyConfigPatch(createDefaultConfig(), {
+            repos: [makeRule({ existingGroupPrefixTemplate: badPrefix })],
+          }),
+        ConfigValidationError,
+        `Expected ConfigValidationError for bad prefix "${badPrefix}"`,
+      );
+    }
+
+    // Wrong types fail closed
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ mentionKickoffOnNewCommit: 'true' as unknown as boolean })],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ newCommitPromptTemplate: 'bad\0nul' })],
+        }),
+      ConfigValidationError,
+    );
+  });
 });
 
 describe('Repository rule matcher', () => {

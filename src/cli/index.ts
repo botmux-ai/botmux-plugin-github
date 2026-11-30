@@ -1,5 +1,12 @@
 import { dirname } from 'node:path';
-import type { AuthTestResult, OpenPrResult, PluginConfig, SyncResult } from '../types.ts';
+import type {
+  AdoptGroupResult,
+  AdoptGroupsResult,
+  AuthTestResult,
+  OpenPrResult,
+  PluginConfig,
+  SyncResult,
+} from '../types.ts';
 import { loadPluginConfig, readControlTokenIfExists, resolvePluginHome } from '../config/store.ts';
 import { redactConfig, registerConfigSecrets, validateRepoSlug } from '../config/schema.ts';
 import { StateStore } from '../state/store.ts';
@@ -619,6 +626,235 @@ const commands = {
           console.log(JSON.stringify({ ok: false, error: safeErr }, null, 2));
         } else {
           console.error(`GitHub auth test FAILED: ${safeErr}`);
+        }
+        return 1;
+      }
+    },
+  },
+
+  'github:adopt-group': {
+    description:
+      'Safely adopt an existing Feishu/Lark PR review group for <owner/repo#N> <oc_chatId> [--dry-run] [--json].',
+    async run(ctx?: CliContext, api?: CliApi): Promise<string | number> {
+      const { flags, positional } = parseFlags(ctx?.args ?? []);
+      const registry = new SecretRegistry();
+      let asJson = false;
+      const specRaw = positional[0] ?? '';
+      const chatIdRaw = positional[1] ?? '';
+
+      try {
+        asJson = parseBooleanFlag(flags, 'json');
+        assertAllowedArgs(flags, positional, {
+          allowedFlags: ['dry-run', 'json'],
+          maxPositional: 2,
+        });
+        const dryRun = parseBooleanFlag(flags, 'dry-run');
+        const parsed = parsePrSpec(specRaw);
+        const chatId = chatIdRaw.trim();
+        if (!parsed || !chatId) {
+          const msg =
+            'Usage: botmux github:adopt-group <owner/repo#N> <oc_chatId> [--dry-run] [--json]';
+          if (asJson) {
+            console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          } else {
+            console.error(msg);
+          }
+          return 1;
+        }
+
+        const pluginHome = await resolveCliHome(ctx, api);
+        const allowInsecure = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API === '1';
+        const config = await loadPluginConfig(pluginHome, {
+          allowInsecureLocalApiForTests: allowInsecure,
+        });
+        registerConfigSecrets(config, registry);
+        const stateStore = new StateStore(pluginHome, registry);
+        const state = await stateStore.load();
+
+        let result: AdoptGroupResult;
+        const live = await callRunningService({
+          pluginHome,
+          ports: candidatePorts(state.service.boundPort, config.service.port),
+          method: 'POST',
+          path: '/api/adopt-group',
+          body: { repo: parsed.repo, prNumber: parsed.prNumber, chatId, dryRun },
+          timeoutMs: 25_000,
+        });
+
+        if (live.kind === 'unreachable') {
+          const watcher = await createInProcessWatcher(pluginHome, config, registry);
+          result = await watcher.adoptGroup({
+            repo: parsed.repo,
+            prNumber: parsed.prNumber,
+            chatId,
+            dryRun,
+          });
+        } else if (
+          (live.kind === 'ok' || live.kind === 'http_error') &&
+          live.json &&
+          typeof live.json === 'object'
+        ) {
+          result = live.json as AdoptGroupResult;
+        } else {
+          const msg =
+            live.kind === 'timeout'
+              ? `Live service timed out during adopt-group (${live.error}); check github:status before retrying`
+              : `Live service returned empty/invalid response (HTTP ${live.status}) during adopt-group`;
+          if (asJson) {
+            console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          } else {
+            console.error(msg);
+          }
+          return 1;
+        }
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+          return result.ok ? 0 : 1;
+        }
+
+        if (!result.ok) {
+          console.error(
+            `Failed to adopt group ${chatId} for ${parsed.repo}#${parsed.prNumber}: ${result.error ?? result.reason ?? 'unknown error'}`,
+          );
+          return 1;
+        }
+
+        const lines = [
+          `${result.repo}#${result.prNumber}: ${result.action}${result.dryRun ? ' (dry-run)' : ''}`,
+          `  Chat ID: ${result.chatId}`,
+        ];
+        if (result.groupName) lines.push(`  Group Name: ${result.groupName}`);
+        if (result.headSha) lines.push(`  Head SHA: ${result.headSha.slice(0, 12)}`);
+        if (result.prState) lines.push(`  PR State: ${result.prState}${result.draft ? ' (draft)' : ''}`);
+        if (result.reason) lines.push(`  Reason: ${result.reason}`);
+        return lines.join('\n');
+      } catch (err) {
+        const safeErr = formatSafeError(err, registry);
+        if (asJson) {
+          console.log(JSON.stringify({ ok: false, error: safeErr }, null, 2));
+        } else {
+          console.error(`Failed to adopt group: ${safeErr}`);
+        }
+        return 1;
+      }
+    },
+  },
+
+  'github:adopt-groups': {
+    description:
+      'Scan enabled repository rules and batch-adopt matching pre-existing PR review groups [--repo owner/repo] [--dry-run] [--json].',
+    async run(ctx?: CliContext, api?: CliApi): Promise<string | number> {
+      const { flags, positional } = parseFlags(ctx?.args ?? []);
+      const registry = new SecretRegistry();
+      let asJson = false;
+
+      try {
+        asJson = parseBooleanFlag(flags, 'json');
+        assertAllowedArgs(flags, positional, {
+          allowedFlags: ['repo', 'dry-run', 'json'],
+          maxPositional: 0,
+        });
+        const dryRun = parseBooleanFlag(flags, 'dry-run');
+        if (flags.repo === true || (typeof flags.repo === 'string' && !flags.repo.trim())) {
+          const msg = 'Missing value for --repo (expected owner/repo)';
+          if (asJson) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          else console.error(msg);
+          return 1;
+        }
+        const repo = typeof flags.repo === 'string' ? flags.repo.trim() : undefined;
+
+        const pluginHome = await resolveCliHome(ctx, api);
+        const allowInsecure = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API === '1';
+        const config = await loadPluginConfig(pluginHome, {
+          allowInsecureLocalApiForTests: allowInsecure,
+        });
+        registerConfigSecrets(config, registry);
+        const stateStore = new StateStore(pluginHome, registry);
+        const state = await stateStore.load();
+
+        let result: AdoptGroupsResult;
+        const live = await callRunningService({
+          pluginHome,
+          ports: candidatePorts(state.service.boundPort, config.service.port),
+          method: 'POST',
+          path: '/api/adopt-groups',
+          body: { ...(repo ? { repo } : {}), dryRun },
+          timeoutMs: 45_000,
+        });
+
+        if (live.kind === 'unreachable') {
+          const watcher = await createInProcessWatcher(pluginHome, config, registry);
+          result = await watcher.adoptGroups({ ...(repo ? { repo } : {}), dryRun });
+        } else if (
+          (live.kind === 'ok' || live.kind === 'http_error') &&
+          live.json &&
+          typeof live.json === 'object'
+        ) {
+          result = live.json as AdoptGroupsResult;
+        } else {
+          const msg =
+            live.kind === 'timeout'
+              ? `Live service timed out during adopt-groups (${live.error}); check github:status before retrying`
+              : `Live service returned empty/invalid response (HTTP ${live.status}) during adopt-groups`;
+          if (asJson) {
+            console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          } else {
+            console.error(msg);
+          }
+          return 1;
+        }
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+          return result.ok ? 0 : 1;
+        }
+
+        const s = result.summary;
+        if (!s || !Array.isArray(result.items)) {
+          const fallbackErr =
+            typeof (result as unknown as { error?: unknown }).error === 'string'
+              ? (result as unknown as { error: string }).error
+              : 'unexpected response from live service (restart the plugin service if recently upgraded)';
+          console.error(`GitHub adopt-groups FAILED: ${fallbackErr}`);
+          return 1;
+        }
+        const lines = [
+          `GitHub adopt-groups ${result.ok ? 'completed' : 'completed with errors'} (dryRun=${result.dryRun})`,
+          `  Scanned: ${s.scannedRepos} repo(s), ${s.scannedOpenPrs} open PR(s)`,
+          `  Summary: ${result.dryRun ? `wouldAdopt=${s.wouldAdopt}` : `adopted=${s.adopted}`}, skipped=${s.skipped}, conflicts=${s.conflicts}, errors=${s.errors}`,
+        ];
+        for (const item of result.items) {
+          const target = `${item.repo}#${item.prNumber}`;
+          const extra: string[] = [];
+          if (item.chatId) extra.push(`chatId=${item.chatId}`);
+          if (item.groupName) extra.push(`name="${item.groupName}"`);
+          if (item.reason) extra.push(`[${item.reason}]`);
+          if (item.candidateChatIds && item.candidateChatIds.length > 0) {
+            extra.push(`candidates=${item.candidateChatIds.join(',')}`);
+          }
+          if (item.conflictPrKeys && item.conflictPrKeys.length > 0) {
+            extra.push(`conflictsWith=${item.conflictPrKeys.join(',')}`);
+          }
+          lines.push(`  - ${target}: ${item.action}${extra.length ? ` ${extra.join(' ')}` : ''}`);
+        }
+        for (const w of result.warnings) {
+          lines.push(`  WARN: ${w}`);
+        }
+        for (const e of result.errors) {
+          lines.push(`  ERROR: ${e}`);
+        }
+        if (!result.ok) {
+          console.error(lines.join('\n'));
+          return 1;
+        }
+        return lines.join('\n');
+      } catch (err) {
+        const safeErr = formatSafeError(err, registry);
+        if (asJson) {
+          console.log(JSON.stringify({ ok: false, error: safeErr }, null, 2));
+        } else {
+          console.error(`GitHub adopt-groups FAILED: ${safeErr}`);
         }
         return 1;
       }
