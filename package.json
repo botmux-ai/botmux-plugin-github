@@ -1,6 +1,6 @@
 {
   "name": "@botmux-ai/plugin-github",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Official Botmux plugin for GitHub PR event monitoring and automated review group creation.",
   "type": "module",
   "keywords": [
