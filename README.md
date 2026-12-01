@@ -121,6 +121,7 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
       "setTopNotice": true,
       "postShareLinkToPr": false,
       "onNewCommit": true,
+      "ignoreCommitAuthors": ["review-bot", "bot@example.invalid"],
       "mentionKickoffOnNewCommit": true,
       "newCommitPromptTemplate": "New commits pushed to {{repo}}#{{prNumber}} ({{shortPreviousHeadSha}} -> {{shortHeadSha}}). Please re-review: {{url}}",
       "onPrClosed": false
@@ -133,6 +134,7 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
 
 #### Optional Follow-up & Pre-existing Group Fields (Backward-Compatible)
 
+- `ignoreCommitAuthors` (`string[]`, default `[]`): Optional commit-author filter for `onNewCommit`, useful for suppressing review-bot fix-up or branch-sync echo wake-ups. Only when a new head SHA is detected and this list is non-empty, the plugin makes one `GET /repos/:owner/:repo/commits/:headSha` request and compares every configured entry (trimmed, case-insensitive exact match) with `author.login`, `committer.login`, `commit.author.name`, `commit.author.email`, `commit.committer.name`, and `commit.committer.email`. Git name/email matching still works when GitHub cannot associate the commit with an account and returns `author` / `committer` as `null`. A match sends no Feishu/Lark message, advances `lastHeadSha`, records the normal new-commit dedup key, and writes a `pr_new_commit_ignored_author` info event. An empty list preserves the existing behavior with zero extra commit requests. Lookup failures do not advance `lastHeadSha`; non-rate-limit failures log a warning and retry on a later poll, while rate-limit pauses propagate normally.
 - `mentionKickoffOnNewCommit` (`boolean`, default `false`): When `onNewCommit: true` and `kickoffBotAppId` is set, resolves the creator-scoped Feishu/Lark `open_id` of the kickoff bot (never reusing a foreign app's self-view `botOpenId`) and prepends `<at user_id="ou_..."></at> ` to wake up the kickoff reviewer bot on new commits. If resolution fails, a clear warning event is recorded and the update is sent without a broken mention.
 - `newCommitPromptTemplate` (`string`, default `""`): Custom template for `onNewCommit` updates. Supports `{{repo}}`, `{{prNumber}}`, `{{headSha}}`, `{{shortHeadSha}}`, `{{previousHeadSha}}`, `{{shortPreviousHeadSha}}`, `{{url}}`, `{{author}}`, and `{{title}}`. Untrusted fields neutralize `<at>` / `@all` mentions and angle brackets, remain wrapped with `<untrusted_pr_metadata>`, and strictly stay within `MAX_IPC_TEXT_BYTES` (8192 bytes). When empty, preserves the default `[GitHub Update]` format.
 - `existingGroupPrefixTemplate` (`string`, default `""`): Optional custom prefix template (e.g. `pr {{prNumber}}`) for matching pre-existing review groups during deduplication and batch adoption. Must include `{{prNumber}}` (and optional `{{repo}}`) with a descriptive static prefix; matched strictly from start-of-string with a delimiter boundary (`(?=$|[\s\-:：])`) so e.g. `pr 91` never matches `pr 919` and untrusted PR titles cannot hijack matching. When omitted, a strict boundary prefix is also derived automatically when `groupNameTemplate` starts with a fixed prefix + `{{prNumber}}` + delimiter.
@@ -249,11 +251,12 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
 2. **2 步添加监控仓库**：点击「+ 添加监控仓库」默认应用「**PR 自动拉群评审**」预设，主界面仅需填 2 项：
    - **仓库名**（`owner/repo`，如 `deepcoldy/botmux`）；
    - **Bot 角色选择**（直接展示 Bot 名称：建群 Bot 自动预选首个可用 Bot，评审 Bot 支持多选并自动将首个评审 Bot 设为首审触发 Bot，可下拉改选）。
-   其余分支/作者/标签过滤、会话模式、群名与既有群名前缀模板（`existingGroupPrefixTemplate`）、首审提示词模板、工作目录、置顶公告、PR 留加群链接、新提交/关闭通知、新提交 `@ 首审 Bot` 唤醒（`mentionKickoffOnNewCommit`）与自定义新提交提醒模板（`newCommitPromptTemplate`）及自定义轮询间隔均提供合理默认值并折叠在「高级过滤与模板设置」中（编辑含自定义项的规则时会显示「已自定义 N 项」徽标）。
+   其余分支/作者/标签过滤、会话模式、群名与既有群名前缀模板（`existingGroupPrefixTemplate`）、首审提示词模板、工作目录、置顶公告、PR 留加群链接、新提交/关闭通知、新提交提交者过滤（`ignoreCommitAuthors`）、新提交 `@ 首审 Bot` 唤醒（`mentionKickoffOnNewCommit`）与自定义新提交提醒模板（`newCommitPromptTemplate`）及自定义轮询间隔均提供合理默认值并折叠在「高级过滤与模板设置」中（编辑含自定义项的规则时会显示「已自定义 N 项」徽标）。
 3. **高级设置与运行诊断**：代理、Webhook、服务端口、全局轮询间隔与每小时拉群上限折叠在底部（未展开时一行摘要展示当前值）；已拉群记录、最近事件日志、历史 PR 手动补建及存量 PR 评审群批量扫描接管（预览/执行）收纳在底部诊断折叠区。
 
 #### 增强配置项说明（完全向后兼容 v0.1.0）
 
+- `ignoreCommitAuthors`（字符串数组，默认 `[]`）：`onNewCommit` 的可选提交者过滤，适合跳过评审 Bot 代修或同步主干产生的自推回声。仅在发现新 head SHA 且列表非空时，额外调用一次 `GET /repos/:owner/:repo/commits/:headSha`，将配置项 trim 后与 `author.login`、`committer.login`、`commit.author.name`、`commit.author.email`、`commit.committer.name`、`commit.committer.email` 做大小写不敏感精确匹配；即使 GitHub 未关联账号而返回 `author` / `committer: null`，仍可通过 git name/email 识别。任一字段命中即不发送飞书/Lark 消息，但仍推进 `lastHeadSha`、写入新提交去重键，并记录 `pr_new_commit_ignored_author` info 审计事件。空列表保持原行为且零额外 commit 请求。读取失败不会推进 `lastHeadSha`：普通失败记录告警并留待后续轮询重试，限流暂停正常向上传播。
 - `mentionKickoffOnNewCommit`（布尔值，默认 `false`）：开启 `onNewCommit: true` 且配置了 `kickoffBotAppId` 时，新提交跟进消息自动按建群 Bot 域解析首审 Bot 的飞书 `open_id`（绝不混用跨应用 `open_id`），在消息开头带上 `<at user_id="ou_..."></at> ` 唤醒复审；解析失败时记录明确 `warn` 告警事件，绝不静默发错 `@`。
 - `newCommitPromptTemplate`（字符串，默认空字符串）：自定义新提交提醒模板，留空保持原有 `[GitHub Update]` 格式；支持变量 `{{repo}}`、`{{prNumber}}`、`{{headSha}}`、`{{shortHeadSha}}`、`{{previousHeadSha}}`、`{{shortPreviousHeadSha}}`、`{{url}}`、`{{author}}`、`{{title}}`，不可信字段自动中和 `<at>`/`@all` 与尖括号并保留 `<untrusted_pr_metadata>` 隔离，总字节严格控制在 `MAX_IPC_TEXT_BYTES`（8192 字节）内。
 - `existingGroupPrefixTemplate`（字符串，默认空字符串，如 `pr {{prNumber}}`）：自定义存量群查重/接管前缀模板（必须包含 `{{prNumber}}` 且静态前缀具区分度，可选 `{{repo}}`），严格按行首锚定 + 边界分隔符 `(?=$|[\s\-:：])` 匹配，防止 `pr 91` 误匹配 `pr 919` 或被 PR 标题正文劫持；若 `groupNameTemplate` 本身以固定前缀 + `{{prNumber}}` + 分隔符开头（如 `pr {{prNumber}} {{title}}`），也会自动推导出同等严格的边界前缀参与查重。

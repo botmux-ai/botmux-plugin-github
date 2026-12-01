@@ -241,12 +241,13 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
       onNewCommit: true,
       mentionKickoffOnNewCommit: true,
       newCommitPromptTemplate: 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}',
+      ignoreCommitAuthorsText: ' review-bot, bot@example.invalid\nReview Bot\nreview-bot ',
       existingGroupPrefixTemplate: 'pr {{prNumber}}',
     };
     assert.equal(
       countCustomizedAdvancedFields(customized),
-      4,
-      'onNewCommit + mentionKickoffOnNewCommit + newCommitPromptTemplate + existingGroupPrefixTemplate = 4',
+      5,
+      'onNewCommit + ignoreCommitAuthors + mentionKickoffOnNewCommit + newCommitPromptTemplate + existingGroupPrefixTemplate = 5',
     );
     assert.equal(validateRuleDraft(customized, [], null), null);
 
@@ -263,6 +264,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     const rule = validateRepoRule(draftToRule(customized), 0);
     assert.equal(rule.mentionKickoffOnNewCommit, true);
     assert.equal(rule.newCommitPromptTemplate, 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}');
+    assert.deepEqual(rule.ignoreCommitAuthors, ['review-bot', 'bot@example.invalid', 'Review Bot']);
     assert.equal(rule.existingGroupPrefixTemplate, 'pr {{prNumber}}');
     assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(rule)), 0), rule);
 

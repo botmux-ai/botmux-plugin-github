@@ -61,6 +61,24 @@ export class GitHubRateLimitPausedError extends Error {
   }
 }
 
+interface RawGitHubCommit {
+  author?: { login?: unknown } | null;
+  committer?: { login?: unknown } | null;
+  commit?: {
+    author?: { name?: unknown; email?: unknown } | null;
+    committer?: { name?: unknown; email?: unknown } | null;
+  } | null;
+}
+
+export interface GitHubCommitIdentity {
+  authorLogin?: string;
+  committerLogin?: string;
+  authorName?: string;
+  authorEmail?: string;
+  committerName?: string;
+  committerEmail?: string;
+}
+
 interface RawGitHubPr {
   number?: unknown;
   title?: unknown;
@@ -97,6 +115,12 @@ function headerFirst(
   const val = headers[name.toLowerCase()] ?? headers[name];
   if (Array.isArray(val)) return val[0] ?? '';
   return typeof val === 'string' ? val.trim() : '';
+}
+
+function parseCommitIdentityString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
 
 function parsePrObject(repo: string, raw: RawGitHubPr): PullRequestInfo | null {
@@ -805,6 +829,33 @@ export class GitHubClient {
       throw new Error(`Invalid pull request payload for ${repoSlug}#${prNumber}`);
     }
     return pr;
+  }
+
+  async getCommitIdentity(
+    owner: string,
+    repo: string,
+    headSha: string,
+    opts?: { priority?: 'core' | 'non_core'; signal?: AbortSignal },
+  ): Promise<GitHubCommitIdentity> {
+    const { res } = await this.request({
+      method: 'GET',
+      path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(headSha)}`,
+      resource: 'core',
+      priority: opts?.priority ?? 'non_core',
+      signal: opts?.signal,
+    });
+    const raw = JSON.parse(res.body.toString('utf8')) as RawGitHubCommit | null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`Invalid commit payload for ${owner}/${repo}@${headSha}`);
+    }
+    return {
+      authorLogin: parseCommitIdentityString(raw.author?.login),
+      committerLogin: parseCommitIdentityString(raw.committer?.login),
+      authorName: parseCommitIdentityString(raw.commit?.author?.name),
+      authorEmail: parseCommitIdentityString(raw.commit?.author?.email),
+      committerName: parseCommitIdentityString(raw.commit?.committer?.name),
+      committerEmail: parseCommitIdentityString(raw.commit?.committer?.email),
+    };
   }
 
   async listIssueComments(

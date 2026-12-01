@@ -359,6 +359,10 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
       false,
     ),
     onNewCommit: assertOptionalBoolean(raw.onNewCommit, `${prefix}.onNewCommit`, false),
+    ignoreCommitAuthors: assertOptionalStringArray(
+      raw.ignoreCommitAuthors,
+      `${prefix}.ignoreCommitAuthors`,
+    ),
     ...(mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitPromptTemplate ? { newCommitPromptTemplate } : {}),
     onPrClosed: assertOptionalBoolean(raw.onPrClosed, `${prefix}.onPrClosed`, false),
@@ -616,6 +620,7 @@ export function redactConfig(cfg: PluginConfig): RedactedPluginConfig {
       triggerOn: [...r.triggerOn],
       authorAllowlist: [...r.authorAllowlist],
       authorDenylist: [...r.authorDenylist],
+      ignoreCommitAuthors: [...(r.ignoreCommitAuthors ?? [])],
       labelAllowlist: [...r.labelAllowlist],
       labelDenylist: [...r.labelDenylist],
       memberBotAppIds: [...r.memberBotAppIds],
@@ -881,6 +886,7 @@ export function computeRuleFilterHash(rule: RepoRule): string {
     labelAllowlist: [...rule.labelAllowlist].map(s => s.toLowerCase()).sort(),
     labelDenylist: [...rule.labelDenylist].map(s => s.toLowerCase()).sort(),
     onNewCommit: rule.onNewCommit,
+    ignoreCommitAuthors: [...(rule.ignoreCommitAuthors ?? [])].map(s => s.toLowerCase()).sort(),
     onPrClosed: rule.onPrClosed,
   });
   return createHash('sha256').update(payload).digest('hex').slice(0, 16);

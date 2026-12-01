@@ -240,6 +240,63 @@ describe('Config validation & write-only secret tri-state merging', () => {
       ConfigValidationError,
     );
   });
+
+  it('validates ignoreCommitAuthors with trimmed non-empty deduplication and preserves it in redacted config', () => {
+    const legacy = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule()],
+    });
+    assert.deepEqual(legacy.repos[0]?.ignoreCommitAuthors, []);
+
+    const configured = applyConfigPatch(createDefaultConfig(), {
+      repos: [
+        makeRule({
+          ignoreCommitAuthors: [
+            '  review-bot  ',
+            'Review Bot',
+            'bot@example.invalid',
+            '',
+            '   ',
+            'review-bot',
+          ],
+        }),
+      ],
+    });
+    assert.deepEqual(configured.repos[0]?.ignoreCommitAuthors, [
+      'review-bot',
+      'Review Bot',
+      'bot@example.invalid',
+    ]);
+
+    const redacted = redactConfig(configured);
+    assert.deepEqual(redacted.repos[0]?.ignoreCommitAuthors, [
+      'review-bot',
+      'Review Bot',
+      'bot@example.invalid',
+    ]);
+    redacted.repos[0]?.ignoreCommitAuthors?.push('another-bot');
+    assert.deepEqual(configured.repos[0]?.ignoreCommitAuthors, [
+      'review-bot',
+      'Review Bot',
+      'bot@example.invalid',
+    ]);
+
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({ ignoreCommitAuthors: 'review-bot' as unknown as string[] }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ ignoreCommitAuthors: ['review-bot', 42 as unknown as string] })],
+        }),
+      ConfigValidationError,
+    );
+  });
 });
 
 describe('Repository rule matcher', () => {
