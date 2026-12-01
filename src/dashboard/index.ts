@@ -1648,6 +1648,28 @@ export default function GitHubPluginDashboard(props: {
                       'data-section': 'new-commit-options',
                     },
                     h(
+                      'div',
+                      { style: { marginBottom: '10px' } },
+                      h(
+                        'label',
+                        { style: STYLES.label },
+                        '忽略指定提交者的新提交（可选）',
+                      ),
+                      h('textarea', {
+                        style: { ...STYLES.input, minHeight: '56px' },
+                        'data-field': 'ignore-commit-authors',
+                        value: ruleDraft.ignoreCommitAuthorsText,
+                        placeholder: 'review-bot, bot@example.invalid\nReview Bot',
+                        onChange: (e: { target: { value: string } }) =>
+                          setRuleDraft({ ...ruleDraft, ignoreCommitAuthorsText: e.target.value }),
+                      }),
+                      h(
+                        'div',
+                        { style: STYLES.hint },
+                        '支持逗号/换行分隔，可填 GitHub login 或 git author/committer name/email；trim 后按大小写不敏感精确匹配。命中时不发送新提交消息，但会推进已处理 SHA；留空不会增加 GitHub API 请求。',
+                      ),
+                    ),
+                    h(
                       'label',
                       {
                         style: {
@@ -1709,11 +1731,12 @@ export default function GitHubPluginDashboard(props: {
                     ),
                   )
                 : ruleDraft.mentionKickoffOnNewCommit ||
-                    ruleDraft.newCommitPromptTemplate.trim().length > 0
+                    ruleDraft.newCommitPromptTemplate.trim().length > 0 ||
+                    ruleDraft.ignoreCommitAuthorsText.trim().length > 0
                   ? h(
                       'div',
                       { style: { ...STYLES.hint, marginTop: '8px' } },
-                      '已保存新提交唤醒或自定义提醒模板，勾选上方「新提交通知群内」后生效。',
+                      '已保存新提交过滤、唤醒或自定义提醒模板，勾选上方「新提交通知群内」后生效。',
                     )
                   : null,
             )

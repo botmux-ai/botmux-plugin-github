@@ -60,6 +60,7 @@ export interface RepoRule {
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
   onNewCommit: boolean;
+  ignoreCommitAuthors?: string[];
   mentionKickoffOnNewCommit?: boolean;
   newCommitPromptTemplate?: string;
   onPrClosed: boolean;

@@ -967,9 +967,13 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         target: { value: 'Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}' },
       });
       tNew = hNew.render();
+      (findElements(tNew, el => el.props['data-field'] === 'ignore-commit-authors')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'review-bot, bot@example.invalid\nReview Bot' },
+      });
+      tNew = hNew.render();
 
       const badgeNew = findElements(tNew, el => el.props['data-badge'] === 'rule-customized-count')[0]!;
-      assert.ok(JSON.stringify(badgeNew).includes('已自定义 4 项'));
+      assert.ok(JSON.stringify(badgeNew).includes('已自定义 5 项'));
 
       (findElements(tNew, el => el.props['data-action'] === 'save-rule')[0]!.props.onClick as () => void)();
       await waitFor(
@@ -984,6 +988,11 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       )!;
       assert.equal(persistedNew.existingGroupPrefixTemplate, 'pr {{prNumber}}');
       assert.equal(persistedNew.mentionKickoffOnNewCommit, true);
+      assert.deepEqual(persistedNew.ignoreCommitAuthors, [
+        'review-bot',
+        'bot@example.invalid',
+        'Review Bot',
+      ]);
       assert.equal(
         persistedNew.newCommitPromptTemplate,
         'Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}',

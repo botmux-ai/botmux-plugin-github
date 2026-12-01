@@ -66,6 +66,7 @@ export interface RuleDraft {
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
   onNewCommit: boolean;
+  ignoreCommitAuthorsText: string;
   mentionKickoffOnNewCommit: boolean;
   newCommitPromptTemplate: string;
   onPrClosed: boolean;
@@ -232,6 +233,7 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     setTopNotice: true,
     postShareLinkToPr: true,
     onNewCommit: false,
+    ignoreCommitAuthorsText: '',
     mentionKickoffOnNewCommit: false,
     newCommitPromptTemplate: '',
     onPrClosed: false,
@@ -263,6 +265,7 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     setTopNotice: rule.setTopNotice,
     postShareLinkToPr: rule.postShareLinkToPr,
     onNewCommit: rule.onNewCommit,
+    ignoreCommitAuthorsText: (rule.ignoreCommitAuthors ?? []).join('\n'),
     mentionKickoffOnNewCommit: rule.mentionKickoffOnNewCommit === true,
     newCommitPromptTemplate: rule.newCommitPromptTemplate ?? '',
     onPrClosed: rule.onPrClosed,
@@ -309,6 +312,7 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     setTopNotice: draft.setTopNotice,
     postShareLinkToPr: draft.postShareLinkToPr,
     onNewCommit: draft.onNewCommit,
+    ignoreCommitAuthors: splitCsv(draft.ignoreCommitAuthorsText),
     ...(draft.mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitTpl ? { newCommitPromptTemplate: newCommitTpl } : {}),
     onPrClosed: draft.onPrClosed,
@@ -391,6 +395,7 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.setTopNotice !== true) count++;
   if (draft.postShareLinkToPr !== true) count++;
   if (draft.onNewCommit !== false) count++;
+  if (splitCsv(draft.ignoreCommitAuthorsText).length > 0) count++;
   if (draft.mentionKickoffOnNewCommit === true) count++;
   if (draft.newCommitPromptTemplate.trim().length > 0) count++;
   if (draft.onPrClosed !== false) count++;

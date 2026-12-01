@@ -22,8 +22,10 @@ import {
 } from '../config/schema.ts';
 import { StateStore, makeEventDedupKey, makePrKey } from '../state/store.ts';
 import {
+  GitHubApiError,
   GitHubClient,
   GitHubRateLimitPausedError,
+  type GitHubCommitIdentity,
 } from '../github/client.ts';
 import type { GhCliRunner } from '../github/auth.ts';
 import {
@@ -81,6 +83,50 @@ class GenerationAbortedError extends Error {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === 'AbortError' || (err as { code?: string }).code === 'GENERATION_ABORTED');
+}
+
+function isGitHubRateLimitError(err: unknown): boolean {
+  return (
+    err instanceof GitHubRateLimitPausedError ||
+    (err instanceof GitHubApiError && err.rateLimited)
+  );
+}
+
+interface IgnoredCommitAuthorMatch {
+  ruleItem: string;
+  field: string;
+}
+
+function matchIgnoredCommitAuthor(
+  rule: RepoRule,
+  identity: GitHubCommitIdentity,
+): IgnoredCommitAuthorMatch | undefined {
+  const ignored = new Map<string, string>();
+  for (const configured of rule.ignoreCommitAuthors ?? []) {
+    const trimmed = configured.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.toLowerCase();
+    if (!ignored.has(normalized)) ignored.set(normalized, trimmed);
+  }
+  if (ignored.size === 0) return undefined;
+
+  const candidates: Array<{ field: string; value: string | undefined }> = [
+    { field: 'author.login', value: identity.authorLogin },
+    { field: 'committer.login', value: identity.committerLogin },
+    { field: 'commit.author.name', value: identity.authorName },
+    { field: 'commit.author.email', value: identity.authorEmail },
+    { field: 'commit.committer.name', value: identity.committerName },
+    { field: 'commit.committer.email', value: identity.committerEmail },
+  ];
+  for (const candidate of candidates) {
+    const value = candidate.value?.trim();
+    if (!value) continue;
+    const ruleItem = ignored.get(value.toLowerCase());
+    if (ruleItem) {
+      return { ruleItem, field: candidate.field };
+    }
+  }
+  return undefined;
 }
 
 export class GitHubWatcher {
@@ -926,7 +972,75 @@ export class GitHubWatcher {
     }
 
     this.assertGenerationCurrent(guard);
-    const { bridge } = this.ensureClients(state.rateLimits);
+    const { github, bridge } = this.ensureClients(state.rateLimits);
+
+    if ((rule.ignoreCommitAuthors?.length ?? 0) > 0) {
+      const [owner, repo] = rule.repo.split('/');
+      if (!owner || !repo) {
+        throw new Error(`Invalid repository slug: ${rule.repo}`);
+      }
+
+      let identity: GitHubCommitIdentity;
+      try {
+        identity = await github.getCommitIdentity(owner, repo, pr.headSha, {
+          signal: guard?.signal,
+        });
+      } catch (err) {
+        if (isAbortError(err) || isGitHubRateLimitError(err)) throw err;
+        await this.stateStore.appendEvent({
+          level: 'warn',
+          kind: 'pr_new_commit_author_lookup_failed',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: group.chatId,
+          message: `Failed to read commit author for new head ${pr.headSha.slice(0, 12)}; will retry without advancing the group head: ${formatSafeError(err, this.registry)}`,
+          details: { headSha: pr.headSha, willRetry: true },
+        });
+        throw err;
+      }
+      this.assertGenerationCurrent(guard);
+
+      const ignored = matchIgnoredCommitAuthor(rule, identity);
+      if (ignored) {
+        const nowIso = new Date(this.now()).toISOString();
+        await this.stateStore.update(s => {
+          if (guard && !this.isGuardActive(guard)) return;
+          const g = s.prGroups[prKey];
+          if (g) {
+            g.lastHeadSha = pr.headSha;
+            g.updatedAt = nowIso;
+          }
+          Object.defineProperty(s.processedEvents, dedupKey, {
+            value: nowIso,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        });
+        this.assertGenerationCurrent(guard);
+        await this.stateStore.appendEvent({
+          level: 'info',
+          kind: 'pr_new_commit_ignored_author',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: group.chatId,
+          message: `Ignored new head ${pr.headSha.slice(0, 12)} from configured commit author (${ignored.field})`,
+          details: {
+            headSha: pr.headSha,
+            matchedRuleItem: ignored.ruleItem,
+            matchedField: ignored.field,
+          },
+        });
+        return {
+          repo: rule.repo,
+          prNumber: pr.number,
+          action: 'skip_filtered',
+          reason: 'ignored_commit_author',
+          chatId: group.chatId,
+        };
+      }
+    }
+
     const kickoffBotAppId =
       rule.mentionKickoffOnNewCommit === true && rule.kickoffBotAppId
         ? rule.kickoffBotAppId
@@ -1334,9 +1448,19 @@ export class GitHubWatcher {
         } catch (err) {
           if (isAbortError(err) || !this.isGenerationCurrent(pollGen, signal)) return;
           const reason = formatSafeError(err, this.registry);
-          failedPrNumbers.add(prNumber);
-          if (!firstErrorReason) firstErrorReason = reason;
-          actions.push({ repo: rule.repo, prNumber, action: 'error', reason });
+          if (isGitHubRateLimitError(err)) {
+            deferredPrNumbers.add(prNumber);
+            actions.push({
+              repo: rule.repo,
+              prNumber,
+              action: 'skip_rate_limited',
+              reason: err instanceof GitHubRateLimitPausedError ? err.reason : reason,
+            });
+          } else {
+            failedPrNumbers.add(prNumber);
+            if (!firstErrorReason) firstErrorReason = reason;
+            actions.push({ repo: rule.repo, prNumber, action: 'error', reason });
+          }
         }
       };
 
