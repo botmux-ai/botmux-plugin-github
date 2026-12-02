@@ -111,7 +111,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
         baseBranches: ['main', 'release'],
         authorDenylist: ['dependabot[bot]'],
         bindWorkingDir: '/srv/acme/service',
-        groupNameTemplate: 'pr {{prNumber}} {{title}}',
+        groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
         setTopNotice: true,
         postShareLinkToPr: true,
         onNewCommit: true,
