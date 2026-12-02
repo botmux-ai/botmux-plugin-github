@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { PrMetadataMode, PullRequestInfo } from '../types.ts';
 import { DEFAULT_PR_METADATA_MODE, MAX_IPC_TEXT_BYTES } from '../types.ts';
+import {
+  buildStrictPrefixRegex,
+  deriveGroupPrefixTemplateFromGroupNameTemplate,
+  extractRepoName,
+} from '../config/prefix.ts';
 
 // ANSI CSI and OSC escape sequences
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -359,8 +364,10 @@ export function renderSafeGroupName(template: string, pr: PullRequestInfo): stri
     neutralizeMentions: true,
   });
 
+  const repoName = extractRepoName(pr.repo);
   const rendered = renderTemplateSafe(template, {
     repo: pr.repo,
+    repoName,
     prNumber: String(pr.number),
     pr: String(pr.number),
     title: safeTitle,
@@ -382,6 +389,32 @@ export function renderSafeGroupName(template: string, pr: PullRequestInfo): stri
   const fullMarker = `[${pr.repo}#${pr.number}]`;
   const repoEsc = pr.repo.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const prPrefixRe = new RegExp(`^PR\\s*#${pr.number}\\s+${repoEsc}(?=$|[\\s\\-:])`, 'i');
+
+  // If the operator template itself starts with a validated start-anchored PR prefix
+  // (e.g. `{{repoName}}#{{prNumber}} {{title}}`, `botmux#{{prNumber}} {{title}}`, `pr {{prNumber}} {{title}}`),
+  // honor that prefix directly when bounded <= 64 code points instead of force-prepending `[owner/repo#N]`.
+  const derivedPrefixTpl = deriveGroupPrefixTemplateFromGroupNameTemplate(template);
+  const derivedPrefixRe = derivedPrefixTpl
+    ? buildStrictPrefixRegex(derivedPrefixTpl, pr.repo, pr.number)
+    : null;
+  const derivedRenderedPrefix = derivedPrefixTpl
+    ? renderTemplateSafe(derivedPrefixTpl, {
+        repo: pr.repo,
+        repoName,
+        prNumber: String(pr.number),
+      }).trim()
+    : '';
+  const hasBoundedDerivedPrefix =
+    Boolean(derivedPrefixRe && derivedPrefixRe.test(cleaned)) &&
+    Array.from(derivedRenderedPrefix).length > 0 &&
+    Array.from(derivedRenderedPrefix).length <= 64;
+
+  if (hasBoundedDerivedPrefix) {
+    return Array.from(cleaned).length <= MAX_GROUP_NAME_CODE_POINTS
+      ? cleaned
+      : truncateCodePoints(cleaned, MAX_GROUP_NAME_CODE_POINTS).trim();
+  }
+
   const startsWithTrustedPrefix =
     cleaned.toLowerCase().startsWith(marker.toLowerCase()) ||
     cleaned.toLowerCase().startsWith(fullMarker.toLowerCase()) ||
