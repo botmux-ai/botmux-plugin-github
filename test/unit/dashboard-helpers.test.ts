@@ -90,7 +90,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     assert.equal(validated.creatorBotAppId, 'cli_creator_1');
     assert.deepEqual(validated.memberBotAppIds, ['cli_review_b']);
     assert.equal(validated.kickoffBotAppId, 'cli_review_b');
-    assert.equal(validated.groupNameTemplate, 'pr {{prNumber}} {{title}}');
+    assert.equal(validated.groupNameTemplate, '{{repoName}}#{{prNumber}} {{title}}');
     assert.deepEqual(validated.triggerOn, ['opened', 'ready_for_review']);
     assert.equal(validated.ignoreDrafts, true);
     assert.equal(validated.setTopNotice, true);
@@ -111,7 +111,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
         baseBranches: ['main', 'release'],
         authorDenylist: ['dependabot[bot]'],
         bindWorkingDir: '/srv/acme/service',
-        groupNameTemplate: 'pr {{prNumber}} {{title}}',
+        groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
         setTopNotice: true,
         postShareLinkToPr: true,
         onNewCommit: true,

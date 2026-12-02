@@ -1511,7 +1511,7 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'div',
                   { style: STYLES.hint },
-                  '支持变量：{{prNumber}}、{{title}}、{{repo}}、{{author}}',
+                  '支持变量：{{repoName}}、{{prNumber}}、{{title}}、{{repo}}、{{author}}（如 {{repoName}}#{{prNumber}} {{title}}）',
                 ),
               ),
               h(

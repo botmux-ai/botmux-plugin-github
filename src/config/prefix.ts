@@ -1,10 +1,16 @@
 const PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
 const PR_NUMBER_TOKEN_RE = /\{\{\s*prNumber\s*\}\}/;
-const ALLOWED_PREFIX_VARS = new Set(['prNumber', 'repo']);
+const ALLOWED_PREFIX_VARS = new Set(['prNumber', 'repo', 'repoName']);
 const CONTROL_OR_NEWLINE_RE = /[\r\n\t\x00-\x1f\x7f]/;
 const ADJACENT_PLACEHOLDERS_RE =
-  /\{\{\s*repo\s*\}\}\{\{\s*prNumber\s*\}\}|\{\{\s*prNumber\s*\}\}\{\{\s*repo\s*\}\}/;
+  /\{\{\s*(?:repo|repoName)\s*\}\}\{\{\s*prNumber\s*\}\}|\{\{\s*prNumber\s*\}\}\{\{\s*(?:repo|repoName)\s*\}\}/;
 const PR_NUMBER_FOLLOWED_BY_ALNUM_RE = /\{\{\s*prNumber\s*\}\}[0-9A-Za-z]/;
+
+export function extractRepoName(repo: string): string {
+  const trimmed = repo.trim();
+  const slashIdx = trimmed.lastIndexOf('/');
+  return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
 
 export const MAX_GROUP_PREFIX_TEMPLATE_CODE_POINTS = 64;
 const MAX_STATIC_PREFIX_CODE_POINTS = 40;
@@ -52,13 +58,13 @@ export function validateExistingGroupPrefixTemplate(raw: string): PrefixTemplate
       continue;
     }
     if (varName === 'prNumber') hasPrNumber = true;
-    if (varName === 'repo') hasRepo = true;
+    if (varName === 'repo' || varName === 'repoName') hasRepo = true;
   }
 
   if (unknownVars.length > 0) {
     return {
       ok: false,
-      error: `existingGroupPrefixTemplate only allows {{prNumber}} and {{repo}} placeholders (unsupported: ${unknownVars.join(', ')})`,
+      error: `existingGroupPrefixTemplate only allows {{prNumber}}, {{repo}}, and {{repoName}} placeholders (unsupported: ${unknownVars.join(', ')})`,
     };
   }
   if (!hasPrNumber) {
@@ -132,7 +138,7 @@ export function deriveGroupPrefixTemplateFromGroupNameTemplate(
   const after = trimmed.slice(prMatch.index + prToken.length);
 
   // Reject if untrusted/unsupported placeholders appear before {{prNumber}}
-  const beforeWithoutRepo = before.replace(/\{\{\s*repo\s*\}\}/g, '');
+  const beforeWithoutRepo = before.replace(/\{\{\s*(?:repo|repoName)\s*\}\}/g, '');
   if (beforeWithoutRepo.includes('{{') || beforeWithoutRepo.includes('}}')) {
     return null;
   }
@@ -143,13 +149,13 @@ export function deriveGroupPrefixTemplateFromGroupNameTemplate(
   } else if (/^[)\]}】]/.test(after)) {
     const closeChar = after[0]!;
     const rest = after.slice(1);
-    // Delimiter after trailing {{repo}} excludes `-` because `-` is valid inside GitHub repo names.
-    const trailingRepo = /^([\s\-:：]+\{\{\s*repo\s*\}\})(?:$|[\s:：)\]}】])/.exec(rest);
+    // Delimiter after trailing {{repo}}/{{repoName}} excludes `-` because `-` is valid inside GitHub repo names.
+    const trailingRepo = /^([\s\-:：]+\{\{\s*(?:repo|repoName)\s*\}\})(?:$|[\s:：)\]}】])/.exec(rest);
     candidate = trailingRepo
       ? `${before}${prToken}${closeChar}${trailingRepo[1]}`
       : `${before}${prToken}${closeChar}`;
   } else if (/^[\s\-:：]/.test(after)) {
-    const trailingRepo = /^([\s\-:：]+\{\{\s*repo\s*\}\})(?:$|[\s:：)\]}】])/.exec(after);
+    const trailingRepo = /^([\s\-:：]+\{\{\s*(?:repo|repoName)\s*\}\})(?:$|[\s:：)\]}】])/.exec(after);
     candidate = trailingRepo ? `${before}${prToken}${trailingRepo[1]}` : `${before}${prToken}`;
   } else {
     // No delimiter after {{prNumber}} (e.g. `pr {{prNumber}}x {{title}}`) -> refuse to derive
@@ -178,9 +184,12 @@ export function buildStrictPrefixRegex(
   const check = validateExistingGroupPrefixTemplate(prefixTemplate);
   if (!check.ok || !check.normalized) return null;
 
-  const endsWithRepoPlaceholder = /\{\{\s*repo\s*\}\}$/.test(check.normalized);
+  const endsWithRepoPlaceholder = /\{\{\s*(?:repo|repoName)\s*\}\}$/.test(check.normalized);
+  const repoName = extractRepoName(repo);
   const rendered = check.normalized
-    .replace(PLACEHOLDER_RE, (_m, key: string) => (key === 'repo' ? repo : String(prNumber)))
+    .replace(PLACEHOLDER_RE, (_m, key: string) =>
+      key === 'repo' ? repo : key === 'repoName' ? repoName : String(prNumber),
+    )
     .trim();
   if (!rendered) return null;
 

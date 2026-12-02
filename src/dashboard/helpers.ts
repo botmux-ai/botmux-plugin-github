@@ -16,7 +16,7 @@ import {
 import { validateExistingGroupPrefixTemplate } from '../config/prefix.ts';
 
 export const PRESET_RULE_NAME = 'PR 自动拉群评审';
-export const PRESET_GROUP_NAME_TEMPLATE = 'pr {{prNumber}} {{title}}';
+export const PRESET_GROUP_NAME_TEMPLATE = '{{repoName}}#{{prNumber}} {{title}}';
 export const PRESET_KICKOFF_PROMPT_TEMPLATE = DEFAULT_KICKOFF_PROMPT_TEMPLATE;
 
 export const REPO_SLUG_RE =

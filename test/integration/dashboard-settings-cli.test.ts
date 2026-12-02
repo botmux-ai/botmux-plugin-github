@@ -514,7 +514,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       assert.equal(createdRule.creatorBotAppId, 'cli_creator_online');
       assert.deepEqual(createdRule.memberBotAppIds, ['cli_reviewer_a', 'cli_reviewer_b']);
       assert.equal(createdRule.kickoffBotAppId, 'cli_reviewer_b');
-      assert.equal(createdRule.groupNameTemplate, 'pr {{prNumber}} {{title}}');
+      assert.equal(createdRule.groupNameTemplate, '{{repoName}}#{{prNumber}} {{title}}');
       assert.deepEqual(createdRule.triggerOn, ['opened', 'ready_for_review']);
       assert.equal(createdRule.ignoreDrafts, true);
       assert.equal(createdRule.setTopNotice, true);
@@ -544,7 +544,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
                 baseBranches: ['main', 'release'],
                 authorDenylist: ['dependabot[bot]'],
                 bindWorkingDir: '/srv/botmux',
-                groupNameTemplate: 'pr {{prNumber}} {{title}}',
+                groupNameTemplate: '{{repoName}}#{{prNumber}} {{title}}',
                 setTopNotice: true,
                 postShareLinkToPr: true,
               },
@@ -651,7 +651,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
                 baseBranches: ['release,2026', 'main'],
                 labelAllowlist: ['priority,high'],
                 labelDenylist: ['wip,hold'],
-                groupNameTemplate: 'pr {{prNumber}} {{title}}',
+                groupNameTemplate: '{{repoName}}#{{prNumber}} {{title}}',
                 setTopNotice: true,
                 postShareLinkToPr: true,
               },

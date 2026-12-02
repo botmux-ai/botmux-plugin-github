@@ -324,6 +324,15 @@ export function groupNameMatchesPr(
   const prPrefixRe = new RegExp(`^PR\\s*#${prNumber}\\s+${repoEsc}(?=$|[\\s:：])`, 'i');
   if (prPrefixRe.test(normExisting)) return true;
 
+  // Match concise `repoName#N` prefix (e.g. `botmux#4262 ...`) with strict trailing boundary
+  const slashIdx = repo.lastIndexOf('/');
+  const repoName = slashIdx >= 0 && slashIdx < repo.length - 1 ? repo.slice(slashIdx + 1) : repo;
+  if (repoName) {
+    const repoNameEsc = escapeRegExp(repoName);
+    const shortRepoHashRe = new RegExp(`^${repoNameEsc}#${prNumber}(?=$|[\\s\\-:：])`, 'i');
+    if (shortRepoHashRe.test(normExisting)) return true;
+  }
+
   const explicitPrefix = opts?.existingGroupPrefixTemplate?.trim() ?? '';
   const effectiveCustomTemplate = explicitPrefix
     ? explicitPrefix

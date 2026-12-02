@@ -177,6 +177,29 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
     assert.equal(groupNameMatchesPr('[acme/demo-repo#42]Fix v2', '[acme/demo-repo#42]Fix', 'acme/demo-repo', 42), true);
     assert.equal(groupNameMatchesPr(renderedLong, 'other', maxSlug, 12345678), false);
     assert.equal(groupNameMatchesPr(renderedLong, 'other', `${maxOwner}/${'x'.repeat(100)}`, 123456789), false);
+
+    // Concise `{{repoName}}#{{prNumber}} {{title}}` format is honored without force-prepending `[owner/repo#N]`
+    const shortNamePr = makePr({
+      repo: 'deepcoldy/botmux',
+      number: 4262,
+      title: 'fix(cli): 在建群或绑定前校验会话发布的摘要输入',
+    });
+    const shortGroup = renderSafeGroupName('{{repoName}}#{{prNumber}} {{title}}', shortNamePr);
+    assert.equal(shortGroup, 'botmux#4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
+    assert.equal(groupNameMatchesPr(shortGroup, shortGroup, 'deepcoldy/botmux', 4262), true);
+    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 4262), true);
+    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 426), false);
+    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 42), false);
+    assert.equal(
+      groupNameMatchesPr('botmux#42620 other pr', 'other', 'deepcoldy/botmux', 4262),
+      false,
+    );
+    // `pr {{prNumber}} {{title}}` is also honored without force-prepending `[owner/repo#N]`
+    const legacyStyleGroup = renderSafeGroupName('pr {{prNumber}} {{title}}', shortNamePr);
+    assert.equal(legacyStyleGroup, 'pr 4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
+    // Unanchored template without PR prefix still falls back safely to canonical `[owner/repo#N]`
+    const unanchoredGroup = renderSafeGroupName('{{title}}', shortNamePr);
+    assert.ok(unanchoredGroup.startsWith('[deepcoldy/botmux#4262] '));
   });
 
   it('defaults kickoff prompt to XML-free none mode, supports compact mode, and preserves full XML envelope in xml mode within <= 8192 bytes', () => {
