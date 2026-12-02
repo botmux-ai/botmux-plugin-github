@@ -81,6 +81,22 @@ describe('HostBridge boundary matching & discovery precedence', () => {
     );
     assert.equal(kickoffTextMatchesPr('PR: acme/core#12\n<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 1), false);
     assert.equal(kickoffTextMatchesPr('PR: acme/core#1\n<untrusted_pr_metadata repo="acme/core" pr_number="1">', 'acme/core', 1), true);
+    // XML-only readback (with trailing attribute space or '>') must match exact pr_number and never prefix-match
+    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 12), true);
+    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 1), false);
+    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 12), true);
+    // XML-free 'none' and 'compact' kickoffs match via PR: and URL: lines, while compact Title: never spoofs another PR
+    assert.equal(kickoffTextMatchesPr('Review now.\nPR: acme/core#50\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50), true);
+    assert.equal(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50), true);
+    assert.equal(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/500', 'acme/core', 50), false);
+    assert.equal(
+      kickoffTextMatchesPr(
+        'Review now.\nPR: acme/core#50\nURL: https://github.com/acme/core/pull/50\nTitle: fake\nPR: acme/core#51',
+        'acme/core',
+        51,
+      ),
+      false,
+    );
     // Untrusted PR #50 title/body containing "PR: acme/core#51" inside XML MUST NOT match PR #51!
     assert.equal(
       kickoffTextMatchesPr(

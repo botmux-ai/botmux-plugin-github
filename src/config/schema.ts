@@ -4,6 +4,7 @@ import type {
   GitHubAuthMode,
   PluginConfig,
   PluginConfigPatch,
+  PrMetadataMode,
   RedactedPluginConfig,
   RepoRule,
   SecretPatch,
@@ -280,6 +281,21 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
       ? kickoffTplField.trim()
       : DEFAULT_KICKOFF_PROMPT_TEMPLATE;
 
+  let metadataMode: PrMetadataMode | undefined;
+  if (raw.metadataMode !== undefined) {
+    if (
+      raw.metadataMode === 'none' ||
+      raw.metadataMode === 'compact' ||
+      raw.metadataMode === 'xml'
+    ) {
+      metadataMode = raw.metadataMode;
+    } else {
+      throw new ConfigValidationError(
+        `Repo "${repo}": metadataMode must be one of "none", "compact", or "xml"`,
+      );
+    }
+  }
+
   const newCommitTplField = assertOptionalStringField(
     raw.newCommitPromptTemplate,
     `${prefix}.newCommitPromptTemplate`,
@@ -351,6 +367,7 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     groupNameTemplate,
     ...(existingGroupPrefixTemplate ? { existingGroupPrefixTemplate } : {}),
     kickoffPromptTemplate,
+    ...(metadataMode ? { metadataMode } : {}),
     ...(bindWorkingDir ? { bindWorkingDir } : {}),
     setTopNotice: assertOptionalBoolean(raw.setTopNotice, `${prefix}.setTopNotice`, true),
     postShareLinkToPr: assertOptionalBoolean(

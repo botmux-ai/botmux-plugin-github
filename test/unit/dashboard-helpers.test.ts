@@ -234,10 +234,12 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     assert.equal(preset.mentionKickoffOnNewCommit, false);
     assert.equal(preset.newCommitPromptTemplate, '');
     assert.equal(preset.existingGroupPrefixTemplate, '');
+    assert.equal(preset.metadataMode, 'none');
 
     const customized = {
       ...preset,
       repo: 'acme/enhanced',
+      metadataMode: 'compact' as const,
       onNewCommit: true,
       mentionKickoffOnNewCommit: true,
       newCommitPromptTemplate: 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}',
@@ -246,8 +248,8 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     };
     assert.equal(
       countCustomizedAdvancedFields(customized),
-      5,
-      'onNewCommit + ignoreCommitAuthors + mentionKickoffOnNewCommit + newCommitPromptTemplate + existingGroupPrefixTemplate = 5',
+      6,
+      'metadataMode + onNewCommit + ignoreCommitAuthors + mentionKickoffOnNewCommit + newCommitPromptTemplate + existingGroupPrefixTemplate = 6',
     );
     assert.equal(validateRuleDraft(customized, [], null), null);
 
@@ -262,6 +264,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
 
     // Round-trip through draftToRule -> validateRepoRule -> ruleToDraft -> draftToRule
     const rule = validateRepoRule(draftToRule(customized), 0);
+    assert.equal(rule.metadataMode, 'compact');
     assert.equal(rule.mentionKickoffOnNewCommit, true);
     assert.equal(rule.newCommitPromptTemplate, 'Re-review {{repo}}#{{prNumber}} @ {{shortHeadSha}}');
     assert.deepEqual(rule.ignoreCommitAuthors, ['review-bot', 'bot@example.invalid', 'Review Bot']);

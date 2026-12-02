@@ -297,6 +297,29 @@ describe('Config validation & write-only secret tri-state merging', () => {
       ConfigValidationError,
     );
   });
+
+  it('validates metadataMode ("none" | "compact" | "xml") with backward-compatible omission and preserves it in redacted config', () => {
+    const legacy = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule()],
+    });
+    assert.equal(legacy.repos[0]?.metadataMode, undefined);
+
+    for (const mode of ['none', 'compact', 'xml'] as const) {
+      const cfg = applyConfigPatch(createDefaultConfig(), {
+        repos: [makeRule({ metadataMode: mode })],
+      });
+      assert.equal(cfg.repos[0]?.metadataMode, mode);
+      assert.equal(redactConfig(cfg).repos[0]?.metadataMode, mode);
+    }
+
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ metadataMode: 'full' as unknown as 'xml' })],
+        }),
+      ConfigValidationError,
+    );
+  });
 });
 
 describe('Repository rule matcher', () => {
