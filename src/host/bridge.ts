@@ -384,7 +384,7 @@ export function kickoffTextMatchesPr(
   if (headerLineRe.test(trustedPrefix)) return true;
 
   const urlLineRe = new RegExp(
-    `^URL:\\s*https?://[^/\\s]+/${repoEsc}/pull/${prNumber}(?:[/?#]\\S*)?\\s*$`,
+    `(?:^URL:\\s*|\\b)https?://[^/\\s]+/${repoEsc}/pull/${prNumber}(?=$|[/?#\\s）)])`,
     'im',
   );
   return urlLineRe.test(trustedPrefix);

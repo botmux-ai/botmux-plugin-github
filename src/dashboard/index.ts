@@ -27,6 +27,7 @@ import {
   countCustomizedAdvancedFields,
   createPresetRuleDraft,
   draftToRule,
+  formatCompactTime,
   formatDisplayTime,
   formatGhAutoDetectedText,
   getAuthConfigSignature,
@@ -170,6 +171,8 @@ async function callServiceOrSettingsAction(
 const STYLES = {
   page: {
     maxWidth: '960px',
+    width: '100%',
+    boxSizing: 'border-box' as const,
     margin: '0 auto',
     padding: '20px 16px 48px',
     fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -177,6 +180,8 @@ const STYLES = {
     lineHeight: 1.5,
   },
   card: {
+    boxSizing: 'border-box' as const,
+    minWidth: 0,
     border: '1px solid rgba(128,128,128,0.24)',
     borderRadius: '12px',
     padding: '16px 18px',
@@ -184,6 +189,8 @@ const STYLES = {
     background: 'rgba(128,128,128,0.035)',
   },
   subCard: {
+    boxSizing: 'border-box' as const,
+    minWidth: 0,
     border: '1px solid rgba(128,128,128,0.22)',
     borderRadius: '10px',
     padding: '14px 16px',
@@ -296,6 +303,17 @@ const STYLES = {
     fontSize: '13px',
     fontWeight: 600,
   },
+  btnSm: {
+    padding: '5px 10px',
+    borderRadius: '6px',
+    border: '1px solid rgba(128,128,128,0.35)',
+    background: 'rgba(128,128,128,0.09)',
+    color: 'inherit',
+    cursor: 'pointer',
+    fontSize: '12px',
+    fontWeight: 500,
+    whiteSpace: 'nowrap' as const,
+  },
   btnDanger: {
     padding: '6px 11px',
     borderRadius: '7px',
@@ -304,6 +322,18 @@ const STYLES = {
     color: '#ef4444',
     cursor: 'pointer',
     fontSize: '12px',
+    whiteSpace: 'nowrap' as const,
+  },
+  btnDangerSm: {
+    padding: '5px 10px',
+    borderRadius: '6px',
+    border: '1px solid rgba(220,38,38,0.45)',
+    background: 'rgba(220,38,38,0.08)',
+    color: '#ef4444',
+    cursor: 'pointer',
+    fontSize: '12px',
+    fontWeight: 500,
+    whiteSpace: 'nowrap' as const,
   },
   collapseBtn: {
     width: '100%',
@@ -373,22 +403,50 @@ const STYLES = {
     gap: '6px',
     fontSize: '13px',
   },
+  tableWrap: {
+    width: '100%',
+    maxWidth: '100%',
+    overflowX: 'auto' as const,
+    borderRadius: '8px',
+    border: '1px solid rgba(128,128,128,0.22)',
+    background: 'rgba(128,128,128,0.02)',
+    boxSizing: 'border-box' as const,
+  },
   table: {
     width: '100%',
     borderCollapse: 'collapse' as const,
+    border: 'none',
+    borderRadius: 0,
+    boxShadow: 'none',
+    background: 'transparent',
+    overflow: 'visible',
     fontSize: '12.5px',
+    margin: 0,
   },
   th: {
     textAlign: 'left' as const,
-    padding: '8px 6px',
-    borderBottom: '1px solid rgba(128,128,128,0.24)',
+    padding: '9px 10px',
+    borderBottom: '1px solid rgba(128,128,128,0.22)',
     fontWeight: 600,
-    opacity: 0.78,
+    fontSize: '12px',
+    opacity: 0.82,
+    whiteSpace: 'nowrap' as const,
+    textTransform: 'none' as const,
+    background: 'rgba(128,128,128,0.06)',
   },
   td: {
-    padding: '9px 6px',
+    padding: '10px 10px',
     borderBottom: '1px solid rgba(128,128,128,0.14)',
     verticalAlign: 'top' as const,
+    whiteSpace: 'normal' as const,
+    overflowWrap: 'anywhere' as const,
+    wordBreak: 'break-word' as const,
+  },
+  tdNowrap: {
+    padding: '10px 10px',
+    borderBottom: '1px solid rgba(128,128,128,0.14)',
+    verticalAlign: 'top' as const,
+    whiteSpace: 'nowrap' as const,
   },
 };
 
@@ -1568,14 +1626,14 @@ export default function GitHubPluginDashboard(props: {
                         metadataMode: e.target.value as 'none' | 'compact' | 'xml',
                       }),
                   },
-                  h('option', { value: 'none' }, '不附带（推荐，无冗余 XML；保留 PR 标识、链接与 Fork 提醒）'),
+                  h('option', { value: 'none' }, '不附带（推荐，无冗余 XML 与硬插提示；仅保留必要 PR/URL 锚点）'),
                   h('option', { value: 'compact' }, '精简文本（附带标题、作者、分支、标签，无 XML 和正文）'),
-                  h('option', { value: 'xml' }, '完整 XML（附带 <untrusted_pr_metadata> 含正文，兼容旧格式）'),
+                  h('option', { value: 'xml' }, '完整 XML（附带 <untrusted_pr_metadata> 含正文与 Fork 警示，兼容旧格式）'),
                 ),
                 h(
                   'div',
                   { style: STYLES.hint },
-                  '默认不附带冗长 XML，Agent 直接按需读 gh pr view / git diff；外部 Fork PR 仍自动附带简短安全提醒。',
+                  '默认不附带冗长 XML 或硬插安全提示，Agent 直接按需读 gh pr view / git diff；如需自定义可在模板中使用 {{isFork}}、{{headRepo}}、{{maintainerCanModify}}。',
                 ),
               ),
               h(
@@ -2249,132 +2307,136 @@ export default function GitHubPluginDashboard(props: {
             '尚未添加监控仓库。点击右上角「+ 添加监控仓库」，2 步即可开启新 PR 自动拉群评审。',
           )
         : h(
-            'table',
-            { style: STYLES.table },
+            'div',
+            { style: STYLES.tableWrap, 'data-table-wrap': 'repos' },
             h(
-              'thead',
-              null,
+              'table',
+              { style: STYLES.table },
               h(
-                'tr',
+                'thead',
                 null,
-                h('th', { style: STYLES.th }, '仓库'),
-                h('th', { style: STYLES.th }, '状态'),
-                h('th', { style: STYLES.th }, 'Bot 角色'),
-                h('th', { style: STYLES.th }, '轮询状态'),
-                h('th', { style: STYLES.th }, '操作'),
-              ),
-            ),
-            h(
-              'tbody',
-              null,
-              ...rules.map((r, idx) => {
-                const rs = envelope?.repos?.[r.repo.toLowerCase()];
-                const customCnt = countCustomizedAdvancedFields(ruleToDraft(r));
-                const creatorName = resolveBotDisplayName(r.creatorBotAppId, botOptions);
-                const reviewerNames = r.memberBotAppIds.map(id =>
-                  resolveBotDisplayName(id, botOptions),
-                );
-                const kickoffName = r.kickoffBotAppId
-                  ? resolveBotDisplayName(r.kickoffBotAppId, botOptions)
-                  : null;
-
-                return h(
+                h(
                   'tr',
-                  { key: r.id || r.repo },
-                  h(
-                    'td',
-                    { style: STYLES.td },
-                    h('div', { style: { fontWeight: 600 } }, r.repo),
-                    customCnt > 0
-                      ? h(
-                          'span',
-                          { style: { ...STYLES.badge('muted'), marginTop: '3px' } },
-                          `已自定义 ${customCnt} 项`,
-                        )
-                      : null,
-                  ),
-                  h(
-                    'td',
-                    { style: STYLES.td },
+                  null,
+                  h('th', { style: STYLES.th }, '仓库'),
+                  h('th', { style: STYLES.th }, '状态'),
+                  h('th', { style: STYLES.th }, 'Bot 角色'),
+                  h('th', { style: STYLES.th }, '轮询状态'),
+                  h('th', { style: STYLES.th }, '操作'),
+                ),
+              ),
+              h(
+                'tbody',
+                null,
+                ...rules.map((r, idx) => {
+                  const rs = envelope?.repos?.[r.repo.toLowerCase()];
+                  const customCnt = countCustomizedAdvancedFields(ruleToDraft(r));
+                  const creatorName = resolveBotDisplayName(r.creatorBotAppId, botOptions);
+                  const reviewerNames = r.memberBotAppIds.map(id =>
+                    resolveBotDisplayName(id, botOptions),
+                  );
+                  const kickoffName = r.kickoffBotAppId
+                    ? resolveBotDisplayName(r.kickoffBotAppId, botOptions)
+                    : null;
+
+                  return h(
+                    'tr',
+                    { key: r.id || r.repo },
                     h(
-                      'span',
-                      { style: STYLES.badge(r.enabled ? 'ok' : 'muted') },
-                      r.enabled ? '已启用' : '已停用',
-                    ),
-                  ),
-                  h(
-                    'td',
-                    { style: STYLES.td },
-                    h('div', null, `建群：${creatorName}`),
-                    reviewerNames.length > 0
-                      ? h('div', { style: { opacity: 0.85 } }, `评审：${reviewerNames.join('、')}`)
-                      : null,
-                    kickoffName
-                      ? h('div', { style: { opacity: 0.78, fontSize: '12px' } }, `首审触发：${kickoffName}`)
-                      : null,
-                  ),
-                  h(
-                    'td',
-                    { style: STYLES.td },
-                    rs?.lastPollStatus === 'error' || rs?.lastPollStatus === 'rate_limited'
-                      ? h(
-                          'div',
-                          null,
-                          h(
+                      'td',
+                      { style: { ...STYLES.td, minWidth: '130px' } },
+                      h('div', { style: { fontWeight: 600 } }, r.repo),
+                      customCnt > 0
+                        ? h(
                             'span',
-                            {
-                              style: STYLES.badge(
-                                rs.lastPollStatus === 'error' ? 'err' : 'warn',
-                              ),
-                            },
-                            rs.lastPollStatus === 'error' ? '轮询异常' : '限流等待',
-                          ),
-                          rs.lastError
-                            ? h(
-                                'div',
-                                { style: { fontSize: '11.5px', opacity: 0.82, marginTop: '2px' } },
-                                rs.lastError,
-                              )
-                            : null,
-                        )
-                      : rs?.baselineCapturedAt
-                        ? `已就绪（追踪 ${Object.keys(rs.knownPrs ?? {}).length} 个 PR）`
-                        : '待建立基线',
-                  ),
-                  h(
-                    'td',
-                    { style: STYLES.td },
+                            { style: { ...STYLES.badge('muted'), marginTop: '4px' } },
+                            `已自定义 ${customCnt} 项`,
+                          )
+                        : null,
+                    ),
                     h(
-                      'div',
-                      { style: STYLES.row },
+                      'td',
+                      { style: STYLES.tdNowrap },
                       h(
-                        'button',
-                        { style: STYLES.btn, disabled: busy, onClick: () => void handleToggleRule(idx) },
-                        r.enabled ? '停用' : '启用',
-                      ),
-                      h(
-                        'button',
-                        {
-                          style: STYLES.btn,
-                          disabled: busy,
-                          'data-action': `edit-rule-${idx}`,
-                          onClick: () => handleOpenEditRule(idx, r),
-                        },
-                        '编辑',
-                      ),
-                      h(
-                        'button',
-                        {
-                          style: STYLES.btnDanger,
-                          disabled: busy,
-                          onClick: () => void handleDeleteRule(idx),
-                        },
-                        '删除',
+                        'span',
+                        { style: STYLES.badge(r.enabled ? 'ok' : 'muted') },
+                        r.enabled ? '已启用' : '已停用',
                       ),
                     ),
-                  ),
-                );
-              }),
+                    h(
+                      'td',
+                      { style: { ...STYLES.td, minWidth: '180px' } },
+                      h('div', null, `建群：${creatorName}`),
+                      reviewerNames.length > 0
+                        ? h('div', { style: { opacity: 0.85 } }, `评审：${reviewerNames.join('、')}`)
+                        : null,
+                      kickoffName
+                        ? h('div', { style: { opacity: 0.78, fontSize: '12px' } }, `首审触发：${kickoffName}`)
+                        : null,
+                    ),
+                    h(
+                      'td',
+                      { style: { ...STYLES.td, minWidth: '150px' } },
+                      rs?.lastPollStatus === 'error' || rs?.lastPollStatus === 'rate_limited'
+                        ? h(
+                            'div',
+                            null,
+                            h(
+                              'span',
+                              {
+                                style: STYLES.badge(
+                                  rs.lastPollStatus === 'error' ? 'err' : 'warn',
+                                ),
+                              },
+                              rs.lastPollStatus === 'error' ? '轮询异常' : '限流等待',
+                            ),
+                            rs.lastError
+                              ? h(
+                                  'div',
+                                  { style: { fontSize: '11.5px', opacity: 0.82, marginTop: '3px', lineHeight: 1.4 } },
+                                  rs.lastError,
+                                )
+                              : null,
+                          )
+                        : rs?.baselineCapturedAt
+                          ? `已就绪（追踪 ${Object.keys(rs.knownPrs ?? {}).length} 个 PR）`
+                          : '待建立基线',
+                    ),
+                    h(
+                      'td',
+                      { style: STYLES.tdNowrap },
+                      h(
+                        'div',
+                        { style: { display: 'inline-flex', flexWrap: 'nowrap' as const, gap: '6px', alignItems: 'center' } },
+                        h(
+                          'button',
+                          { style: STYLES.btnSm, disabled: busy, onClick: () => void handleToggleRule(idx) },
+                          r.enabled ? '停用' : '启用',
+                        ),
+                        h(
+                          'button',
+                          {
+                            style: STYLES.btnSm,
+                            disabled: busy,
+                            'data-action': `edit-rule-${idx}`,
+                            onClick: () => handleOpenEditRule(idx, r),
+                          },
+                          '编辑',
+                        ),
+                        h(
+                          'button',
+                          {
+                            style: STYLES.btnDangerSm,
+                            disabled: busy,
+                            onClick: () => void handleDeleteRule(idx),
+                          },
+                          '删除',
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ),
             ),
           ),
 
@@ -2832,70 +2894,92 @@ export default function GitHubPluginDashboard(props: {
           prGroups.length === 0
             ? h('div', { style: { fontSize: '12.5px', opacity: 0.72 } }, '暂无 PR 评审群记录。')
             : h(
-                'table',
-                { style: STYLES.table },
+                'div',
+                { style: STYLES.tableWrap, 'data-table-wrap': 'pr-groups' },
                 h(
-                  'thead',
-                  null,
+                  'table',
+                  { style: STYLES.table },
                   h(
-                    'tr',
+                    'thead',
                     null,
-                    h('th', { style: STYLES.th }, 'PR'),
-                    h('th', { style: STYLES.th }, '状态'),
-                    h('th', { style: STYLES.th }, '群 ID'),
-                    h('th', { style: STYLES.th }, '首审 / 置顶'),
-                    h('th', { style: STYLES.th }, 'Head SHA'),
-                    h('th', { style: STYLES.th }, '更新时间'),
-                  ),
-                ),
-                h(
-                  'tbody',
-                  null,
-                  ...prGroups.slice(0, 30).map(g =>
                     h(
                       'tr',
-                      { key: `${g.repo}#${g.prNumber}` },
-                      h('td', { style: STYLES.td }, `${g.repo}#${g.prNumber}`),
+                      null,
+                      h('th', { style: STYLES.th }, 'PR'),
+                      h('th', { style: STYLES.th }, '状态'),
+                      h('th', { style: STYLES.th }, '群 ID'),
+                      h('th', { style: STYLES.th }, '首审 / 置顶'),
+                      h('th', { style: STYLES.th }, 'Head SHA'),
+                      h('th', { style: STYLES.th }, '更新时间'),
+                    ),
+                  ),
+                  h(
+                    'tbody',
+                    null,
+                    ...prGroups.slice(0, 30).map(g =>
                       h(
-                        'td',
-                        { style: STYLES.td },
+                        'tr',
+                        { key: `${g.repo}#${g.prNumber}` },
                         h(
-                          'span',
-                          {
-                            style: STYLES.badge(
-                              g.status === 'active'
-                                ? 'ok'
-                                : g.status === 'creating'
-                                  ? 'warn'
-                                  : 'muted',
-                            ),
-                          },
-                          g.status,
+                          'td',
+                          { style: { ...STYLES.tdNowrap, fontWeight: 500 } },
+                          `${g.repo}#${g.prNumber}`,
                         ),
-                        g.adopted
-                          ? h(
+                        h(
+                          'td',
+                          { style: STYLES.tdNowrap },
+                          h(
+                            'span',
+                            { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                            h(
                               'span',
-                              { style: { ...STYLES.badge('info'), marginLeft: '4px' } },
-                              '已接管',
-                            )
-                          : null,
+                              {
+                                style: STYLES.badge(
+                                  g.status === 'active'
+                                    ? 'ok'
+                                    : g.status === 'creating'
+                                      ? 'warn'
+                                      : 'muted',
+                                ),
+                              },
+                              g.status,
+                            ),
+                            g.adopted
+                              ? h('span', { style: STYLES.badge('info') }, '已接管')
+                              : null,
+                          ),
+                        ),
+                        h(
+                          'td',
+                          {
+                            style: {
+                              ...STYLES.tdNowrap,
+                              fontFamily: 'monospace',
+                              fontSize: '12px',
+                              maxWidth: '180px',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            },
+                            title: g.chatId ?? undefined,
+                          },
+                          g.chatId ?? '(创建中)',
+                        ),
+                        h(
+                          'td',
+                          { style: STYLES.tdNowrap },
+                          `${g.kickoffVerified ? '已校验' : g.kickoffMessageId ? '已发送' : '无'} · ${g.topNoticeSet ? '已置顶' : '未置顶'}`,
+                        ),
+                        h(
+                          'td',
+                          { style: { ...STYLES.tdNowrap, fontFamily: 'monospace', fontSize: '12px' }, title: g.lastHeadSha },
+                          g.lastHeadSha.slice(0, 8),
+                        ),
+                        h(
+                          'td',
+                          { style: { ...STYLES.tdNowrap, fontSize: '12px', opacity: 0.85 }, title: g.updatedAt },
+                          formatCompactTime(g.updatedAt),
+                        ),
                       ),
-                      h(
-                        'td',
-                        { style: { ...STYLES.td, fontFamily: 'monospace' } },
-                        g.chatId ?? '(创建中)',
-                      ),
-                      h(
-                        'td',
-                        { style: STYLES.td },
-                        `首审=${g.kickoffVerified ? '已校验' : g.kickoffMessageId ? '已发送' : '无'}，置顶=${g.topNoticeSet ? '是' : '否'}`,
-                      ),
-                      h(
-                        'td',
-                        { style: { ...STYLES.td, fontFamily: 'monospace' } },
-                        g.lastHeadSha.slice(0, 10),
-                      ),
-                      h('td', { style: STYLES.td }, g.updatedAt),
                     ),
                   ),
                 ),
@@ -2928,7 +3012,12 @@ export default function GitHubPluginDashboard(props: {
                     'div',
                     {
                       key: `${ev.ts}-${i}`,
-                      style: { padding: '4px 0', borderBottom: '1px solid rgba(128,128,128,0.12)' },
+                      style: {
+                        padding: '4px 0',
+                        borderBottom: '1px solid rgba(128,128,128,0.12)',
+                        overflowWrap: 'anywhere' as const,
+                        wordBreak: 'break-word' as const,
+                      },
                     },
                     `[${ev.ts}] [${ev.level.toUpperCase()}] ${ev.kind}${ev.repo ? ` (${ev.repo}${ev.prNumber ? `#${ev.prNumber}` : ''})` : ''}: ${ev.message}`,
                   ),
