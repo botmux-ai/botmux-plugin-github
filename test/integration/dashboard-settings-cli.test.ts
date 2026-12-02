@@ -514,7 +514,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       assert.equal(createdRule.creatorBotAppId, 'cli_creator_online');
       assert.deepEqual(createdRule.memberBotAppIds, ['cli_reviewer_a', 'cli_reviewer_b']);
       assert.equal(createdRule.kickoffBotAppId, 'cli_reviewer_b');
-      assert.equal(createdRule.groupNameTemplate, 'pr {{prNumber}} {{title}}');
+      assert.equal(createdRule.groupNameTemplate, '{{repoName}}#{{prNumber}} {{title}}');
       assert.deepEqual(createdRule.triggerOn, ['opened', 'ready_for_review']);
       assert.equal(createdRule.ignoreDrafts, true);
       assert.equal(createdRule.setTopNotice, true);
