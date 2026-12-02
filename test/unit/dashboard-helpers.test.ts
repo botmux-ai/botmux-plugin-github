@@ -10,6 +10,7 @@ import {
   countCustomizedAdvancedFields,
   createPresetRuleDraft,
   draftToRule,
+  formatCompactTime,
   formatGhAutoDetectedText,
   getAuthConfigSignature,
   pickDefaultCreatorBotId,
@@ -285,5 +286,10 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     );
     assert.equal(countCustomizedAdvancedFields(ruleToDraft(legacyRule)), 0);
     assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(legacyRule)), 0), legacyRule);
+
+    // Compact table timestamp formatter
+    assert.equal(formatCompactTime(null), '—');
+    assert.equal(formatCompactTime('not-a-date'), 'not-a-date');
+    assert.match(formatCompactTime('2026-12-02T06:37:12.942Z'), /^\d{2}-\d{2} \d{2}:\d{2}$/);
   });
 });
