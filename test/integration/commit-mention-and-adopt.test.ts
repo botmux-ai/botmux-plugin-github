@@ -283,7 +283,7 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
       assert.ok(!m1.content.includes('ou_FOREIGN_SELF_DO_NOT_USE'));
       assert.ok(!m1.content.includes('<at user_id="all">'));
       assert.ok(!m1.content.includes('@all'));
-      assert.ok(m1.content.endsWith('</untrusted_pr_metadata>'));
+      assert.ok(!m1.content.includes('<untrusted_pr_metadata'));
 
       // 2. Remove creator-scoped open_id file -> members-display only has foreign self-view -> MUST NOT send wrong @ and MUST log clear warn event!
       await fsp.rm(scopedOpenIdFile);
@@ -935,7 +935,7 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         `Expected @kickoffBot wake-up with custom template, got: ${sentMessages[0]!.content}`,
       );
       assert.ok(sentMessages[0]!.content.includes(`${'a'.repeat(12)} -> ${'f'.repeat(12)}`));
-      assert.ok(sentMessages[0]!.content.endsWith('</untrusted_pr_metadata>'));
+      assert.ok(!sentMessages[0]!.content.includes('<untrusted_pr_metadata'));
     } finally {
       if (service) await service.close();
       if (prevAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;

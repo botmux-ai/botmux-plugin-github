@@ -341,9 +341,10 @@ export function groupNameMatchesPr(
 
 /**
  * Verifies kickoff readback text matches the target PR strictly via trusted
- * envelope/header markers OUTSIDE untrusted `<title>` / `<body>` content:
+ * envelope/header markers OUTSIDE untrusted `<title>` / `<body>` / compact title content:
  * 1. `<untrusted_pr_metadata ... repo="owner/repo" pr_number="N" ...>`
- * 2. Line-anchored `PR: owner/repo#N` appearing BEFORE `<untrusted_pr_metadata`
+ * 2. Line-anchored `PR: owner/repo#N` appearing BEFORE any untrusted metadata block
+ * 3. Line-anchored `URL: https://.../owner/repo/pull/N` appearing BEFORE any untrusted metadata block
  * Never matches arbitrary substrings inside untrusted PR titles/bodies!
  */
 export function kickoffTextMatchesPr(
@@ -353,18 +354,31 @@ export function kickoffTextMatchesPr(
 ): boolean {
   if (!text) return false;
   const repoEsc = escapeRegExp(repo);
-  // 1. Trusted XML opening envelope attribute check
+  // 1. Trusted XML opening envelope attribute check (closing quote followed by whitespace or '>')
   const xmlEnvelopeRe = new RegExp(
-    `<untrusted_pr_metadata\\b[^>]*\\brepo="${repoEsc}"[^>]*\\bpr_number="${prNumber}"\\b`,
+    `<untrusted_pr_metadata\\b[^>]*\\brepo="${repoEsc}"[^>]*\\bpr_number="${prNumber}"(?=[\\s>])`,
     'i',
   );
   if (xmlEnvelopeRe.test(text)) return true;
 
-  // 2. Trusted header line strictly BEFORE <untrusted_pr_metadata (or whole message if no XML)
+  // 2. Trusted header lines strictly BEFORE <untrusted_pr_metadata or compact untrusted fields
+  let endIdx = text.length;
   const xmlIdx = text.indexOf('<untrusted_pr_metadata');
-  const trustedPrefix = xmlIdx >= 0 ? text.slice(0, xmlIdx) : text;
-  const headerLineRe = new RegExp(`^PR:\\s*${repoEsc}#${prNumber}\\s*$`, 'im');
-  return headerLineRe.test(trustedPrefix);
+  if (xmlIdx >= 0 && xmlIdx < endIdx) endIdx = xmlIdx;
+  const compactTitleMatch = /\n(?:Title|Labels):/i.exec(text);
+  if (compactTitleMatch && compactTitleMatch.index < endIdx) {
+    endIdx = compactTitleMatch.index;
+  }
+  const trustedPrefix = text.slice(0, endIdx);
+
+  const headerLineRe = new RegExp(`^(?:<at\\b[^>]*>[^<]*</at>\\s*)?PR:\\s*${repoEsc}#${prNumber}\\s*$`, 'im');
+  if (headerLineRe.test(trustedPrefix)) return true;
+
+  const urlLineRe = new RegExp(
+    `^URL:\\s*https?://[^/\\s]+/${repoEsc}/pull/${prNumber}(?:[/?#]\\S*)?\\s*$`,
+    'im',
+  );
+  return urlLineRe.test(trustedPrefix);
 }
 
 export function buildShareLinkPrComment(shareLink: string, chatId: string): string {
@@ -1012,7 +1026,9 @@ export class HostBridge {
     const { rule, pr, githubClient } = opts;
     const prKey = makePrKey(rule.repo, pr.number);
     const groupName = renderSafeGroupName(rule.groupNameTemplate, pr);
-    const kickoffPromptBase = buildKickoffPrompt(rule.kickoffPromptTemplate, pr);
+    const kickoffPromptBase = buildKickoffPrompt(rule.kickoffPromptTemplate, pr, {
+      metadataMode: rule.metadataMode,
+    });
     const warnings: string[] = [];
 
     // Validate creator, kickoff & member bots against bots.json (reject apiOnly bots)
@@ -1420,6 +1436,7 @@ export class HostBridge {
         const content = buildKickoffPrompt(rule.kickoffPromptTemplate, pr, {
           prefix,
           maxUtf8Bytes: MAX_IPC_TEXT_BYTES,
+          metadataMode: rule.metadataMode,
         });
         const requestId = makeDeterministicRequestId(`${prKey}:${chatId}:kickoff`);
         const sent = await this.sendGroupMessage({

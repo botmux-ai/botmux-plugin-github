@@ -1542,7 +1542,7 @@ export default function GitHubPluginDashboard(props: {
                 h(
                   'label',
                   { style: STYLES.label },
-                  '首审提示词模板（PR 元数据会自动隔离进 <untrusted_pr_metadata> 防注入）',
+                  '首审提示词模板（支持 {{repo}}、{{prNumber}}、{{prKey}}、{{url}}、{{shortHeadSha}} 等变量）',
                 ),
                 h('textarea', {
                   style: { ...STYLES.input, minHeight: '64px' },
@@ -1551,6 +1551,32 @@ export default function GitHubPluginDashboard(props: {
                   onChange: (e: { target: { value: string } }) =>
                     setRuleDraft({ ...ruleDraft, kickoffPromptTemplate: e.target.value }),
                 }),
+              ),
+              h(
+                'div',
+                { style: { marginTop: '10px' } },
+                h('label', { style: STYLES.label }, '首审附带 PR 元数据模式'),
+                h(
+                  'select',
+                  {
+                    style: STYLES.input,
+                    'data-field': 'metadata-mode',
+                    value: ruleDraft.metadataMode,
+                    onChange: (e: { target: { value: string } }) =>
+                      setRuleDraft({
+                        ...ruleDraft,
+                        metadataMode: e.target.value as 'none' | 'compact' | 'xml',
+                      }),
+                  },
+                  h('option', { value: 'none' }, '不附带（推荐，无冗余 XML；保留 PR 标识、链接与 Fork 提醒）'),
+                  h('option', { value: 'compact' }, '精简文本（附带标题、作者、分支、标签，无 XML 和正文）'),
+                  h('option', { value: 'xml' }, '完整 XML（附带 <untrusted_pr_metadata> 含正文，兼容旧格式）'),
+                ),
+                h(
+                  'div',
+                  { style: STYLES.hint },
+                  '默认不附带冗长 XML，Agent 直接按需读 gh pr view / git diff；外部 Fork PR 仍自动附带简短安全提醒。',
+                ),
               ),
               h(
                 'div',
@@ -1726,7 +1752,7 @@ export default function GitHubPluginDashboard(props: {
                       h(
                         'div',
                         { style: STYLES.hint },
-                        '支持变量：{{repo}}、{{prNumber}}、{{headSha}}、{{shortHeadSha}}、{{previousHeadSha}}、{{shortPreviousHeadSha}}、{{url}}、{{author}}、{{title}}；不可信元数据仍隔离在 <untrusted_pr_metadata> 内并中和 @ 注入。',
+                        '支持变量：{{repo}}、{{prNumber}}、{{headSha}}、{{shortHeadSha}}、{{previousHeadSha}}、{{shortPreviousHeadSha}}、{{url}}、{{author}}、{{title}}；自动中和 @ 注入，不再附带冗余 XML。',
                       ),
                     ),
                   )

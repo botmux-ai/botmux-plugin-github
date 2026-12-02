@@ -1,5 +1,6 @@
 import type {
   ChatMode,
+  PrMetadataMode,
   RedactedPluginConfig,
   RepoRule,
   RepoRuntimeState,
@@ -8,6 +9,7 @@ import type {
 import {
   DEFAULT_KICKOFF_PROMPT_TEMPLATE,
   DEFAULT_MAX_GROUP_CREATES_PER_HOUR,
+  DEFAULT_PR_METADATA_MODE,
   DEFAULT_SERVICE_PORT,
   MIN_POLL_INTERVAL_SEC,
 } from '../types.ts';
@@ -62,6 +64,7 @@ export interface RuleDraft {
   groupNameTemplate: string;
   existingGroupPrefixTemplate: string;
   kickoffPromptTemplate: string;
+  metadataMode: PrMetadataMode;
   bindWorkingDir: string;
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
@@ -229,6 +232,7 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
     existingGroupPrefixTemplate: '',
     kickoffPromptTemplate: PRESET_KICKOFF_PROMPT_TEMPLATE,
+    metadataMode: DEFAULT_PR_METADATA_MODE,
     bindWorkingDir: '',
     setTopNotice: true,
     postShareLinkToPr: true,
@@ -261,6 +265,7 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     groupNameTemplate: rule.groupNameTemplate,
     existingGroupPrefixTemplate: rule.existingGroupPrefixTemplate ?? '',
     kickoffPromptTemplate: rule.kickoffPromptTemplate,
+    metadataMode: rule.metadataMode ?? DEFAULT_PR_METADATA_MODE,
     bindWorkingDir: rule.bindWorkingDir ?? '',
     setTopNotice: rule.setTopNotice,
     postShareLinkToPr: rule.postShareLinkToPr,
@@ -308,6 +313,9 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     groupNameTemplate: draft.groupNameTemplate.trim() || PRESET_GROUP_NAME_TEMPLATE,
     ...(existingPrefix ? { existingGroupPrefixTemplate: existingPrefix } : {}),
     kickoffPromptTemplate: draft.kickoffPromptTemplate.trim() || PRESET_KICKOFF_PROMPT_TEMPLATE,
+    ...(draft.metadataMode && draft.metadataMode !== DEFAULT_PR_METADATA_MODE
+      ? { metadataMode: draft.metadataMode }
+      : {}),
     ...(draft.bindWorkingDir.trim() ? { bindWorkingDir: draft.bindWorkingDir.trim() } : {}),
     setTopNotice: draft.setTopNotice,
     postShareLinkToPr: draft.postShareLinkToPr,
@@ -391,6 +399,7 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.existingGroupPrefixTemplate.trim().length > 0) count++;
   const kickoffTpl = draft.kickoffPromptTemplate.trim();
   if (kickoffTpl && kickoffTpl !== PRESET_KICKOFF_PROMPT_TEMPLATE) count++;
+  if (draft.metadataMode !== DEFAULT_PR_METADATA_MODE) count++;
   if (draft.bindWorkingDir.trim().length > 0) count++;
   if (draft.setTopNotice !== true) count++;
   if (draft.postShareLinkToPr !== true) count++;

@@ -1837,7 +1837,9 @@ export class GitHubWatcher {
           action: existing ? 'would_resume' : 'would_create',
           ...(existing?.chatId ? { chatId: existing.chatId } : {}),
           groupName,
-          kickoffPreview: buildKickoffPrompt(rule.kickoffPromptTemplate, pr),
+          kickoffPreview: buildKickoffPrompt(rule.kickoffPromptTemplate, pr, {
+            metadataMode: rule.metadataMode,
+          }),
         };
       }
 

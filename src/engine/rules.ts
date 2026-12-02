@@ -1,8 +1,6 @@
 import type { PullRequestInfo, RepoRule, TriggerKind } from '../types.ts';
 import { MAX_IPC_TEXT_BYTES } from '../types.ts';
 import {
-  fitUntrustedPrMetadataXml,
-  formatUntrustedPrMetadataXml,
   renderTemplateSafe,
   sanitizeSafeHttpUrl,
   sanitizeUntrustedText,
@@ -131,40 +129,17 @@ export function buildNewCommitMessage(
         `[GitHub Update] New commit pushed to ${safeRepo}#${pr.number}`,
         `Previous SHA: ${safePreviousHeadSha.slice(0, 12)} -> New SHA: ${safeHeadSha.slice(0, 12)}`,
         `Title: ${safeTitle}`,
-      ].join('\n');
+        safeUrl ? `URL: ${safeUrl}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
-  const minimalSkeletonXml = formatUntrustedPrMetadataXml(pr, {
-    maxBodyCodePoints: 0,
-    maxLabelsCount: 0,
-    maxLabelCodePoints: 0,
-    maxBranchCodePoints: 0,
-    maxTitleCodePoints: 0,
-    maxUrlCodePoints: 0,
-  });
-
-  const separator = '\n\n';
-  const fixedOverhead =
-    Buffer.byteLength(prefix, 'utf8') +
-    Buffer.byteLength(separator, 'utf8') +
-    Buffer.byteLength(minimalSkeletonXml, 'utf8');
-  const maxHeaderBytes = Math.max(0, maxBytes - fixedOverhead);
+  const maxHeaderBytes = Math.max(0, maxBytes - Buffer.byteLength(prefix, 'utf8'));
   const safeHeader =
     Buffer.byteLength(rawHeader, 'utf8') <= maxHeaderBytes
       ? rawHeader
       : truncateUtf8Bytes(rawHeader, maxHeaderBytes);
-
-  const headerBlock = `${prefix}${safeHeader}${separator}`;
-  const remainingForXml = Math.max(
-    Buffer.byteLength(minimalSkeletonXml, 'utf8'),
-    maxBytes - Buffer.byteLength(headerBlock, 'utf8'),
-  );
-  const xml = fitUntrustedPrMetadataXml(pr, remainingForXml, 500);
-  const full = `${headerBlock}${xml}`;
-
-  if (!full.endsWith('</untrusted_pr_metadata>')) {
-    throw new Error('Invariant violation: new commit message lost </untrusted_pr_metadata> boundary');
-  }
-  return full;
+  return `${prefix}${safeHeader}`;
 }
 
 export function buildPrClosedMessage(pr: PullRequestInfo): string {
