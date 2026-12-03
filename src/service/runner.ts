@@ -24,6 +24,7 @@ import type { DiscoveryOptions } from '../host/discovery.ts';
 import { loadDashboardSecret } from '../host/discovery.ts';
 import type { LarkOpenApiClient } from '../host/lark.ts';
 import type { CliExecFn } from '../host/bridge.ts';
+import type { AuthorInviteService, SubprocessExecFn } from '../host/author-invite.ts';
 import {
   MAX_CONTROL_BODY_BYTES,
   RequestBodyError,
@@ -63,6 +64,10 @@ export interface StartServiceOptions {
   ghRunner?: GhCliRunner;
   larkClient?: LarkOpenApiClient;
   cliExec?: CliExecFn;
+  authorInviteService?: AuthorInviteService;
+  larkCliExec?: SubprocessExecFn;
+  resolverExec?: SubprocessExecFn;
+  sleep?: (ms: number) => Promise<void>;
   webhookHostToken?: string;
   maxPendingPerKey?: number;
   maxGlobalPending?: number;
@@ -128,6 +133,10 @@ export async function startGitHubService(
     ghRunner: opts.ghRunner,
     larkClient: opts.larkClient,
     cliExec: opts.cliExec,
+    authorInviteService: opts.authorInviteService,
+    larkCliExec: opts.larkCliExec,
+    resolverExec: opts.resolverExec,
+    sleep: opts.sleep,
     maxPendingPerKey: opts.maxPendingPerKey,
     maxGlobalPending: opts.maxGlobalPending,
     maxInFlightDeliveries: opts.maxInFlightDeliveries,

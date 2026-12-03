@@ -1,5 +1,6 @@
 import type {
   AdoptGroupsResult,
+  AuthorInviteInviterMode,
   AuthTestResult,
   ChatMode,
   EventLogEntry,
@@ -27,6 +28,7 @@ import {
   countCustomizedAdvancedFields,
   createPresetRuleDraft,
   draftToRule,
+  formatAuthorInviteStatusLabel,
   formatCompactTime,
   formatDisplayTime,
   formatGhAutoDetectedText,
@@ -1688,11 +1690,24 @@ export default function GitHubPluginDashboard(props: {
                   { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
                   h('input', {
                     type: 'checkbox',
+                    'data-field': 'post-share-link-to-pr',
                     checked: ruleDraft.postShareLinkToPr,
                     onChange: (e: { target: { checked: boolean } }) =>
                       setRuleDraft({ ...ruleDraft, postShareLinkToPr: e.target.checked }),
                   }),
                   'PR 留加群链接',
+                ),
+                h(
+                  'label',
+                  { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                  h('input', {
+                    type: 'checkbox',
+                    'data-field': 'author-invite-enabled',
+                    checked: ruleDraft.authorInviteEnabled,
+                    onChange: (e: { target: { checked: boolean } }) =>
+                      setRuleDraft({ ...ruleDraft, authorInviteEnabled: e.target.checked }),
+                  }),
+                  '按名单自动拉 PR 作者入群',
                 ),
                 h(
                   'label',
@@ -1718,6 +1733,279 @@ export default function GitHubPluginDashboard(props: {
                   'PR 关闭/合并通知群内',
                 ),
               ),
+              ruleDraft.postShareLinkToPr
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: '12px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(128,128,128,0.2)',
+                        background: 'rgba(128,128,128,0.03)',
+                      },
+                      'data-section': 'share-link-comment-options',
+                    },
+                    h(
+                      'label',
+                      { style: STYLES.label },
+                      '加群链接 PR 评论模板（可选，留空保持默认英文文案）',
+                    ),
+                    h('textarea', {
+                      style: { ...STYLES.input, minHeight: '64px' },
+                      'data-field': 'share-link-comment-template',
+                      value: ruleDraft.shareLinkCommentTemplate,
+                      placeholder:
+                        '例如：评审群已建，请点击链接加入：{{shareLink}}\n也可前往团队贡献者名单补充信息：https://docs.example.com/contributors',
+                      onChange: (e: { target: { value: string } }) =>
+                        setRuleDraft({ ...ruleDraft, shareLinkCommentTemplate: e.target.value }),
+                    }),
+                    h(
+                      'div',
+                      { style: STYLES.hint },
+                      '支持变量：{{shareLink}}、{{author}}、{{prNumber}}、{{repo}}、{{repoName}}、{{title}}、{{chatId}}；系统会自动保留防重复评论标记 <!-- botmux-plugin-github:share-link:... -->。',
+                    ),
+                  )
+                : ruleDraft.shareLinkCommentTemplate.trim().length > 0
+                  ? h(
+                      'div',
+                      { style: { ...STYLES.hint, marginTop: '8px' } },
+                      '已保存自定义加群链接评论模板，勾选上方「PR 留加群链接」后生效。',
+                    )
+                  : null,
+              ruleDraft.authorInviteEnabled
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: '12px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(128,128,128,0.2)',
+                        background: 'rgba(128,128,128,0.03)',
+                      },
+                      'data-section': 'author-invite-options',
+                    },
+                    h(
+                      'div',
+                      { style: { ...STYLES.row, fontSize: '12.5px', gap: '14px', marginBottom: '10px' } },
+                      h(
+                        'label',
+                        { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 600 } },
+                        h('input', {
+                          type: 'checkbox',
+                          'data-field': 'author-invite-on-new-commit',
+                          checked: ruleDraft.authorInviteOnNewCommit,
+                          onChange: (e: { target: { checked: boolean } }) =>
+                            setRuleDraft({ ...ruleDraft, authorInviteOnNewCommit: e.target.checked }),
+                        }),
+                        '新提交复审时顺带补拉作者',
+                      ),
+                      h(
+                        'label',
+                        { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 600 } },
+                        h('input', {
+                          type: 'checkbox',
+                          'data-field': 'author-invite-skip-comment',
+                          checked: ruleDraft.authorInviteSkipShareLinkWhenInGroup,
+                          onChange: (e: { target: { checked: boolean } }) =>
+                            setRuleDraft({
+                              ...ruleDraft,
+                              authorInviteSkipShareLinkWhenInGroup: e.target.checked,
+                            }),
+                        }),
+                        '作者确认在群时跳过 PR 加群链接评论',
+                      ),
+                    ),
+                    !ruleDraft.postShareLinkToPr
+                      ? h(
+                          'div',
+                          { style: { ...STYLES.hint, color: '#ca8a04', opacity: 1, marginBottom: '10px' } },
+                          '提示：未勾选上方「PR 留加群链接」，作者未收录或拉人失败时不会自动回退发 PR 评论。',
+                        )
+                      : null,
+                    h(
+                      'div',
+                      { style: STYLES.grid2 },
+                      h(
+                        'div',
+                        null,
+                        h('label', { style: STYLES.label }, '拉人身份通道'),
+                        h(
+                          'select',
+                          {
+                            style: STYLES.input,
+                            'data-field': 'author-invite-inviter-mode',
+                            value: ruleDraft.authorInviteInviterMode,
+                            onChange: (e: { target: { value: string } }) =>
+                              setRuleDraft({
+                                ...ruleDraft,
+                                authorInviteInviterMode: e.target.value as AuthorInviteInviterMode,
+                              }),
+                          },
+                          h(
+                            'option',
+                            { value: 'lark_cli_user' },
+                            'lark-cli 用户态（推荐，支持拉内部成员且与 Docx open_id 同域）',
+                          ),
+                          h(
+                            'option',
+                            { value: 'creator_bot' },
+                            '建群 Bot 身份（飞书/Lark 开放平台 API，适合静态表 / union_id）',
+                          ),
+                        ),
+                      ),
+                      ruleDraft.authorInviteInviterMode === 'lark_cli_user'
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, 'lark-cli Profile（可选）'),
+                            h('input', {
+                              style: STYLES.input,
+                              'data-field': 'author-invite-inviter-profile',
+                              value: ruleDraft.authorInviteInviterProfile,
+                              placeholder: '留空使用当前默认 profile',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteInviterProfile: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                    ),
+                    h(
+                      'div',
+                      { style: { ...STYLES.grid2, marginTop: '10px' } },
+                      h(
+                        'div',
+                        null,
+                        h('label', { style: STYLES.label }, 'Lark/Feishu Docx 两列表格文档 ID（名单源 1，可选）'),
+                        h('input', {
+                          style: STYLES.input,
+                          'data-field': 'author-invite-docx-id',
+                          value: ruleDraft.authorInviteDocxDocumentId,
+                          placeholder: '例如 doc_test_123（留空不启用）',
+                          onChange: (e: { target: { value: string } }) => {
+                            const nextId = e.target.value;
+                            setRuleDraft({
+                              ...ruleDraft,
+                              authorInviteDocxDocumentId: nextId,
+                              ...(nextId.trim()
+                                ? {}
+                                : {
+                                    authorInviteDocxProfile: '',
+                                    authorInviteDocxLarkCliBin: '',
+                                    authorInviteDocxCacheTtlSecText: '',
+                                  }),
+                            });
+                          },
+                        }),
+                        h(
+                          'div',
+                          { style: STYLES.hint },
+                          '按行配对第 1 列 GitHub 链接/账号与第 2 列 @负责人；自动拒绝合并单元格并检测账号冲突。',
+                        ),
+                      ),
+                      ruleDraft.authorInviteDocxDocumentId.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, 'Docx 名单缓存秒数（0–86400，默认 300）'),
+                            h('input', {
+                              style: STYLES.input,
+                              type: 'number',
+                              'data-field': 'author-invite-docx-cache-ttl',
+                              value: ruleDraft.authorInviteDocxCacheTtlSecText,
+                              placeholder: '300',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteDocxCacheTtlSecText: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                    ),
+                    h(
+                      'div',
+                      { style: { marginTop: '10px' } },
+                      h('label', { style: STYLES.label }, '静态名单映射（名单源 2，可选，每行 github_login=ou_xxx）'),
+                      h('textarea', {
+                        style: { ...STYLES.input, minHeight: '60px', fontFamily: 'monospace' },
+                        'data-field': 'author-invite-static-map',
+                        value: ruleDraft.authorInviteStaticMapText,
+                        placeholder: 'alice=ou_test_1\nbob=ou_test_2',
+                        onChange: (e: { target: { value: string } }) =>
+                          setRuleDraft({ ...ruleDraft, authorInviteStaticMapText: e.target.value }),
+                      }),
+                      h(
+                        'div',
+                        { style: STYLES.hint },
+                        'GitHub 账号大小写不敏感；支持 open_id (ou_...) 或 union_id (on_...)，冲突条目会直接报错拦截。',
+                      ),
+                    ),
+                    h(
+                      'div',
+                      { style: { ...STYLES.grid2, marginTop: '10px' } },
+                      h(
+                        'div',
+                        null,
+                        h('label', { style: STYLES.label }, '外部只读解析命令（名单源 3，可选，禁用 shell）'),
+                        h('input', {
+                          style: STYLES.input,
+                          'data-field': 'author-invite-resolver-cmd',
+                          value: ruleDraft.authorInviteResolverCommand,
+                          placeholder: '例如 /usr/local/bin/resolve-author（留空不启用）',
+                          onChange: (e: { target: { value: string } }) => {
+                            const nextCmd = e.target.value;
+                            setRuleDraft({
+                              ...ruleDraft,
+                              authorInviteResolverCommand: nextCmd,
+                              ...(nextCmd.trim()
+                                ? {}
+                                : {
+                                    authorInviteResolverArgsText: '',
+                                    authorInviteResolverTimeoutMsText: '',
+                                  }),
+                            });
+                          },
+                        }),
+                        h(
+                          'div',
+                          { style: STYLES.hint },
+                          '通过 stdin 传入 JSON { repo, prNumber, author, chatId }，stdout 返回 JSON 契约。',
+                        ),
+                      ),
+                      ruleDraft.authorInviteResolverCommand.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, '命令参数（可选，每行一个）'),
+                            h('textarea', {
+                              style: { ...STYLES.input, minHeight: '48px', fontFamily: 'monospace' },
+                              'data-field': 'author-invite-resolver-args',
+                              value: ruleDraft.authorInviteResolverArgsText,
+                              placeholder: '--format\njson',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteResolverArgsText: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                    ),
+                  )
+                : ruleDraft.authorInviteStaticMapText.trim().length > 0 ||
+                    ruleDraft.authorInviteDocxDocumentId.trim().length > 0 ||
+                    ruleDraft.authorInviteResolverCommand.trim().length > 0
+                  ? h(
+                      'div',
+                      { style: { ...STYLES.hint, marginTop: '8px' } },
+                      '已保存 PR 作者名单配置，勾选上方「按名单自动拉 PR 作者入群」后生效。',
+                    )
+                  : null,
               ruleDraft.onNewCommit
                 ? h(
                     'div',
@@ -2967,7 +3255,31 @@ export default function GitHubPluginDashboard(props: {
                         h(
                           'td',
                           { style: STYLES.tdNowrap },
-                          `${g.kickoffVerified ? '已校验' : g.kickoffMessageId ? '已发送' : '无'} · ${g.topNoticeSet ? '已置顶' : '未置顶'}`,
+                          (() => {
+                            const inviteBadge = formatAuthorInviteStatusLabel(g.authorInvite);
+                            return h(
+                              'span',
+                              { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' as const } },
+                              h(
+                                'span',
+                                null,
+                                `${g.kickoffVerified ? '已校验' : g.kickoffMessageId ? '已发送' : '无'} · ${g.topNoticeSet ? '已置顶' : '未置顶'}`,
+                              ),
+                              inviteBadge
+                                ? h(
+                                    'span',
+                                    {
+                                      style: STYLES.badge(inviteBadge.tone),
+                                      title: g.authorInvite?.error
+                                        ? `${g.authorInvite.login}: ${g.authorInvite.error}`
+                                        : g.authorInvite?.login,
+                                      'data-author-invite-status': g.authorInvite?.status,
+                                    },
+                                    inviteBadge.text,
+                                  )
+                                : null,
+                            );
+                          })(),
                         ),
                         h(
                           'td',

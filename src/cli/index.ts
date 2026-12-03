@@ -268,11 +268,13 @@ function formatStatusText(data: {
     status: string;
     chatId?: string;
     topNoticeSet?: boolean;
+    authorInvite?: { status?: string; login?: string };
   }>;
   lines.push(`  PR Groups (${groups.length} tracked):`);
   for (const g of groups.slice(0, 15)) {
+    const inviteTag = g.authorInvite?.status ? ` authorInvite=${g.authorInvite.status}` : '';
     lines.push(
-      `    - ${g.repo}#${g.prNumber} status=${g.status} chatId=${g.chatId ?? '(pending)'} topNotice=${g.topNoticeSet ? 'yes' : 'no'}`,
+      `    - ${g.repo}#${g.prNumber} status=${g.status} chatId=${g.chatId ?? '(pending)'} topNotice=${g.topNoticeSet ? 'yes' : 'no'}${inviteTag}`,
     );
   }
   return lines.join('\n');
@@ -532,6 +534,11 @@ const commands = {
         }
         if (result.topNoticeSet !== undefined) {
           lines.push(`  Top Notice Set: ${result.topNoticeSet}`);
+        }
+        if (result.authorInvite) {
+          lines.push(
+            `  Author Invite: ${result.authorInvite.status} (${result.authorInvite.login}${result.authorInvite.error ? ` - ${result.authorInvite.error}` : ''})`,
+          );
         }
         return lines.join('\n');
       } catch (err) {

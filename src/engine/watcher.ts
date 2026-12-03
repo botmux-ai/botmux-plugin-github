@@ -39,6 +39,7 @@ import {
 } from '../host/bridge.ts';
 import type { DiscoveryOptions } from '../host/discovery.ts';
 import type { LarkOpenApiClient } from '../host/lark.ts';
+import type { AuthorInviteService, SubprocessExecFn } from '../host/author-invite.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { buildKickoffPrompt, renderSafeGroupName } from '../security/sanitize.ts';
 import { buildNewCommitMessage, buildPrClosedMessage, evaluateRepoRule } from './rules.ts';
@@ -53,6 +54,10 @@ export interface GitHubWatcherOptions {
   ghRunner?: GhCliRunner;
   larkClient?: LarkOpenApiClient;
   cliExec?: CliExecFn;
+  authorInviteService?: AuthorInviteService;
+  larkCliExec?: SubprocessExecFn;
+  resolverExec?: SubprocessExecFn;
+  sleep?: (ms: number) => Promise<void>;
   allowInsecureLocalApiForTests?: boolean;
   maxPendingPerKey?: number;
   maxGlobalPending?: number;
@@ -137,6 +142,10 @@ export class GitHubWatcher {
   private readonly ghRunner?: GhCliRunner;
   private readonly larkClient?: LarkOpenApiClient;
   private readonly cliExec?: CliExecFn;
+  private readonly authorInviteService?: AuthorInviteService;
+  private readonly larkCliExec?: SubprocessExecFn;
+  private readonly resolverExec?: SubprocessExecFn;
+  private readonly sleep?: (ms: number) => Promise<void>;
   private readonly allowInsecureLocalApiForTests: boolean;
   private readonly now: () => number;
 
@@ -166,6 +175,10 @@ export class GitHubWatcher {
     this.ghRunner = opts.ghRunner;
     this.larkClient = opts.larkClient;
     this.cliExec = opts.cliExec;
+    this.authorInviteService = opts.authorInviteService;
+    this.larkCliExec = opts.larkCliExec;
+    this.resolverExec = opts.resolverExec;
+    this.sleep = opts.sleep;
     this.allowInsecureLocalApiForTests = opts.allowInsecureLocalApiForTests === true;
     this.now = opts.now ?? (() => Date.now());
     this.startedAtIso = new Date(this.now()).toISOString();
@@ -289,6 +302,10 @@ export class GitHubWatcher {
       registry: this.registry,
       larkClient: this.larkClient,
       cliExec: this.cliExec,
+      authorInviteService: this.authorInviteService,
+      larkCliExec: this.larkCliExec,
+      resolverExec: this.resolverExec,
+      sleep: this.sleep,
       now: this.now,
     });
     return { github, bridge };
@@ -1039,6 +1056,31 @@ export class GitHubWatcher {
           chatId: group.chatId,
         };
       }
+    }
+
+    if (rule.authorInvite?.enabled === true && rule.authorInvite.onNewCommit !== false) {
+      try {
+        await bridge.ensureAuthorInvitedForExistingGroup({
+          rule,
+          pr,
+          chatId: group.chatId,
+          githubClient: github,
+          trigger: 'new_commit',
+        });
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        await this.stateStore
+          .appendEvent({
+            level: 'warn',
+            kind: 'author_invite_backfill_error',
+            repo: rule.repo,
+            prNumber: pr.number,
+            chatId: group.chatId,
+            message: `Author invite backfill on new commit failed (continuing notification): ${formatSafeError(err, this.registry)}`,
+          })
+          .catch(() => {});
+      }
+      this.assertGenerationCurrent(guard);
     }
 
     const kickoffBotAppId =
@@ -1824,6 +1866,7 @@ export class GitHubWatcher {
           kickoffVerified: existing!.kickoffVerified,
           topNoticeSet: existing!.topNoticeSet,
           shareLinkPosted: existing!.shareLinkPosted,
+          ...(existing!.authorInvite ? { authorInvite: existing!.authorInvite } : {}),
           groupName: existing!.groupName,
         };
       }
@@ -1885,6 +1928,7 @@ export class GitHubWatcher {
           kickoffVerified: orchestrated.record.kickoffVerified,
           topNoticeSet: orchestrated.record.topNoticeSet,
           shareLinkPosted: orchestrated.record.shareLinkPosted,
+          ...(orchestrated.record.authorInvite ? { authorInvite: orchestrated.record.authorInvite } : {}),
           groupName: orchestrated.record.groupName,
         };
       });

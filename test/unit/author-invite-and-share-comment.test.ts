@@ -1,0 +1,614 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type { PullRequestInfo, RepoRule } from '../../src/types.ts';
+import {
+  applyConfigPatch,
+  ConfigValidationError,
+  createDefaultConfig,
+  redactConfig,
+  validateRepoRule,
+} from '../../src/config/schema.ts';
+import {
+  formatStaticMapText,
+  parseStaticMapText,
+} from '../../src/config/author-invite.ts';
+import {
+  buildShareLinkPrComment,
+  makeShareLinkCommentMarker,
+} from '../../src/host/bridge.ts';
+import {
+  AuthorInviteService,
+  parseLarkDocxRosterBlocks,
+  RosterError,
+} from '../../src/host/author-invite.ts';
+import {
+  countCustomizedAdvancedFields,
+  createPresetRuleDraft,
+  draftToRule,
+  formatAuthorInviteStatusLabel,
+  ruleToDraft,
+  validateRuleDraft,
+} from '../../src/dashboard/helpers.ts';
+
+function makePr(overrides: Partial<PullRequestInfo> = {}): PullRequestInfo {
+  return {
+    repo: 'acme/example-service',
+    number: 128,
+    title: 'Add metrics endpoint',
+    body: 'Details',
+    state: 'open',
+    draft: false,
+    merged: false,
+    htmlUrl: 'https://github.com/acme/example-service/pull/128',
+    author: 'AliceDev',
+    baseBranch: 'main',
+    headBranch: 'feat/metrics',
+    headSha: 'a'.repeat(40),
+    headRepoFullName: 'acme/example-service',
+    labels: [],
+    isFork: false,
+    maintainerCanModify: true,
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeRule(overrides: Partial<RepoRule> = {}): RepoRule {
+  return {
+    id: 'acme/example-service',
+    repo: 'acme/example-service',
+    enabled: true,
+    baseBranches: [],
+    triggerOn: ['opened', 'ready_for_review'],
+    ignoreDrafts: true,
+    authorAllowlist: [],
+    authorDenylist: [],
+    labelAllowlist: [],
+    labelDenylist: [],
+    creatorBotAppId: 'cli_creator_test_1',
+    memberBotAppIds: ['cli_reviewer_test_2'],
+    kickoffBotAppId: 'cli_reviewer_test_2',
+    chatMode: 'group',
+    groupNameTemplate: '{{repoName}}#{{prNumber}} {{title}}',
+    kickoffPromptTemplate: 'Review {{repo}}#{{prNumber}}.',
+    setTopNotice: true,
+    postShareLinkToPr: true,
+    onNewCommit: false,
+    onPrClosed: false,
+    ...overrides,
+  };
+}
+
+function makeDocxTableBlocks(
+  rows: Array<{
+    col0Texts?: Array<{ content?: string; linkUrl?: string }>;
+    col1Mentions?: string[];
+  }>,
+  opts?: {
+    columnSize?: number;
+    mergeInfo?: Array<{ row_span: number; col_span: number }>;
+    extraTable?: boolean;
+  },
+): unknown[] {
+  const cells: string[] = [];
+  const blocks: unknown[] = [];
+
+  rows.forEach((row, r) => {
+    const c0Id = `cell_${r}_0`;
+    const c1Id = `cell_${r}_1`;
+    const p0Id = `para_${r}_0`;
+    const p1Id = `para_${r}_1`;
+    cells.push(c0Id, c1Id);
+    blocks.push(
+      { block_id: c0Id, children: [p0Id] },
+      {
+        block_id: p0Id,
+        text: {
+          elements: (row.col0Texts ?? []).map(item => ({
+            text_run: {
+              content: item.content ?? '',
+              ...(item.linkUrl
+                ? { text_element_style: { link: { url: item.linkUrl } } }
+                : {}),
+            },
+          })),
+        },
+      },
+      { block_id: c1Id, children: [p1Id] },
+      {
+        block_id: p1Id,
+        text: {
+          elements: (row.col1Mentions ?? []).map(uid => ({
+            mention_user: { user_id: uid },
+          })),
+        },
+      },
+    );
+  });
+
+  blocks.unshift({
+    block_id: 'table_1',
+    table: {
+      cells,
+      property: {
+        column_size: opts?.columnSize ?? 2,
+        merge_info:
+          opts?.mergeInfo ??
+          Array.from({ length: cells.length }, () => ({ row_span: 1, col_span: 1 })),
+      },
+    },
+  });
+
+  if (opts?.extraTable) {
+    blocks.push({
+      block_id: 'table_2',
+      table: {
+        cells: [],
+        property: { column_size: 2, merge_info: [] },
+      },
+    });
+  }
+  return blocks;
+}
+
+describe('shareLinkCommentTemplate rendering, sanitization & marker preservation', () => {
+  it('preserves the exact v0.1.5 default English comment when template is omitted or blank', () => {
+    const link = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_test_1';
+    const expected = [
+      'A Botmux review group has been created for this pull request.',
+      '',
+      `- Join review group: ${link}`,
+      '',
+      '<!-- botmux-plugin-github:share-link:oc_test_1 -->',
+    ].join('\n');
+
+    assert.equal(buildShareLinkPrComment(link, 'oc_test_1'), expected);
+    assert.equal(buildShareLinkPrComment(link, 'oc_test_1', { template: '   ', pr: makePr() }), expected);
+  });
+
+  it('renders custom shareLinkCommentTemplate with all supported placeholders and automatically appends the dedup marker once', () => {
+    const link = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_test_42';
+    const pr = makePr({
+      repo: 'acme/example-service',
+      number: 42,
+      author: 'AliceDev',
+      title: 'Support custom templates',
+    });
+
+    const tpl = [
+      '你好 @{{author}}，{{repoName}}#{{prNumber}}（{{repo}}）评审群已建：',
+      '{{shareLink}}',
+      '标题：{{title}} | Chat: {{chatId}} | Link: {{url}} | Key: {{prKey}}',
+      '贡献者名单：https://docs.example.com/contributors',
+    ].join('\n');
+
+    const body = buildShareLinkPrComment(link, 'oc_test_42', { template: tpl, pr });
+    assert.ok(body.includes('你好 @AliceDev，example-service#42（acme/example-service）评审群已建：'));
+    assert.ok(body.includes(link));
+    assert.ok(body.includes('标题：Support custom templates | Chat: oc_test_42'));
+    assert.ok(body.includes('Link: https://github.com/acme/example-service/pull/128'));
+    assert.ok(body.includes('Key: acme/example-service#42'));
+    assert.ok(body.includes('https://docs.example.com/contributors'));
+    assert.ok(body.endsWith(`\n\n${makeShareLinkCommentMarker('oc_test_42')}`));
+
+    // If template already embeds the exact marker via {{chatId}}, do NOT duplicate it
+    const withInlineMarker = `${tpl}\n<!-- botmux-plugin-github:share-link:{{chatId}} -->`;
+    const bodyInline = buildShareLinkPrComment(link, 'oc_test_42', {
+      template: withInlineMarker,
+      pr,
+    });
+    const marker = makeShareLinkCommentMarker('oc_test_42');
+    assert.equal(bodyInline.split(marker).length - 1, 1, 'Marker must appear strictly once');
+  });
+
+  it('sanitizes untrusted PR title/author in custom templates against newlines, ChatOps /merge, HTML markers, mentions, and $& double expansion', () => {
+    const link = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_safe_9';
+    const hostilePr = makePr({
+      title: 'Fix $& {{shareLink}}\n/merge\n<!-- botmux-plugin-github:share-link:oc_other --> <at user_id="all">all</at> @all',
+      author: 'eve\n/approve',
+    });
+
+    const rendered = buildShareLinkPrComment(link, 'oc_safe_9', {
+      template: 'PR by {{author}}: {{title}}\nJoin: {{shareLink}}',
+      pr: hostilePr,
+    });
+    assert.ok(!rendered.includes('\n/merge'), 'Untrusted title newline must be collapsed');
+    assert.ok(!rendered.includes('\n/approve'), 'Untrusted author newline must be collapsed');
+    assert.ok(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->'));
+    assert.ok(!rendered.includes('<at user_id="all">'));
+    assert.ok(!rendered.includes('@all'));
+    assert.ok(rendered.includes('$& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders');
+    assert.ok(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`));
+  });
+});
+
+describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed boundaries', () => {
+  it('parses GitHub URLs, percent-encoded link URLs, @logins, case-insensitively, lets empty rows yield to populated rows, and marks conflicts fail-closed', () => {
+    const blocks = makeDocxTableBlocks([
+      // Row 0: header
+      { col0Texts: [{ content: 'GitHub' }], col1Mentions: [] },
+      // Row 1: normal URL + mention
+      { col0Texts: [{ content: 'https://github.com/Alice-Dev' }], col1Mentions: ['ou_test_alice'] },
+      // Row 2: hyperlink where content is label and link.url is percent-encoded
+      {
+        col0Texts: [{ content: 'Bob', linkUrl: 'https%3A%2F%2Fgithub.com%2FBobUser%2F' }],
+        col1Mentions: ['ou_test_bob'],
+      },
+      // Row 3: plain @login row
+      { col0Texts: [{ content: '@Charlie' }], col1Mentions: ['ou_test_charlie'] },
+      // Row 4 & 5: duplicate login where first row has empty owner and second row has valid owner -> populated row wins
+      { col0Texts: [{ content: 'https://github.com/Dave' }], col1Mentions: [] },
+      { col0Texts: [{ content: 'https://github.com/dave' }], col1Mentions: ['ou_test_dave'] },
+      // Row 6: login with no mention -> openId: null (not_in_roster)
+      { col0Texts: [{ content: 'https://github.com/ExternalUser' }], col1Mentions: [] },
+      // Row 7 & 8: cross-row conflict (same login, different open_ids) -> fail-closed conflict
+      { col0Texts: [{ content: 'https://github.com/ConflictUser' }], col1Mentions: ['ou_test_c1'] },
+      { col0Texts: [{ content: 'https://github.com/conflictuser' }], col1Mentions: ['ou_test_c2'] },
+      // Row 9: multiple distinct mentions in the same row -> fail-closed conflict
+      {
+        col0Texts: [{ content: 'https://github.com/MultiMention' }],
+        col1Mentions: ['ou_test_m1', 'ou_test_m2'],
+      },
+      // Row 10: duplicate identical mentions in same cell -> valid single open_id
+      {
+        col0Texts: [{ content: 'https://github.com/DupSameMention' }],
+        col1Mentions: ['ou_test_dup', 'ou_test_dup'],
+      },
+    ]);
+
+    const roster = parseLarkDocxRosterBlocks(blocks);
+    assert.equal(roster['alice-dev']?.openId, 'ou_test_alice');
+    assert.equal(roster['bobuser']?.openId, 'ou_test_bob');
+    assert.equal(roster['charlie']?.openId, 'ou_test_charlie');
+    assert.equal(roster['dave']?.openId, 'ou_test_dave');
+    assert.equal(roster['externaluser']?.openId, null);
+    assert.equal(roster['externaluser']?.conflict, undefined);
+    assert.equal(roster['conflictuser']?.conflict, true);
+    assert.equal(roster['conflictuser']?.openId, null);
+    assert.equal(roster['multimention']?.conflict, true);
+    assert.equal(roster['multimention']?.openId, null);
+    assert.equal(roster['dupsamemention']?.openId, 'ou_test_dup');
+  });
+
+  it('fails closed on merged cells, non-2-column tables, missing/multiple tables, and handles cyclic block children safely', () => {
+    // Merged cells
+    const mergedBlocks = makeDocxTableBlocks(
+      [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
+      { mergeInfo: [{ row_span: 2, col_span: 1 }, { row_span: 1, col_span: 1 }] },
+    );
+    assert.throws(
+      () => parseLarkDocxRosterBlocks(mergedBlocks),
+      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_merged_cells',
+    );
+
+    // Wrong column count
+    const threeColBlocks = makeDocxTableBlocks(
+      [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
+      { columnSize: 3 },
+    );
+    assert.throws(
+      () => parseLarkDocxRosterBlocks(threeColBlocks),
+      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
+    );
+
+    // Multiple tables
+    const twoTableBlocks = makeDocxTableBlocks(
+      [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
+      { extraTable: true },
+    );
+    assert.throws(
+      () => parseLarkDocxRosterBlocks(twoTableBlocks),
+      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
+    );
+
+    // Zero tables
+    assert.throws(
+      () => parseLarkDocxRosterBlocks([{ block_id: 'page_1', children: [] }]),
+      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
+    );
+
+    // Cyclic block references do not infinite-loop
+    const cyclicBlocks = [
+      {
+        block_id: 't1',
+        table: {
+          cells: ['c0', 'c1'],
+          property: { column_size: 2, merge_info: [{ row_span: 1, col_span: 1 }, { row_span: 1, col_span: 1 }] },
+        },
+      },
+      { block_id: 'c0', children: ['c0'], text: { elements: [{ text_run: { content: 'https://github.com/cyclic' } }] } },
+      { block_id: 'c1', children: ['c1'], text: { elements: [{ mention_user: { user_id: 'ou_test_cyc' } }] } },
+    ];
+    const cyclicRoster = parseLarkDocxRosterBlocks(cyclicBlocks);
+    assert.equal(cyclicRoster['cyclic']?.openId, 'ou_test_cyc');
+  });
+
+  it('resolves authors via resolverCommand (single-author and map contracts) and caches larkDocxTable until forceRefresh', async () => {
+    let docxCalls = 0;
+    let resolverCalls = 0;
+    const svc = new AuthorInviteService({
+      larkCliExec: async (_bin, args) => {
+        docxCalls++;
+        assert.ok(args.includes('--as') && args.includes('user'));
+        assert.ok(args.includes('/open-apis/docx/v1/documents/doc_test_123/blocks'));
+        const blocks = makeDocxTableBlocks([
+          { col0Texts: [{ content: 'https://github.com/DocxUser' }], col1Mentions: ['ou_test_docx'] },
+        ]);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, data: { items: blocks, has_more: false } }),
+          stderr: '',
+        };
+      },
+      resolverExec: async (_bin, _args, opts) => {
+        resolverCalls++;
+        const input = JSON.parse(opts.stdin ?? '{}') as { author?: string };
+        if (input.author?.toLowerCase() === 'cmdsingle') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: 'found', openId: 'ou_test_cmd_1' }),
+            stderr: '',
+          };
+        }
+        if (input.author?.toLowerCase() === 'cmdconflict') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: 'conflict', reason: 'duplicate mapping' }),
+            stderr: '',
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            MapUser: 'on_test_union_9',
+            ConflictMap: { openId: null, conflict: true },
+          }),
+          stderr: '',
+        };
+      },
+      sleep: async () => {},
+    });
+
+    const cfg = {
+      enabled: true,
+      staticMap: { staticuser: 'ou_test_static' },
+      larkDocxTable: { documentId: 'doc_test_123', cacheTtlSec: 300 },
+      resolverCommand: { command: '/usr/local/bin/mock-resolver', args: ['--json'] },
+      inviter: { mode: 'lark_cli_user' as const },
+    };
+
+    // Case-insensitive staticMap hit (0 docx/resolver calls)
+    const rStatic = await svc.resolveAuthor(cfg, makePr({ author: 'StaticUser' }), 'oc_1');
+    assert.equal(rStatic.status, 'found');
+    if (rStatic.status === 'found') {
+      assert.equal(rStatic.memberId, 'ou_test_static');
+      assert.equal(rStatic.source, 'static_map');
+    }
+    assert.equal(docxCalls, 0);
+
+    // Docx hit + cache reuse + forceRefresh
+    const rDocx1 = await svc.resolveAuthor(cfg, makePr({ author: 'docxuser' }), 'oc_1');
+    assert.equal(rDocx1.status, 'found');
+    assert.equal(docxCalls, 1);
+    const rDocx2 = await svc.resolveAuthor(cfg, makePr({ author: 'DOCXUSER' }), 'oc_1');
+    assert.equal(rDocx2.status, 'found');
+    assert.equal(docxCalls, 1, 'Cached Docx roster should be reused within TTL');
+    await svc.resolveAuthor(cfg, makePr({ author: 'DOCXUSER' }), 'oc_1', { forceRefresh: true });
+    assert.equal(docxCalls, 2, 'forceRefresh must bypass Docx roster cache');
+
+    // ResolverCommand single-author & map & conflict contracts
+    const rCmd1 = await svc.resolveAuthor(cfg, makePr({ author: 'CmdSingle' }), 'oc_1');
+    assert.equal(rCmd1.status, 'found');
+    if (rCmd1.status === 'found') {
+      assert.equal(rCmd1.memberId, 'ou_test_cmd_1');
+      assert.equal(rCmd1.memberIdType, 'open_id');
+    }
+    const rCmdConflict = await svc.resolveAuthor(cfg, makePr({ author: 'CmdConflict' }), 'oc_1');
+    assert.equal(rCmdConflict.status, 'conflict');
+
+    const rMapHit = await svc.resolveAuthor(cfg, makePr({ author: 'mapuser' }), 'oc_1');
+    assert.equal(rMapHit.status, 'found');
+    if (rMapHit.status === 'found') {
+      assert.equal(rMapHit.memberId, 'on_test_union_9');
+      assert.equal(rMapHit.memberIdType, 'union_id');
+    }
+    const rMapConflict = await svc.resolveAuthor(cfg, makePr({ author: 'conflictmap' }), 'oc_1');
+    assert.equal(rMapConflict.status, 'conflict');
+    assert.ok(resolverCalls >= 4);
+  });
+});
+
+describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorInvite', () => {
+  it('validates shareLinkCommentTemplate and authorInvite with strict fail-closed rules and v0.1.5 backward compatibility', () => {
+    // v0.1.5 rule without new fields stays completely clean
+    const legacy = applyConfigPatch(createDefaultConfig(), { repos: [makeRule()] });
+    assert.equal(legacy.repos[0]?.shareLinkCommentTemplate, undefined);
+    assert.equal(legacy.repos[0]?.authorInvite, undefined);
+
+    // Valid full configuration normalizes case-insensitive staticMap keys and preserves in redactConfig
+    const full = applyConfigPatch(createDefaultConfig(), {
+      repos: [
+        makeRule({
+          shareLinkCommentTemplate: '  Join {{shareLink}} for {{repoName}}#{{prNumber}}  ',
+          authorInvite: {
+            enabled: true,
+            onNewCommit: true,
+            skipShareLinkCommentWhenInGroup: true,
+            staticMap: {
+              AliceDev: 'ou_test_1',
+              'bob-dev': 'on_test_2',
+            },
+            larkDocxTable: {
+              documentId: 'doc_test_123',
+              profile: 'default_profile',
+              cacheTtlSec: 120,
+            },
+            resolverCommand: {
+              command: '/usr/local/bin/roster-check',
+              args: ['--mode', 'json'],
+              timeoutMs: 10_000,
+            },
+            inviter: {
+              mode: 'lark_cli_user',
+              profile: 'default_profile',
+              readbackDelayMs: 500,
+            },
+          },
+        }),
+      ],
+    });
+    const r = full.repos[0]!;
+    assert.equal(r.shareLinkCommentTemplate, 'Join {{shareLink}} for {{repoName}}#{{prNumber}}');
+    assert.deepEqual(r.authorInvite?.staticMap, { alicedev: 'ou_test_1', 'bob-dev': 'on_test_2' });
+    assert.equal(r.authorInvite?.larkDocxTable?.documentId, 'doc_test_123');
+    assert.equal(r.authorInvite?.inviter?.mode, 'lark_cli_user');
+
+    // Deep-cloned in redactConfig
+    const redacted = redactConfig(full);
+    assert.deepEqual(redacted.repos[0]?.authorInvite, r.authorInvite);
+    redacted.repos[0]!.authorInvite!.staticMap!['alicedev'] = 'ou_mutated';
+    assert.equal(r.authorInvite?.staticMap?.['alicedev'], 'ou_test_1');
+
+    // Reject enabled without any roster source
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ authorInvite: { enabled: true } })],
+        }),
+      ConfigValidationError,
+    );
+
+    // Reject case-insensitive conflicting staticMap keys
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({
+              authorInvite: {
+                enabled: true,
+                staticMap: { Alice: 'ou_test_1', alice: 'ou_test_2' },
+              },
+            }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+
+    // Reject invalid open_id, invalid documentId, path traversal command, NUL byte template, bad inviter mode
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [makeRule({ shareLinkCommentTemplate: 'bad\0nul' })],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({
+              authorInvite: { enabled: true, staticMap: { alice: 'bad_id' } },
+            }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({
+              authorInvite: { enabled: true, larkDocxTable: { documentId: '../escape' } },
+            }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({
+              authorInvite: {
+                enabled: true,
+                resolverCommand: { command: '/bin/sh -c evil' },
+              },
+            }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+    assert.throws(
+      () =>
+        applyConfigPatch(createDefaultConfig(), {
+          repos: [
+            makeRule({
+              authorInvite: {
+                enabled: true,
+                staticMap: { alice: 'ou_test_1' },
+                inviter: { mode: 'invalid_mode' as unknown as 'lark_cli_user' },
+              },
+            }),
+          ],
+        }),
+      ConfigValidationError,
+    );
+  });
+
+  it('round-trips and validates shareLinkCommentTemplate & authorInvite cleanly in Dashboard helpers', () => {
+    const preset = createPresetRuleDraft('cli_creator_test_1');
+    assert.equal(countCustomizedAdvancedFields(preset), 0);
+
+    const parsedStatic = parseStaticMapText('# comment\nAlice=ou_test_1\nbob=on_test_2\n');
+    assert.equal(parsedStatic.ok, true);
+    if (parsedStatic.ok) {
+      assert.deepEqual(parsedStatic.value, { alice: 'ou_test_1', bob: 'on_test_2' });
+      assert.equal(formatStaticMapText(parsedStatic.value), 'alice=ou_test_1\nbob=on_test_2');
+    }
+
+    // Conflicting case-insensitive entries in staticMap text rejected with friendly Chinese message
+    const conflictStatic = parseStaticMapText('Alice=ou_test_1\nalice=ou_test_2');
+    assert.equal(conflictStatic.ok, false);
+    if (!conflictStatic.ok) assert.ok(conflictStatic.error.includes('冲突'));
+
+    const draft = {
+      ...preset,
+      repo: 'acme/example-service',
+      shareLinkCommentTemplate: '评审群链接：{{shareLink}}\n名单：https://docs.example.com/contributors',
+      authorInviteEnabled: true,
+      authorInviteOnNewCommit: true,
+      authorInviteSkipShareLinkWhenInGroup: true,
+      authorInviteDocxDocumentId: 'doc_test_123',
+      authorInviteDocxCacheTtlSecText: '180',
+      authorInviteStaticMapText: 'alice=ou_test_1',
+      authorInviteInviterMode: 'lark_cli_user' as const,
+      authorInviteInviterProfile: 'team_profile',
+    };
+    assert.equal(validateRuleDraft(draft, [], null), null);
+    assert.equal(countCustomizedAdvancedFields(draft), 2);
+
+    // Lossless round-trip: draft -> rule -> validate -> draft -> rule
+    const validated = validateRepoRule(draftToRule(draft), 0);
+    const roundTripped = validateRepoRule(draftToRule(ruleToDraft(validated)), 0);
+    assert.deepEqual(roundTripped, validated);
+
+    // Enabling authorInvite with zero sources yields friendly error
+    const missingSourceErr = validateRuleDraft(
+      {
+        ...preset,
+        repo: 'acme/example-service',
+        authorInviteEnabled: true,
+      },
+      [],
+      null,
+    );
+    assert.ok(missingSourceErr?.includes('至少配置一种名单源'));
+
+    // Status badges for PR groups diagnostics table
+    assert.equal(formatAuthorInviteStatusLabel({ status: 'invited', login: 'alice', updatedAt: '' })?.tone, 'ok');
+    assert.equal(formatAuthorInviteStatusLabel({ status: 'conflict', login: 'alice', updatedAt: '' })?.tone, 'err');
+    assert.equal(formatAuthorInviteStatusLabel({ status: 'failed', login: 'alice', updatedAt: '' })?.tone, 'warn');
+    assert.equal(formatAuthorInviteStatusLabel({ status: 'not_in_roster', login: 'alice', updatedAt: '' })?.tone, 'muted');
+  });
+});
