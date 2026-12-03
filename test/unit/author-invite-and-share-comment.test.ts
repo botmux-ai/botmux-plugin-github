@@ -290,16 +290,17 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     );
     assert.ok(rendered.includes('\\*\\*bold\\*\\*'), 'Markdown bold must be escaped');
     assert.ok(rendered.includes('\\`cmd\\`'), 'Markdown inline code must be escaped');
-    assert.ok(rendered.includes('$& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders');
+    assert.ok(rendered.includes('$\\& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders while escaping &');
     assert.ok(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`));
 
-    // 4. [P1-1 residual] GFM extended autolinks (bare https://, http://, www., email a@evil.example, mailto:, xmpp:, and escaped Markdown links)
+    // 4. [P1-1 residual] GFM extended autolinks & HTML/CommonMark named/numeric entity bypasses (&commat;, &#64;, &#x40;)
     const autolinkPr = makePr({
       author: 'AliceDev',
       title:
         'Check https://evil.example/a http://evil.example/b www.evil.example/c WWW.EVIL.EXAMPLE a@evil.example mailto:b@evil.example [click](https://evil.example/d)',
     });
-    const renderedAutolink = buildShareLinkPrComment(link, 'oc_safe_9', {
+    const linkWithQuery = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_safe_9&src=botmux';
+    const renderedAutolink = buildShareLinkPrComment(linkWithQuery, 'oc_safe_9', {
       template: 'Hi @{{author}}\nTitle: {{title}}\nJoin: {{shareLink}}',
       pr: autolinkPr,
     });
@@ -318,11 +319,36 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       titleLine.includes('\\[click\\]\\(https\u200b://evil.example/d\\)'),
       'Escaped Markdown link must also neutralize inner https:// autolink',
     );
-    // Operator-written {{shareLink}} and @{{author}} must remain completely intact!
+    // Operator-written {{shareLink}} (including query &) and @{{author}} must remain completely intact!
     assert.ok(renderedAutolink.includes('Hi @AliceDev\n'), 'Explicit @{{author}} in template must stay intact');
-    assert.ok(renderedAutolink.includes(`Join: ${link}\n`), 'Explicit {{shareLink}} in template must stay a live link');
+    assert.ok(
+      renderedAutolink.includes(`Join: ${linkWithQuery}\n`),
+      'Explicit {{shareLink}} with query & must stay an untouched live link',
+    );
 
-    // 5. Direct helper checks (leading list items, autolinks, & normal [bot] author preservation)
+    const entityPr = makePr({
+      author: 'AliceDev',
+      title: 'Ping &commat;AliceDev and &#64;AliceDev and &#x40;AliceDev',
+    });
+    const renderedEntity = buildShareLinkPrComment(linkWithQuery, 'oc_safe_9', {
+      template: 'Hi @{{author}}\nTitle: {{title}}\nJoin: {{shareLink}}',
+      pr: entityPr,
+    });
+    const entityTitleLine = renderedEntity
+      .split('\n')
+      .find(l => l.startsWith('Title: '))!;
+    assert.ok(entityTitleLine, 'Rendered entity comment must contain Title line');
+    assert.ok(
+      !/(?<!\\)&(?:#x?[0-9a-f]+|[a-z][a-z0-9]+);/i.test(entityTitleLine),
+      `No unescaped HTML/CommonMark entity may remain in title line: ${entityTitleLine}`,
+    );
+    assert.ok(entityTitleLine.includes('\\&commat;AliceDev'), 'Named entity &commat; must be escaped as \\&commat;');
+    assert.ok(entityTitleLine.includes('\\&\\#64;AliceDev'), 'Decimal entity &#64; must be escaped');
+    assert.ok(entityTitleLine.includes('\\&\\#x40;AliceDev'), 'Hex entity &#x40; must be escaped');
+    assert.ok(renderedEntity.includes('Hi @AliceDev\n'), 'Explicit @{{author}} must stay intact');
+    assert.ok(renderedEntity.includes(`Join: ${linkWithQuery}\n`), 'Explicit {{shareLink}} with & must stay intact');
+
+    // 5. Direct helper checks (leading list items, autolinks, HTML entities & normal [bot] author preservation)
     assert.ok(sanitizeGitHubCommentTitle('- list item').startsWith('\\- '));
     assert.ok(sanitizeGitHubCommentTitle('1. ordered').startsWith('1\\. '));
     assert.equal(sanitizeGitHubCommentTitle('https://evil.example'), 'https\u200b://evil.example');
@@ -330,6 +356,9 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     assert.equal(sanitizeGitHubCommentTitle('www.www.evil.example'), 'www\u200b.www\u200b.evil.example');
     assert.equal(sanitizeGitHubCommentTitle('a@evil.example'), 'a\u200b@\u200bevil.example');
     assert.equal(sanitizeGitHubCommentTitle('xmpp:u@evil.example'), 'xmpp\u200b:u\u200b@\u200bevil.example');
+    assert.equal(sanitizeGitHubCommentTitle('&commat;AliceDev'), '\\&commat;AliceDev');
+    assert.equal(sanitizeGitHubCommentTitle('&#64;AliceDev'), '\\&\\#64;AliceDev');
+    assert.equal(sanitizeGitHubCommentTitle('&#x40;AliceDev'), '\\&\\#x40;AliceDev');
     assert.equal(sanitizeGitHubCommentAuthor('Alice-Dev'), 'Alice-Dev');
     assert.equal(sanitizeGitHubCommentAuthor('dependabot[bot]'), 'dependabot[bot]');
   });

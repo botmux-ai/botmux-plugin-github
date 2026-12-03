@@ -456,7 +456,9 @@ function breakGfmAutolinks(input: string): string {
  * Sanitizes an untrusted PR title specifically for safe embedding inside GitHub
  * Markdown comments:
  * - Single-line, strips ANSI/BiDi/Unicode Tags/control chars/angle brackets.
- * - Escapes Markdown control syntax (`\[]()!*_`~#>|` and leading list markers `-`/`+`/`1.`).
+ * - Escapes Markdown control syntax and HTML/CommonMark entities (`\&[]()!*_`~#>|`
+ *   and leading list markers `-`/`+`/`1.`) so `&commat;`, `&#64;`, `&#x40;`, etc.
+ *   are never decoded into mentions or active syntax.
  * - Neutralizes leading `/` slash commands (e.g. `/merge`, `/approve`) so ChatOps bots
  *   cannot be triggered even when `{{title}}` starts the comment or follows a newline.
  * - Neutralizes ALL GitHub `@mention` triggers (`@user`, `@org/team`, etc.).
@@ -470,8 +472,8 @@ export function sanitizeGitHubCommentTitle(rawTitle: string): string {
     neutralizeMentions: true,
   });
   if (!s) return '';
-  // 1. Escape GFM Markdown control syntax (backslash first)
-  s = s.replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`);
+  // 1. Escape GFM Markdown control syntax & HTML entity starter `&` (backslash first)
+  s = s.replace(/[\\&\[\]()!*_`~#>|]/g, ch => `\\${ch}`);
   // 2. Neutralize leading Markdown list markers when rendered at line start
   s = s.replace(/^([-+])(?=\s|$)/, '\\$1');
   s = s.replace(/^(\d+)\.(?=\s|$)/, '$1\\.');
@@ -500,7 +502,7 @@ export function sanitizeGitHubCommentAuthor(rawAuthor: string): string {
   const coreRaw = botSuffix ? s.slice(0, -botSuffix.length) : s;
   const core = breakGfmAutolinks(
     coreRaw
-      .replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
+      .replace(/[\\&\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
       .replace(/^\/+/, slashes => '⁄'.repeat(slashes.length))
       .replace(/@/g, '[at]'),
   );
