@@ -552,3 +552,89 @@ export function parseStaticMapText(
     value: Object.keys(normalized).length > 0 ? normalized : undefined,
   };
 }
+
+/**
+ * Formats `resolverCommand.args` losslessly for Dashboard editing:
+ * - Simple args (non-empty, no leading/trailing spaces, no newlines, first item not starting with `[`)
+ *   render cleanly one per line.
+ * - Any arg containing empty strings, leading/trailing spaces, embedded newlines, or a leading `[`
+ *   on the first item encodes as a compact JSON string array so round-trips are 100% lossless.
+ */
+export function formatResolverArgsText(args?: string[]): string {
+  if (!args || args.length === 0) return '';
+  const needsJsonEncoding =
+    args[0]!.trimStart().startsWith('[') ||
+    args.some(arg => arg === '' || arg !== arg.trim() || /[\r\n]/.test(arg));
+  if (needsJsonEncoding) {
+    return JSON.stringify(args);
+  }
+  return args.join('\n');
+}
+
+/**
+ * Parses Dashboard `resolverCommand.args` text:
+ * - Empty/whitespace-only -> undefined (no args).
+ * - Text starting with `[` -> parsed strictly as a JSON array of strings (lossless for empty,
+ *   whitespace-padded, and multiline args).
+ * - Otherwise -> line-delimited args (blank lines ignored).
+ * Always enforces `<= MAX_RESOLVER_ARGS` and rejects NUL bytes.
+ */
+export function parseResolverArgsText(
+  text: string,
+): ValidationResult<string[] | undefined> {
+  if (text.includes('\0')) {
+    return { ok: false, error: '外部名单解析命令参数不能包含 NUL 字符' };
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { ok: true, value: undefined };
+  }
+
+  if (trimmed.startsWith('[')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {
+        ok: false,
+        error: '外部名单解析命令参数 JSON 数组格式无效（例如 ["--format", "json"]）',
+      };
+    }
+    if (!Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: '外部名单解析命令参数必须为 JSON 字符串数组（例如 ["--format", "json"]）',
+      };
+    }
+    if (parsed.length > MAX_RESOLVER_ARGS) {
+      return {
+        ok: false,
+        error: `外部名单解析命令参数最多支持 ${MAX_RESOLVER_ARGS} 项`,
+      };
+    }
+    const out: string[] = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      if (typeof item !== 'string' || item.includes('\0')) {
+        return {
+          ok: false,
+          error: `外部名单解析命令参数第 ${i + 1} 项必须为不含 NUL 字符的字符串`,
+        };
+      }
+      out.push(item);
+    }
+    return { ok: true, value: out.length > 0 ? out : undefined };
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  if (lines.length > MAX_RESOLVER_ARGS) {
+    return {
+      ok: false,
+      error: `外部名单解析命令参数最多支持 ${MAX_RESOLVER_ARGS} 项`,
+    };
+  }
+  return { ok: true, value: lines.length > 0 ? lines : undefined };
+}

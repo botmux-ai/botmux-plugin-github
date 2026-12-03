@@ -20,7 +20,9 @@ import { validateExistingGroupPrefixTemplate } from '../config/prefix.ts';
 import {
   DOCX_DOCUMENT_ID_RE,
   LARK_CLI_PROFILE_RE,
+  formatResolverArgsText,
   formatStaticMapText,
+  parseResolverArgsText,
   parseStaticMapText,
   validateExecutableRef,
   validateShareLinkCommentTemplate,
@@ -326,7 +328,9 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
         ? String(rule.authorInvite.larkDocxTable.cacheTtlSec)
         : '',
     authorInviteResolverCommand: rule.authorInvite?.resolverCommand?.command ?? '',
-    authorInviteResolverArgsText: (rule.authorInvite?.resolverCommand?.args ?? []).join('\n'),
+    authorInviteResolverArgsText: formatResolverArgsText(
+      rule.authorInvite?.resolverCommand?.args,
+    ),
     authorInviteResolverTimeoutMsText:
       rule.authorInvite?.resolverCommand?.timeoutMs !== undefined
         ? String(rule.authorInvite.resolverCommand.timeoutMs)
@@ -374,10 +378,8 @@ export function draftToRule(draft: RuleDraft): RepoRule {
   const docxCacheTtlSec =
     docxCacheRaw && /^\d+$/.test(docxCacheRaw) ? Number(docxCacheRaw) : undefined;
   const resolverCmd = draft.authorInviteResolverCommand.trim();
-  const resolverArgs = draft.authorInviteResolverArgsText
-    .split(/\r?\n/)
-    .map(l => l.trim())
-    .filter(Boolean);
+  const resolverArgsParsed = parseResolverArgsText(draft.authorInviteResolverArgsText);
+  const resolverArgs = resolverArgsParsed.ok ? resolverArgsParsed.value : undefined;
   const resolverTimeoutRaw = draft.authorInviteResolverTimeoutMsText.trim();
   const resolverTimeoutMs =
     resolverTimeoutRaw && /^\d+$/.test(resolverTimeoutRaw)
@@ -421,7 +423,7 @@ export function draftToRule(draft: RuleDraft): RepoRule {
           ? {
               resolverCommand: {
                 command: resolverCmd,
-                ...(resolverArgs.length > 0 ? { args: resolverArgs } : {}),
+                ...(resolverArgs && resolverArgs.length > 0 ? { args: resolverArgs } : {}),
                 ...(resolverTimeoutMs !== undefined ? { timeoutMs: resolverTimeoutMs } : {}),
               },
             }
@@ -550,9 +552,15 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.shareLinkCommentTemplate.trim().length > 0) count++;
   if (
     draft.authorInviteEnabled ||
+    draft.authorInviteOnNewCommit !== true ||
+    draft.authorInviteSkipShareLinkWhenInGroup !== true ||
     draft.authorInviteStaticMapText.trim().length > 0 ||
     draft.authorInviteDocxDocumentId.trim().length > 0 ||
-    draft.authorInviteResolverCommand.trim().length > 0
+    draft.authorInviteResolverCommand.trim().length > 0 ||
+    draft.authorInviteInviterMode !== 'lark_cli_user' ||
+    draft.authorInviteInviterProfile.trim().length > 0 ||
+    draft.authorInviteInviterLarkCliBin.trim().length > 0 ||
+    draft.authorInviteInviterReadbackDelayMsText.trim().length > 0
   ) {
     count++;
   }
@@ -666,8 +674,9 @@ export function validateRuleDraft(
     const check = validateExecutableRef(resolverCmd, '外部名单解析命令');
     if (!check.ok) return check.error;
   }
-  if (draft.authorInviteResolverArgsText.includes('\0')) {
-    return '外部名单解析命令参数不能包含 NUL 字符';
+  const resolverArgsCheck = parseResolverArgsText(draft.authorInviteResolverArgsText);
+  if (!resolverArgsCheck.ok) {
+    return resolverArgsCheck.error;
   }
   const resolverTimeoutText = draft.authorInviteResolverTimeoutMsText.trim();
   if (resolverTimeoutText) {

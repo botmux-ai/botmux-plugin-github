@@ -1038,6 +1038,211 @@ describe('PR author auto-invite & custom share-link comment template end-to-end'
     }
   });
 
+  it('[P1-2] serializes concurrent ensureAuthorInvitedForExistingGroup calls across separate HostBridge instances under the per-PR lock (zero duplicate invites or PR comments)', async () => {
+    const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-gh-concurrent-backfill-'));
+    const pluginHome = join(tmp, 'plugin-home');
+    const botmuxHome = join(tmp, 'botmux-home');
+    const dataDir = join(tmp, 'data');
+    await fsp.mkdir(pluginHome, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(botmuxHome, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 });
+
+    const commentsByPr = new Map<number, Array<{ id: number; body: string }>>();
+    let createCommentCalls = 0;
+
+    // Deliberately add async latency on comment GET/POST so two unlocked callers would both race and post 2 comments!
+    const githubServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const m = /^\/repos\/acme\/demo-repo\/issues\/(\d+)\/comments/.exec(req.url ?? '');
+        if (m && req.method === 'GET') {
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(commentsByPr.get(Number(m[1])) ?? []));
+          }, 40);
+          return;
+        }
+        if (m && req.method === 'POST') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { body: string };
+          setTimeout(() => {
+            createCommentCalls++;
+            const list = commentsByPr.get(Number(m[1])) ?? [];
+            const entry = { id: list.length + 1, body: body.body };
+            list.push(entry);
+            commentsByPr.set(Number(m[1]), list);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(entry));
+          }, 40);
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+
+    await new Promise<void>(r => githubServer.listen(0, '127.0.0.1', () => r()));
+    const ghPort = (githubServer.address() as { port: number }).port;
+
+    try {
+      const stateStoreA = new StateStore(pluginHome);
+      const stateStoreB = new StateStore(pluginHome);
+      await stateStoreA.update(s => {
+        // PR #71: not_in_roster, shareLinkPosted=false -> fallback comment race test
+        s.prGroups['acme/demo-repo#71'] = {
+          status: 'active',
+          repo: 'acme/demo-repo',
+          prNumber: 71,
+          chatId: 'oc_race_71',
+          groupName: 'demo-repo#71 Race comment',
+          creatorLarkAppId: 'cli_creator_1',
+          shareLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_race_71',
+          kickoffMessageId: 'om_71',
+          kickoffVerified: true,
+          topNoticeSet: true,
+          shareLinkPosted: false,
+          lifecycleGeneration: 1,
+          lastHeadSha: '1'.repeat(40),
+          createdAt: '2026-12-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+        };
+        // PR #72: in staticMap -> invite race test
+        s.prGroups['acme/demo-repo#72'] = {
+          status: 'active',
+          repo: 'acme/demo-repo',
+          prNumber: 72,
+          chatId: 'oc_race_72',
+          groupName: 'demo-repo#72 Race invite',
+          creatorLarkAppId: 'cli_creator_1',
+          shareLink: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_race_72',
+          kickoffMessageId: 'om_72',
+          kickoffVerified: true,
+          topNoticeSet: true,
+          shareLinkPosted: false,
+          lifecycleGeneration: 1,
+          lastHeadSha: '1'.repeat(40),
+          createdAt: '2026-12-01T00:00:00Z',
+          updatedAt: '2026-12-01T00:00:00Z',
+        };
+      });
+
+      const chatMembers = new Map<string, Array<{ member_id: string; name: string }>>();
+      let invitePostCount = 0;
+      const slowLarkCliExec: SubprocessExecFn = async (_bin, args, opts) => {
+        const apiIdx = args.indexOf('api');
+        const method = args[apiIdx + 1];
+        const path = args[apiIdx + 2] ?? '';
+        const memMatch = /^\/open-apis\/im\/v1\/chats\/(oc_[^/]+)\/members$/.exec(path);
+        await new Promise(r => setTimeout(r, 40));
+        if (memMatch && method === 'GET') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: { items: chatMembers.get(memMatch[1]!) ?? [], has_more: false },
+            }),
+            stderr: '',
+          };
+        }
+        if (memMatch && method === 'POST') {
+          invitePostCount++;
+          const payload = JSON.parse(opts.stdin ?? '{}') as { id_list: string[] };
+          const list = chatMembers.get(memMatch[1]!) ?? [];
+          list.push({ member_id: payload.id_list[0]!, name: 'Alice' });
+          chatMembers.set(memMatch[1]!, list);
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, data: { invalid_id_list: [] } }),
+            stderr: '',
+          };
+        }
+        return { exitCode: 1, stdout: '', stderr: 'unexpected' };
+      };
+
+      const ghClient = new GitHubClient({
+        auth: {
+          mode: 'pat',
+          apiBaseUrl: `http://127.0.0.1:${ghPort}`,
+          pat: 'github_pat_concurrentBackfillTest1234567890',
+          app: { appId: '', installationId: '' },
+        },
+        allowInsecureLocalForTests: true,
+      });
+
+      const bridgeA = new HostBridge({
+        stateStore: stateStoreA,
+        discovery: { botmuxHome, dataDir },
+        larkCliExec: slowLarkCliExec,
+        sleep: async () => {},
+      });
+      const bridgeB = new HostBridge({
+        stateStore: stateStoreB,
+        discovery: { botmuxHome, dataDir },
+        larkCliExec: slowLarkCliExec,
+        sleep: async () => {},
+      });
+
+      const rule = makeRule({
+        postShareLinkToPr: true,
+        authorInvite: {
+          enabled: true,
+          onNewCommit: true,
+          skipShareLinkCommentWhenInGroup: true,
+          staticMap: { inroster: 'ou_test_race_alice' },
+          inviter: { mode: 'lark_cli_user', readbackDelayMs: 0 },
+        },
+      });
+
+      // 1. Two separate HostBridge instances race on PR #71 (not_in_roster + shareLinkPosted=false)
+      await Promise.all([
+        bridgeA.ensureAuthorInvitedForExistingGroup({
+          rule,
+          pr: makePr({ number: 71, author: 'outsider' }),
+          chatId: 'oc_race_71',
+          githubClient: ghClient,
+        }),
+        bridgeB.ensureAuthorInvitedForExistingGroup({
+          rule,
+          pr: makePr({ number: 71, author: 'outsider' }),
+          chatId: 'oc_race_71',
+          githubClient: ghClient,
+        }),
+      ]);
+      assert.equal(
+        createCommentCalls,
+        1,
+        'Per-PR lock must serialize concurrent backfills so strictly ONE share-link PR comment is created',
+      );
+      assert.equal((commentsByPr.get(71) ?? []).length, 1);
+
+      // 2. Two separate HostBridge instances race on PR #72 (author in staticMap)
+      const [resA, resB] = await Promise.all([
+        bridgeA.ensureAuthorInvitedForExistingGroup({
+          rule,
+          pr: makePr({ number: 72, author: 'InRoster' }),
+          chatId: 'oc_race_72',
+          githubClient: ghClient,
+        }),
+        bridgeB.ensureAuthorInvitedForExistingGroup({
+          rule,
+          pr: makePr({ number: 72, author: 'InRoster' }),
+          chatId: 'oc_race_72',
+          githubClient: ghClient,
+        }),
+      ]);
+      assert.equal(invitePostCount, 1, 'Per-PR lock must prevent duplicate concurrent invite POSTs');
+      assert.ok(
+        (resA?.status === 'invited' && resB === null) ||
+          (resB?.status === 'invited' && resA === null),
+        'Second serialized caller must reload state under lock and no-op once first caller persisted invited',
+      );
+      assert.equal((commentsByPr.get(72) ?? []).length, 0);
+    } finally {
+      await new Promise<void>(r => githubServer.close(() => r()));
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('wires shareLinkCommentTemplate and authorInvite cleanly in built dist/dashboard/index.js & dist/server/settings.js and displays conflict badges', async () => {
     const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-gh-dash-author-'));
     const pluginHome = join(tmp, 'plugin-home');
@@ -1225,13 +1430,45 @@ describe('PR author auto-invite & custom share-link comment template end-to-end'
       const errBanner = findElements(tree, el => el.props['data-notice'] === 'err')[0]!;
       assert.ok(JSON.stringify(errBanner).includes('至少配置一种名单源'));
 
-      // Fill both Docx table documentId & staticMap -> save succeeds and persists cleanly!
+      // Fill Docx table + all 5 advanced fields + staticMap + lossless JSON resolverCommand.args -> save succeeds and persists cleanly!
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-inviter-readback-delay')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '800' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-inviter-profile')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'inv_profile' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-inviter-bin')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '/usr/local/bin/lark-cli' },
+      });
+      tree = render();
       (findElements(tree, el => el.props['data-field'] === 'author-invite-docx-id')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
         target: { value: 'doc_test_123' },
       });
       tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-docx-profile')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'docx_profile' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-docx-bin')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '/opt/bin/lark-cli' },
+      });
+      tree = render();
       (findElements(tree, el => el.props['data-field'] === 'author-invite-static-map')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
         target: { value: 'Alice=ou_test_1\nbob=on_test_2' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-resolver-cmd')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '/usr/local/bin/resolve-author' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-resolver-timeout')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: '12000' },
+      });
+      tree = render();
+      (findElements(tree, el => el.props['data-field'] === 'author-invite-resolver-args')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: JSON.stringify(['--sep', '  ', '', 'a\nb']) },
       });
       tree = render();
       (findElements(tree, el => el.props['data-action'] === 'save-rule')[0]!.props.onClick as () => void)();
@@ -1251,8 +1488,22 @@ describe('PR author auto-invite & custom share-link comment template end-to-end'
         onNewCommit: true,
         skipShareLinkCommentWhenInGroup: true,
         staticMap: { alice: 'ou_test_1', bob: 'on_test_2' },
-        larkDocxTable: { documentId: 'doc_test_123' },
-        inviter: { mode: 'lark_cli_user' },
+        larkDocxTable: {
+          documentId: 'doc_test_123',
+          profile: 'docx_profile',
+          larkCliBin: '/opt/bin/lark-cli',
+        },
+        resolverCommand: {
+          command: '/usr/local/bin/resolve-author',
+          args: ['--sep', '  ', '', 'a\nb'],
+          timeoutMs: 12_000,
+        },
+        inviter: {
+          mode: 'lark_cli_user',
+          profile: 'inv_profile',
+          larkCliBin: '/usr/local/bin/lark-cli',
+          readbackDelayMs: 800,
+        },
       });
     } finally {
       if (prevPluginHome !== undefined) process.env.BOTMUX_PLUGIN_HOME = prevPluginHome;

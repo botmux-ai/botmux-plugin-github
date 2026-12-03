@@ -31,9 +31,9 @@ const MAX_MEMBER_PAGES = 100;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const GITHUB_PROFILE_URL_RE =
-  /(?:^|[\s(（\[【<"'`,;])(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)(?=$|[/?#\s)）\]】>"'`,;])/gi;
-const PLAIN_AT_LOGIN_RE = /^@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)$/;
-const PLAIN_LOGIN_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)$/;
+  /(?:^|[\s(（\[【<"'`,;])(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?)(?=$|[/?#\s)）\]】>"'`,;])/gi;
+const PLAIN_AT_LOGIN_RE = /^@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?)$/;
+const PLAIN_LOGIN_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?)$/;
 
 export interface SubprocessExecOptions {
   timeoutMs: number;
@@ -445,23 +445,25 @@ export function parseLarkDocxRosterBlocks(blocks: unknown[]): RosterMap {
       return Array.from(matched);
     }
 
-    if (rowIndex > 0) {
-      const trimmed = texts
-        .map(s => s.trim())
-        .filter(Boolean)
-        .join(' ')
-        .trim();
-      const atMatch = PLAIN_AT_LOGIN_RE.exec(trimmed);
-      if (atMatch?.[1]) {
-        const candidate = atMatch[1].toLowerCase();
+    const trimmed = texts
+      .map(s => s.trim())
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+
+    // Explicit `@login` (including `[bot]`) is unambiguously a GitHub handle even on row 0 (headerless tables).
+    const atMatch = PLAIN_AT_LOGIN_RE.exec(trimmed);
+    if (atMatch?.[1]) {
+      const candidate = atMatch[1].toLowerCase();
+      if (!FORBIDDEN_KEYS.has(candidate)) return [candidate];
+    }
+
+    // Bare plain login (no URL and no `@` prefix) skips row 0 to avoid treating a header cell as a login.
+    if (rowIndex > 0 && hasMentions) {
+      const plainMatch = PLAIN_LOGIN_RE.exec(trimmed);
+      if (plainMatch?.[1]) {
+        const candidate = plainMatch[1].toLowerCase();
         if (!FORBIDDEN_KEYS.has(candidate)) return [candidate];
-      }
-      if (hasMentions) {
-        const plainMatch = PLAIN_LOGIN_RE.exec(trimmed);
-        if (plainMatch?.[1]) {
-          const candidate = plainMatch[1].toLowerCase();
-          if (!FORBIDDEN_KEYS.has(candidate)) return [candidate];
-        }
       }
     }
 

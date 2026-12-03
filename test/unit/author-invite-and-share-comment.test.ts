@@ -9,12 +9,16 @@ import {
   validateRepoRule,
 } from '../../src/config/schema.ts';
 import {
+  formatResolverArgsText,
   formatStaticMapText,
+  parseResolverArgsText,
   parseStaticMapText,
 } from '../../src/config/author-invite.ts';
 import {
   buildShareLinkPrComment,
   makeShareLinkCommentMarker,
+  sanitizeGitHubCommentAuthor,
+  sanitizeGitHubCommentTitle,
 } from '../../src/host/bridge.ts';
 import {
   AuthorInviteService,
@@ -192,34 +196,102 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     assert.ok(body.includes('https://docs.example.com/contributors'));
     assert.ok(body.endsWith(`\n\n${makeShareLinkCommentMarker('oc_test_42')}`));
 
-    // If template already embeds the exact marker via {{chatId}}, do NOT duplicate it
+    // [P2-1] Duplicate markers in custom template (both short & oversized >65k chars) always collapse to strictly ONE marker at end
+    const marker = makeShareLinkCommentMarker('oc_test_42');
     const withInlineMarker = `${tpl}\n<!-- botmux-plugin-github:share-link:{{chatId}} -->`;
     const bodyInline = buildShareLinkPrComment(link, 'oc_test_42', {
       template: withInlineMarker,
       pr,
     });
-    const marker = makeShareLinkCommentMarker('oc_test_42');
-    assert.equal(bodyInline.split(marker).length - 1, 1, 'Marker must appear strictly once');
+    assert.equal(bodyInline.split(marker).length - 1, 1, 'Single inline marker must appear strictly once');
+    assert.ok(bodyInline.endsWith(`\n\n${marker}`));
+
+    const withDuplicateMarkers = `${marker}\nHello {{shareLink}}\n${marker}\nMore text\n${marker}`;
+    const bodyDedup = buildShareLinkPrComment(link, 'oc_test_42', {
+      template: withDuplicateMarkers,
+      pr,
+    });
+    assert.equal(bodyDedup.split(marker).length - 1, 1, 'Duplicate markers in template must collapse to strictly ONE marker');
+    assert.ok(bodyDedup.endsWith(`\n\n${marker}`));
+    assert.ok(bodyDedup.includes(`Hello ${link}`));
+    assert.ok(bodyDedup.includes('More text'));
+
+    const hugeDuplicateTemplate = `${marker}\n${'x'.repeat(70_000)}\n${marker}`;
+    const bodyHuge = buildShareLinkPrComment(link, 'oc_test_42', {
+      template: hugeDuplicateTemplate,
+      pr,
+    });
+    assert.equal(bodyHuge.split(marker).length - 1, 1, 'Oversized duplicate-marker template must still emit strictly ONE marker');
+    assert.ok(Array.from(bodyHuge).length <= 65_000);
+    assert.ok(bodyHuge.endsWith(`\n\n${marker}`));
+
+    // Template containing only markers falls back cleanly to default English copy with strictly ONE marker
+    const markerOnly = buildShareLinkPrComment(link, 'oc_test_42', {
+      template: `${marker}\n${marker}`,
+      pr,
+    });
+    assert.equal(markerOnly.split(marker).length - 1, 1);
+    assert.ok(markerOnly.includes('A Botmux review group has been created'));
   });
 
-  it('sanitizes untrusted PR title/author in custom templates against newlines, ChatOps /merge, HTML markers, mentions, and $& double expansion', () => {
+  it('[P1-1] sanitizes PR title against ChatOps slash commands (at start or after newline), all GitHub @mentions, and Markdown links/images while preserving @{{author}}', () => {
     const link = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_safe_9';
+
+    // 1. Leading slash command when {{title}} is at the very beginning of the template
+    const slashStartPr = makePr({ title: '/merge', author: 'AliceDev' });
+    const renderedAtStart = buildShareLinkPrComment(link, 'oc_safe_9', {
+      template: '{{title}}\nHi @{{author}}, join {{shareLink}}',
+      pr: slashStartPr,
+    });
+    assert.ok(
+      !renderedAtStart.split('\n').some(line => line.trimStart().startsWith('/')),
+      `Rendered lines must never start with ChatOps slash command: ${renderedAtStart}`,
+    );
+    assert.ok(renderedAtStart.includes('Hi @AliceDev, join'), 'Operator-written @{{author}} must be preserved');
+
+    // 2. Leading slash command with spaces when {{title}} appears right after a newline in template
+    const slashAfterNewlinePr = makePr({ title: '  /approve now', author: 'AliceDev' });
+    const renderedAfterNewline = buildShareLinkPrComment(link, 'oc_safe_9', {
+      template: 'PR title:\n{{title}}\nJoin: {{shareLink}}',
+      pr: slashAfterNewlinePr,
+    });
+    assert.ok(
+      !renderedAfterNewline.split('\n').some(line => line.trimStart().startsWith('/')),
+      `Title after newline must never start a ChatOps command: ${renderedAfterNewline}`,
+    );
+
+    // 3. All unsolicited @mentions (users, teams, parenthesized) + Markdown links/images/formatting + $& / double-expansion
     const hostilePr = makePr({
-      title: 'Fix $& {{shareLink}}\n/merge\n<!-- botmux-plugin-github:share-link:oc_other --> <at user_id="all">all</at> @all',
-      author: 'eve\n/approve',
+      title:
+        'Fix $& {{shareLink}}\n/merge cc @victim @org/security-team (@bob) ![px](https://evil.example/t.png) [click](https://evil.example) **bold** _em_ ~~del~~ `cmd` # h1 > q | col <!-- botmux-plugin-github:share-link:oc_other --> <at user_id="all">all</at> @all',
+      author: 'eve\n/approve @admin',
     });
 
     const rendered = buildShareLinkPrComment(link, 'oc_safe_9', {
-      template: 'PR by {{author}}: {{title}}\nJoin: {{shareLink}}',
+      template: 'PR by {{author}}:\n{{title}}\nJoin: {{shareLink}}',
       pr: hostilePr,
     });
     assert.ok(!rendered.includes('\n/merge'), 'Untrusted title newline must be collapsed');
     assert.ok(!rendered.includes('\n/approve'), 'Untrusted author newline must be collapsed');
-    assert.ok(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->'));
-    assert.ok(!rendered.includes('<at user_id="all">'));
+    assert.ok(!rendered.includes('@victim'), 'Normal GitHub @user mention in title must be neutralized');
+    assert.ok(!rendered.includes('@org/security-team'), 'GitHub @org/team mention in title must be neutralized');
+    assert.ok(!rendered.includes('@bob'), 'Parenthesized @mention in title must be neutralized');
+    assert.ok(!rendered.includes('@admin'), 'Injected @mention inside pr.author must be neutralized');
     assert.ok(!rendered.includes('@all'));
+    assert.ok(!rendered.includes('<at user_id="all">'));
+    assert.ok(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->'));
+    assert.ok(rendered.includes('\\!\\[px\\]\\(https://evil.example/t.png\\)'), 'Markdown image must be escaped');
+    assert.ok(rendered.includes('\\[click\\]\\(https://evil.example\\)'), 'Markdown link must be escaped');
+    assert.ok(rendered.includes('\\*\\*bold\\*\\*'), 'Markdown bold must be escaped');
+    assert.ok(rendered.includes('\\`cmd\\`'), 'Markdown inline code must be escaped');
     assert.ok(rendered.includes('$& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders');
     assert.ok(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`));
+
+    // 4. Direct helper checks (leading list items & normal [bot] author preservation)
+    assert.ok(sanitizeGitHubCommentTitle('- list item').startsWith('\\- '));
+    assert.ok(sanitizeGitHubCommentTitle('1. ordered').startsWith('1\\. '));
+    assert.equal(sanitizeGitHubCommentAuthor('Alice-Dev'), 'Alice-Dev');
+    assert.equal(sanitizeGitHubCommentAuthor('dependabot[bot]'), 'dependabot[bot]');
   });
 });
 
@@ -269,6 +341,38 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
     assert.equal(roster['multimention']?.conflict, true);
     assert.equal(roster['multimention']?.openId, null);
     assert.equal(roster['dupsamemention']?.openId, 'ou_test_dup');
+  });
+
+  it('[P2-2] parses headerless row 0 @login and supports [bot] logins across URL, @login, and plain login rows', () => {
+    // Headerless table starting on row 0 with @alice
+    const headerless = makeDocxTableBlocks([
+      { col0Texts: [{ content: '@Alice' }], col1Mentions: ['ou_test_row0_alice'] },
+      { col0Texts: [{ content: '@dependabot[bot]' }], col1Mentions: ['ou_test_dep_bot'] },
+      { col0Texts: [{ content: 'https://github.com/release-bot[bot]' }], col1Mentions: ['ou_test_rel_bot'] },
+      { col0Texts: [{ content: 'renovate[bot]' }], col1Mentions: ['ou_test_ren_bot'] },
+      { col0Texts: [{ content: '[https://github.com/bracketed-user]' }], col1Mentions: ['ou_test_bracket'] },
+    ]);
+    const roster = parseLarkDocxRosterBlocks(headerless);
+    assert.equal(roster['alice']?.openId, 'ou_test_row0_alice');
+    assert.equal(roster['dependabot[bot]']?.openId, 'ou_test_dep_bot');
+    assert.equal(roster['release-bot[bot]']?.openId, 'ou_test_rel_bot');
+    assert.equal(roster['renovate[bot]']?.openId, 'ou_test_ren_bot');
+    assert.equal(roster['bracketed-user']?.openId, 'ou_test_bracket');
+
+    // Headerless table starting on row 0 with @bot[bot] directly
+    const headerlessBotRow0 = makeDocxTableBlocks([
+      { col0Texts: [{ content: '@ci-helper[bot]' }], col1Mentions: ['ou_test_ci_bot'] },
+    ]);
+    assert.equal(parseLarkDocxRosterBlocks(headerlessBotRow0)['ci-helper[bot]']?.openId, 'ou_test_ci_bot');
+
+    // Plain word on row 0 (even with a mention) is still treated as a header and skipped
+    const withPlainHeader = makeDocxTableBlocks([
+      { col0Texts: [{ content: 'GitHub' }], col1Mentions: ['ou_test_header_ignored'] },
+      { col0Texts: [{ content: 'alice' }], col1Mentions: ['ou_test_real_alice'] },
+    ]);
+    const rHeader = parseLarkDocxRosterBlocks(withPlainHeader);
+    assert.equal(rHeader['github'], undefined, 'Plain word on row 0 must still be skipped as header');
+    assert.equal(rHeader['alice']?.openId, 'ou_test_real_alice');
   });
 
   it('fails closed on merged cells, non-2-column tables, missing/multiple tables, and handles cyclic block children safely', () => {
@@ -610,5 +714,62 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
     assert.equal(formatAuthorInviteStatusLabel({ status: 'conflict', login: 'alice', updatedAt: '' })?.tone, 'err');
     assert.equal(formatAuthorInviteStatusLabel({ status: 'failed', login: 'alice', updatedAt: '' })?.tone, 'warn');
     assert.equal(formatAuthorInviteStatusLabel({ status: 'not_in_roster', login: 'alice', updatedAt: '' })?.tone, 'muted');
+
+    // [P2-3] Lossless resolverCommand.args round-trip (empty strings, leading/trailing spaces, embedded newlines, leading `[`)
+    assert.equal(formatResolverArgsText(['--format', 'json']), '--format\njson');
+    assert.deepEqual(parseResolverArgsText('--format\njson'), { ok: true, value: ['--format', 'json'] });
+
+    const trickyArgs = ['--sep', '  padded  ', '', 'line1\nline2', '[raw]'];
+    const encoded = formatResolverArgsText(trickyArgs);
+    assert.ok(encoded.startsWith('['), 'Args with whitespace/empty/newlines must encode as JSON array');
+    assert.deepEqual(parseResolverArgsText(encoded), { ok: true, value: trickyArgs });
+
+    const leadingBracketArgs = ['[first]', 'second'];
+    const encodedBracket = formatResolverArgsText(leadingBracketArgs);
+    assert.ok(encodedBracket.startsWith('['), 'First arg starting with "[" must encode as JSON array');
+    assert.deepEqual(parseResolverArgsText(encodedBracket), { ok: true, value: leadingBracketArgs });
+
+    const ruleWithTrickyArgs = validateRepoRule(
+      makeRule({
+        authorInvite: {
+          enabled: true,
+          resolverCommand: {
+            command: '/usr/local/bin/roster-check',
+            args: trickyArgs,
+            timeoutMs: 12_000,
+          },
+          larkDocxTable: {
+            documentId: 'doc_test_123',
+            profile: 'docx_prof',
+            larkCliBin: '/usr/local/bin/lark-cli',
+            cacheTtlSec: 60,
+          },
+          inviter: {
+            mode: 'lark_cli_user',
+            profile: 'inv_prof',
+            larkCliBin: '/opt/bin/lark-cli',
+            readbackDelayMs: 750,
+          },
+        },
+      }),
+      0,
+    );
+    const trickyDraft = ruleToDraft(ruleWithTrickyArgs);
+    assert.equal(validateRuleDraft(trickyDraft, [], null), null);
+    assert.deepEqual(validateRepoRule(draftToRule(trickyDraft), 0), ruleWithTrickyArgs);
+
+    // Malformed JSON array in resolverArgs rejected by client validation with friendly Chinese error
+    const badJsonArgsErr = validateRuleDraft(
+      {
+        ...preset,
+        repo: 'acme/example-service',
+        authorInviteEnabled: true,
+        authorInviteResolverCommand: '/usr/local/bin/roster-check',
+        authorInviteResolverArgsText: '["--unterminated',
+      },
+      [],
+      null,
+    );
+    assert.ok(badJsonArgsErr?.includes('JSON 数组格式无效'));
   });
 });

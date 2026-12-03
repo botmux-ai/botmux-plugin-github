@@ -438,6 +438,56 @@ export function makeShareLinkCommentMarker(chatId: string): string {
   return `<!-- botmux-plugin-github:share-link:${chatId} -->`;
 }
 
+/**
+ * Sanitizes an untrusted PR title specifically for safe embedding inside GitHub
+ * Markdown comments:
+ * - Single-line, strips ANSI/BiDi/Unicode Tags/control chars/angle brackets.
+ * - Escapes Markdown control syntax (`\[]()!*_`~#>|` and leading list markers `-`/`+`/`1.`).
+ * - Neutralizes leading `/` slash commands (e.g. `/merge`, `/approve`) so ChatOps bots
+ *   cannot be triggered even when `{{title}}` starts the comment or follows a newline.
+ * - Neutralizes ALL GitHub `@mention` triggers (`@user`, `@org/team`, etc.).
+ */
+export function sanitizeGitHubCommentTitle(rawTitle: string): string {
+  let s = sanitizeUntrustedText(rawTitle, {
+    allowNewlines: false,
+    maxCodePoints: 180,
+    stripAngleBrackets: true,
+    neutralizeMentions: true,
+  });
+  if (!s) return '';
+  // 1. Escape GFM Markdown control syntax (backslash first)
+  s = s.replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`);
+  // 2. Neutralize leading Markdown list markers when rendered at line start
+  s = s.replace(/^([-+])(?=\s|$)/, '\\$1');
+  s = s.replace(/^(\d+)\.(?=\s|$)/, '$1\\.');
+  // 3. Neutralize leading slash commands (/merge, /approve, /lgtm, ...)
+  s = s.replace(/^\/+/, slashes => '⁄'.repeat(slashes.length));
+  // 4. Neutralize ALL GitHub @mentions (@user, @org/team)
+  s = s.replace(/(^|[^A-Za-z0-9])@([A-Za-z0-9])/g, '$1[at]$2');
+  return s;
+}
+
+/**
+ * Sanitizes an untrusted PR author handle for GitHub comment interpolation while preserving
+ * normal GitHub logins (including `[bot]`) and operator-authored `@{{author}}` mentions.
+ */
+export function sanitizeGitHubCommentAuthor(rawAuthor: string): string {
+  const s = sanitizeUntrustedText(rawAuthor, {
+    allowNewlines: false,
+    maxCodePoints: 64,
+    stripAngleBrackets: true,
+    neutralizeMentions: true,
+  });
+  if (!s) return '';
+  const botSuffix = s.endsWith('[bot]') ? '[bot]' : '';
+  const coreRaw = botSuffix ? s.slice(0, -botSuffix.length) : s;
+  const core = coreRaw
+    .replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
+    .replace(/^\/+/, slashes => '⁄'.repeat(slashes.length))
+    .replace(/@/g, '[at]');
+  return `${core}${botSuffix}`;
+}
+
 const MAX_GITHUB_COMMENT_CHARS = 65_000;
 
 export function buildShareLinkPrComment(
@@ -459,22 +509,8 @@ export function buildShareLinkPrComment(
   }
 
   const pr = opts?.pr;
-  const safeAuthor = pr
-    ? sanitizeUntrustedText(pr.author, {
-        allowNewlines: false,
-        maxCodePoints: 64,
-        stripAngleBrackets: true,
-        neutralizeMentions: true,
-      })
-    : '';
-  const safeTitle = pr
-    ? sanitizeUntrustedText(pr.title, {
-        allowNewlines: false,
-        maxCodePoints: 180,
-        stripAngleBrackets: true,
-        neutralizeMentions: true,
-      })
-    : '';
+  const safeAuthor = pr ? sanitizeGitHubCommentAuthor(pr.author) : '';
+  const safeTitle = pr ? sanitizeGitHubCommentTitle(pr.title) : '';
   const safeUrl = pr ? sanitizeSafeHttpUrl(pr.htmlUrl) : '';
   const repo = pr ? pr.repo : '';
   const repoName = repo ? extractRepoName(repo) : '';
@@ -493,7 +529,10 @@ export function buildShareLinkPrComment(
     prKey,
   }).trim();
 
-  if (!rendered) {
+  // Always strip ALL exact marker occurrences first (preventing duplicate markers regardless of length),
+  // then bound body length and append strictly ONE canonical marker at the end.
+  const bodyWithoutMarkers = rendered.split(marker).join('').trim();
+  if (!bodyWithoutMarkers) {
     return [
       `A Botmux review group has been created for this pull request.`,
       ``,
@@ -503,20 +542,11 @@ export function buildShareLinkPrComment(
     ].join('\n');
   }
 
-  if (rendered.includes(marker)) {
-    if (Array.from(rendered).length <= MAX_GITHUB_COMMENT_CHARS) {
-      return rendered;
-    }
-    const stripped = rendered.split(marker).join('').trim();
-    const budget = Math.max(0, MAX_GITHUB_COMMENT_CHARS - marker.length - 2);
-    return `${truncateCodePoints(stripped, budget)}\n\n${marker}`;
-  }
-
   const maxBodyChars = Math.max(0, MAX_GITHUB_COMMENT_CHARS - marker.length - 2);
   const boundedBody =
-    Array.from(rendered).length <= maxBodyChars
-      ? rendered
-      : truncateCodePoints(rendered, maxBodyChars);
+    Array.from(bodyWithoutMarkers).length <= maxBodyChars
+      ? bodyWithoutMarkers
+      : truncateCodePoints(bodyWithoutMarkers, maxBodyChars).trimEnd();
   return `${boundedBody}\n\n${marker}`;
 }
 
@@ -1309,6 +1339,27 @@ export class HostBridge {
     return updatedRecord;
   }
 
+  private async withPerPrLock<T>(
+    repo: string,
+    prNumber: number,
+    fn: (prLock: { verifyOwned(): Promise<boolean> }) => Promise<T>,
+  ): Promise<T> {
+    const prKey = makePrKey(repo, prNumber);
+    const lockHash = createHash('sha256').update(prKey).digest('hex').slice(0, 24);
+    const prLockPath = join(this.stateStore.pluginHome, 'locks', `pr-${lockHash}.lock`);
+    const prLock = await acquireSecureLock(prLockPath, {
+      timeoutMs: 45_000,
+      staleMs: 90_000,
+      pollMs: 30,
+      now: this.now,
+    });
+    try {
+      return await fn(prLock);
+    } finally {
+      await prLock.release();
+    }
+  }
+
   /**
    * Executes the full crash-safe PR review group orchestration flow under a
    * cross-process exclusive per-PR lock:
@@ -1325,21 +1376,9 @@ export class HostBridge {
     pr: PullRequestInfo;
     githubClient: GitHubClient;
   }): Promise<GroupOrchestrationResult> {
-    const prKey = makePrKey(opts.rule.repo, opts.pr.number);
-    const lockHash = createHash('sha256').update(prKey).digest('hex').slice(0, 24);
-    const prLockPath = join(this.stateStore.pluginHome, 'locks', `pr-${lockHash}.lock`);
-    const prLock = await acquireSecureLock(prLockPath, {
-      timeoutMs: 45_000,
-      staleMs: 90_000,
-      pollMs: 30,
-      now: this.now,
-    });
-
-    try {
-      return await this.ensurePrReviewGroupLocked(opts, prLock);
-    } finally {
-      await prLock.release();
-    }
+    return this.withPerPrLock(opts.rule.repo, opts.pr.number, prLock =>
+      this.ensurePrReviewGroupLocked(opts, prLock),
+    );
   }
 
   private async ensurePrReviewGroupLocked(
@@ -2042,7 +2081,10 @@ export class HostBridge {
 
   /**
    * Attempts/backfills PR author auto-invite on an already-active review group (e.g. when
-   * `onNewCommit` fires after the author added themselves to the contributor roster).
+   * `onNewCommit` fires after the author added themselves to the contributor roster) under
+   * the SAME cross-process exclusive per-PR lock as `ensurePrReviewGroup`:
+   * - Reloads state after acquiring the lock so concurrent processes never double-invite or
+   *   double-post PR comments.
    * - No-ops when author is already confirmed in group (`already` / `invited`).
    * - Forces fresh roster read so newly added entries take effect immediately.
    * - Fails closed on `conflict` (never invites, never posts PR comments).
@@ -2057,11 +2099,28 @@ export class HostBridge {
     githubClient: GitHubClient;
     trigger?: 'new_commit';
   }): Promise<AuthorInviteOutcome | null> {
-    const { rule, pr, chatId, githubClient } = opts;
-    if (rule.authorInvite?.enabled !== true) {
+    if (opts.rule.authorInvite?.enabled !== true) {
       return null;
     }
+    return this.withPerPrLock(opts.rule.repo, opts.pr.number, prLock =>
+      this.ensureAuthorInvitedForExistingGroupLocked(opts, prLock),
+    );
+  }
+
+  private async ensureAuthorInvitedForExistingGroupLocked(
+    opts: {
+      rule: RepoRule;
+      pr: PullRequestInfo;
+      chatId: string;
+      githubClient: GitHubClient;
+      trigger?: 'new_commit';
+    },
+    prLock: { verifyOwned(): Promise<boolean> },
+  ): Promise<AuthorInviteOutcome | null> {
+    const { rule, pr, chatId, githubClient } = opts;
     const prKey = makePrKey(rule.repo, pr.number);
+
+    // Reload fresh state AFTER acquiring per-PR lock!
     const state = await this.stateStore.load();
     const existing = state.prGroups[prKey];
     if (
@@ -2089,13 +2148,15 @@ export class HostBridge {
       trigger: opts.trigger ?? 'new_commit',
     });
 
+    // Re-read authoritative shareLinkPosted flag while still holding the per-PR lock
+    const freshRecord = (await this.stateStore.load()).prGroups[prKey] ?? updated;
     if (
       (outcome.status === 'not_in_roster' || outcome.status === 'failed') &&
       rule.postShareLinkToPr &&
-      updated &&
-      !updated.shareLinkPosted
+      freshRecord &&
+      !freshRecord.shareLinkPosted
     ) {
-      let shareLink = updated.shareLink ?? null;
+      let shareLink = freshRecord.shareLink ?? null;
       if (!shareLink) {
         const daemons = await discoverOnlineDaemons(this.discovery);
         const creatorDaemon = daemons.get(rule.creatorBotAppId);
@@ -2117,6 +2178,11 @@ export class HostBridge {
         }
       }
       if (shareLink) {
+        if (!(await prLock.verifyOwned())) {
+          throw new Error(
+            `Lost ownership of per-PR lock for ${prKey} before posting fallback share-link PR comment`,
+          );
+        }
         try {
           const res = await this.postShareLinkIdempotently({
             githubClient,
@@ -2124,7 +2190,7 @@ export class HostBridge {
             chatId,
             shareLink,
             template: rule.shareLinkCommentTemplate,
-            existingCommentId: updated?.shareLinkCommentId,
+            existingCommentId: (updated ?? freshRecord).shareLinkCommentId,
           });
           if (res.posted) {
             await this.stateStore.update(s => {

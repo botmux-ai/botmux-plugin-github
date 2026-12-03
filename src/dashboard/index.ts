@@ -1855,11 +1855,30 @@ export default function GitHubPluginDashboard(props: {
                           ),
                         ),
                       ),
-                      ruleDraft.authorInviteInviterMode === 'lark_cli_user'
+                      h(
+                        'div',
+                        null,
+                        h('label', { style: STYLES.label }, '拉人回读等待时间（ms，0–10000，默认 1500）'),
+                        h('input', {
+                          style: STYLES.input,
+                          type: 'number',
+                          'data-field': 'author-invite-inviter-readback-delay',
+                          value: ruleDraft.authorInviteInviterReadbackDelayMsText,
+                          placeholder: '1500',
+                          onChange: (e: { target: { value: string } }) =>
+                            setRuleDraft({
+                              ...ruleDraft,
+                              authorInviteInviterReadbackDelayMsText: e.target.value,
+                            }),
+                        }),
+                      ),
+                      ruleDraft.authorInviteInviterMode === 'lark_cli_user' ||
+                      ruleDraft.authorInviteInviterProfile.trim().length > 0 ||
+                      ruleDraft.authorInviteInviterLarkCliBin.trim().length > 0
                         ? h(
                             'div',
                             null,
-                            h('label', { style: STYLES.label }, 'lark-cli Profile（可选）'),
+                            h('label', { style: STYLES.label }, '拉人 lark-cli Profile（可选）'),
                             h('input', {
                               style: STYLES.input,
                               'data-field': 'author-invite-inviter-profile',
@@ -1869,6 +1888,26 @@ export default function GitHubPluginDashboard(props: {
                                 setRuleDraft({
                                   ...ruleDraft,
                                   authorInviteInviterProfile: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                      ruleDraft.authorInviteInviterMode === 'lark_cli_user' ||
+                      ruleDraft.authorInviteInviterProfile.trim().length > 0 ||
+                      ruleDraft.authorInviteInviterLarkCliBin.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, '拉人 lark-cli 路径（可选，默认 lark-cli）'),
+                            h('input', {
+                              style: STYLES.input,
+                              'data-field': 'author-invite-inviter-bin',
+                              value: ruleDraft.authorInviteInviterLarkCliBin,
+                              placeholder: 'lark-cli 或 /path/to/lark-cli',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteInviterLarkCliBin: e.target.value,
                                 }),
                             }),
                           )
@@ -1922,6 +1961,42 @@ export default function GitHubPluginDashboard(props: {
                                 setRuleDraft({
                                   ...ruleDraft,
                                   authorInviteDocxCacheTtlSecText: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                      ruleDraft.authorInviteDocxDocumentId.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, 'Docx 读取 Profile（可选，默认跟随拉人 Profile）'),
+                            h('input', {
+                              style: STYLES.input,
+                              'data-field': 'author-invite-docx-profile',
+                              value: ruleDraft.authorInviteDocxProfile,
+                              placeholder: '留空继承拉人 Profile',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteDocxProfile: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                      ruleDraft.authorInviteDocxDocumentId.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, 'Docx lark-cli 路径（可选，默认跟随拉人路径）'),
+                            h('input', {
+                              style: STYLES.input,
+                              'data-field': 'author-invite-docx-bin',
+                              value: ruleDraft.authorInviteDocxLarkCliBin,
+                              placeholder: '留空继承拉人 lark-cli 路径',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteDocxLarkCliBin: e.target.value,
                                 }),
                             }),
                           )
@@ -1981,7 +2056,26 @@ export default function GitHubPluginDashboard(props: {
                         ? h(
                             'div',
                             null,
-                            h('label', { style: STYLES.label }, '命令参数（可选，每行一个）'),
+                            h('label', { style: STYLES.label }, '命令超时（ms，1000–60000，默认 15000）'),
+                            h('input', {
+                              style: STYLES.input,
+                              type: 'number',
+                              'data-field': 'author-invite-resolver-timeout',
+                              value: ruleDraft.authorInviteResolverTimeoutMsText,
+                              placeholder: '15000',
+                              onChange: (e: { target: { value: string } }) =>
+                                setRuleDraft({
+                                  ...ruleDraft,
+                                  authorInviteResolverTimeoutMsText: e.target.value,
+                                }),
+                            }),
+                          )
+                        : null,
+                      ruleDraft.authorInviteResolverCommand.trim().length > 0
+                        ? h(
+                            'div',
+                            null,
+                            h('label', { style: STYLES.label }, '命令参数（可选，每行一个或 JSON 字符串数组）'),
                             h('textarea', {
                               style: { ...STYLES.input, minHeight: '48px', fontFamily: 'monospace' },
                               'data-field': 'author-invite-resolver-args',
@@ -1993,6 +2087,11 @@ export default function GitHubPluginDashboard(props: {
                                   authorInviteResolverArgsText: e.target.value,
                                 }),
                             }),
+                            h(
+                              'div',
+                              { style: STYLES.hint },
+                              '普通参数可每行填一个；含空字符串、首尾空格或换行时请使用 JSON 字符串数组（如 ["--sep", " "]）实现无损保存。',
+                            ),
                           )
                         : null,
                     ),
