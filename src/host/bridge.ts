@@ -438,6 +438,20 @@ export function makeShareLinkCommentMarker(chatId: string): string {
   return `<!-- botmux-plugin-github:share-link:${chatId} -->`;
 }
 
+function breakGfmAutolinks(input: string): string {
+  return (
+    input
+      // Break protocol autolinks (https://, http://, ftp://, etc.) including inside escaped parens
+      .replace(/:\/\//g, '\u200b://')
+      // Break mailto: / xmpp: extended autolinks
+      .replace(/(?<![A-Za-z0-9])(mailto|xmpp):/gi, '$1\u200b:')
+      // Break domain-style www. autolinks (case-insensitive, non-consuming boundary)
+      .replace(/(?<![A-Za-z0-9])(www)\./gi, '$1\u200b.')
+      // Break any remaining @ (e.g. email autolinks like a@evil.example) on both sides
+      .replace(/@/g, '\u200b@\u200b')
+  );
+}
+
 /**
  * Sanitizes an untrusted PR title specifically for safe embedding inside GitHub
  * Markdown comments:
@@ -446,6 +460,7 @@ export function makeShareLinkCommentMarker(chatId: string): string {
  * - Neutralizes leading `/` slash commands (e.g. `/merge`, `/approve`) so ChatOps bots
  *   cannot be triggered even when `{{title}}` starts the comment or follows a newline.
  * - Neutralizes ALL GitHub `@mention` triggers (`@user`, `@org/team`, etc.).
+ * - Neutralizes GFM extended autolinks (`http(s)://`, `www.`, `mailto:`, `xmpp:`, and email `@`).
  */
 export function sanitizeGitHubCommentTitle(rawTitle: string): string {
   let s = sanitizeUntrustedText(rawTitle, {
@@ -462,8 +477,10 @@ export function sanitizeGitHubCommentTitle(rawTitle: string): string {
   s = s.replace(/^(\d+)\.(?=\s|$)/, '$1\\.');
   // 3. Neutralize leading slash commands (/merge, /approve, /lgtm, ...)
   s = s.replace(/^\/+/, slashes => '⁄'.repeat(slashes.length));
-  // 4. Neutralize ALL GitHub @mentions (@user, @org/team)
-  s = s.replace(/(^|[^A-Za-z0-9])@([A-Za-z0-9])/g, '$1[at]$2');
+  // 4. Neutralize ALL GitHub @mentions (@user, @org/team) without consuming boundary chars
+  s = s.replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9])/g, '[at]');
+  // 5. Neutralize GFM extended autolinks (protocol ://, mailto:/xmpp:, www., and remaining @ emails)
+  s = breakGfmAutolinks(s);
   return s;
 }
 
@@ -481,10 +498,12 @@ export function sanitizeGitHubCommentAuthor(rawAuthor: string): string {
   if (!s) return '';
   const botSuffix = s.endsWith('[bot]') ? '[bot]' : '';
   const coreRaw = botSuffix ? s.slice(0, -botSuffix.length) : s;
-  const core = coreRaw
-    .replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
-    .replace(/^\/+/, slashes => '⁄'.repeat(slashes.length))
-    .replace(/@/g, '[at]');
+  const core = breakGfmAutolinks(
+    coreRaw
+      .replace(/[\\\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
+      .replace(/^\/+/, slashes => '⁄'.repeat(slashes.length))
+      .replace(/@/g, '[at]'),
+  );
   return `${core}${botSuffix}`;
 }
 

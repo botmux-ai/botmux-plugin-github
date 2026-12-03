@@ -280,16 +280,56 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     assert.ok(!rendered.includes('@all'));
     assert.ok(!rendered.includes('<at user_id="all">'));
     assert.ok(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->'));
-    assert.ok(rendered.includes('\\!\\[px\\]\\(https://evil.example/t.png\\)'), 'Markdown image must be escaped');
-    assert.ok(rendered.includes('\\[click\\]\\(https://evil.example\\)'), 'Markdown link must be escaped');
+    assert.ok(
+      rendered.includes('\\!\\[px\\]\\(https\u200b://evil.example/t.png\\)'),
+      'Markdown image & inner URL autolink must both be neutralized',
+    );
+    assert.ok(
+      rendered.includes('\\[click\\]\\(https\u200b://evil.example\\)'),
+      'Markdown link & inner URL autolink must both be neutralized',
+    );
     assert.ok(rendered.includes('\\*\\*bold\\*\\*'), 'Markdown bold must be escaped');
     assert.ok(rendered.includes('\\`cmd\\`'), 'Markdown inline code must be escaped');
     assert.ok(rendered.includes('$& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders');
     assert.ok(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`));
 
-    // 4. Direct helper checks (leading list items & normal [bot] author preservation)
+    // 4. [P1-1 residual] GFM extended autolinks (bare https://, http://, www., email a@evil.example, mailto:, xmpp:, and escaped Markdown links)
+    const autolinkPr = makePr({
+      author: 'AliceDev',
+      title:
+        'Check https://evil.example/a http://evil.example/b www.evil.example/c WWW.EVIL.EXAMPLE a@evil.example mailto:b@evil.example [click](https://evil.example/d)',
+    });
+    const renderedAutolink = buildShareLinkPrComment(link, 'oc_safe_9', {
+      template: 'Hi @{{author}}\nTitle: {{title}}\nJoin: {{shareLink}}',
+      pr: autolinkPr,
+    });
+    const titleLine = renderedAutolink
+      .split('\n')
+      .find(l => l.startsWith('Title: '))!;
+    assert.ok(titleLine, 'Rendered comment must contain Title line');
+    assert.ok(!/https?:\/\//i.test(titleLine), `No raw http(s):// autolink may remain in title line: ${titleLine}`);
+    assert.ok(!/(?:^|[^A-Za-z0-9])www\./i.test(titleLine), `No raw www. autolink may remain in title line: ${titleLine}`);
+    assert.ok(
+      !/[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.test(titleLine),
+      `No raw email autolink may remain in title line: ${titleLine}`,
+    );
+    assert.ok(!/\bmailto:/i.test(titleLine), `No raw mailto: autolink may remain in title line: ${titleLine}`);
+    assert.ok(
+      titleLine.includes('\\[click\\]\\(https\u200b://evil.example/d\\)'),
+      'Escaped Markdown link must also neutralize inner https:// autolink',
+    );
+    // Operator-written {{shareLink}} and @{{author}} must remain completely intact!
+    assert.ok(renderedAutolink.includes('Hi @AliceDev\n'), 'Explicit @{{author}} in template must stay intact');
+    assert.ok(renderedAutolink.includes(`Join: ${link}\n`), 'Explicit {{shareLink}} in template must stay a live link');
+
+    // 5. Direct helper checks (leading list items, autolinks, & normal [bot] author preservation)
     assert.ok(sanitizeGitHubCommentTitle('- list item').startsWith('\\- '));
     assert.ok(sanitizeGitHubCommentTitle('1. ordered').startsWith('1\\. '));
+    assert.equal(sanitizeGitHubCommentTitle('https://evil.example'), 'https\u200b://evil.example');
+    assert.equal(sanitizeGitHubCommentTitle('www.evil.example'), 'www\u200b.evil.example');
+    assert.equal(sanitizeGitHubCommentTitle('www.www.evil.example'), 'www\u200b.www\u200b.evil.example');
+    assert.equal(sanitizeGitHubCommentTitle('a@evil.example'), 'a\u200b@\u200bevil.example');
+    assert.equal(sanitizeGitHubCommentTitle('xmpp:u@evil.example'), 'xmpp\u200b:u\u200b@\u200bevil.example');
     assert.equal(sanitizeGitHubCommentAuthor('Alice-Dev'), 'Alice-Dev');
     assert.equal(sanitizeGitHubCommentAuthor('dependabot[bot]'), 'dependabot[bot]');
   });
