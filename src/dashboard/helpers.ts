@@ -1,5 +1,8 @@
 import type {
+  AuthorInviteConfig,
+  AuthorInviteInviterMode,
   ChatMode,
+  PrAuthorInviteState,
   PrMetadataMode,
   RedactedPluginConfig,
   RepoRule,
@@ -14,6 +17,16 @@ import {
   MIN_POLL_INTERVAL_SEC,
 } from '../types.ts';
 import { validateExistingGroupPrefixTemplate } from '../config/prefix.ts';
+import {
+  DOCX_DOCUMENT_ID_RE,
+  LARK_CLI_PROFILE_RE,
+  formatResolverArgsText,
+  formatStaticMapText,
+  parseResolverArgsText,
+  parseStaticMapText,
+  validateExecutableRef,
+  validateShareLinkCommentTemplate,
+} from '../config/author-invite.ts';
 
 export const PRESET_RULE_NAME = 'PR 自动拉群评审';
 export const PRESET_GROUP_NAME_TEMPLATE = '{{repoName}}#{{prNumber}} {{title}}';
@@ -68,6 +81,22 @@ export interface RuleDraft {
   bindWorkingDir: string;
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
+  shareLinkCommentTemplate: string;
+  authorInviteEnabled: boolean;
+  authorInviteOnNewCommit: boolean;
+  authorInviteSkipShareLinkWhenInGroup: boolean;
+  authorInviteStaticMapText: string;
+  authorInviteDocxDocumentId: string;
+  authorInviteDocxProfile: string;
+  authorInviteDocxLarkCliBin: string;
+  authorInviteDocxCacheTtlSecText: string;
+  authorInviteResolverCommand: string;
+  authorInviteResolverArgsText: string;
+  authorInviteResolverTimeoutMsText: string;
+  authorInviteInviterMode: AuthorInviteInviterMode;
+  authorInviteInviterProfile: string;
+  authorInviteInviterLarkCliBin: string;
+  authorInviteInviterReadbackDelayMsText: string;
   onNewCommit: boolean;
   ignoreCommitAuthorsText: string;
   mentionKickoffOnNewCommit: boolean;
@@ -236,6 +265,22 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     bindWorkingDir: '',
     setTopNotice: true,
     postShareLinkToPr: true,
+    shareLinkCommentTemplate: '',
+    authorInviteEnabled: false,
+    authorInviteOnNewCommit: true,
+    authorInviteSkipShareLinkWhenInGroup: true,
+    authorInviteStaticMapText: '',
+    authorInviteDocxDocumentId: '',
+    authorInviteDocxProfile: '',
+    authorInviteDocxLarkCliBin: '',
+    authorInviteDocxCacheTtlSecText: '',
+    authorInviteResolverCommand: '',
+    authorInviteResolverArgsText: '',
+    authorInviteResolverTimeoutMsText: '',
+    authorInviteInviterMode: 'lark_cli_user',
+    authorInviteInviterProfile: '',
+    authorInviteInviterLarkCliBin: '',
+    authorInviteInviterReadbackDelayMsText: '',
     onNewCommit: false,
     ignoreCommitAuthorsText: '',
     mentionKickoffOnNewCommit: false,
@@ -269,6 +314,34 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     bindWorkingDir: rule.bindWorkingDir ?? '',
     setTopNotice: rule.setTopNotice,
     postShareLinkToPr: rule.postShareLinkToPr,
+    shareLinkCommentTemplate: rule.shareLinkCommentTemplate ?? '',
+    authorInviteEnabled: rule.authorInvite?.enabled === true,
+    authorInviteOnNewCommit: rule.authorInvite?.onNewCommit !== false,
+    authorInviteSkipShareLinkWhenInGroup:
+      rule.authorInvite?.skipShareLinkCommentWhenInGroup !== false,
+    authorInviteStaticMapText: formatStaticMapText(rule.authorInvite?.staticMap),
+    authorInviteDocxDocumentId: rule.authorInvite?.larkDocxTable?.documentId ?? '',
+    authorInviteDocxProfile: rule.authorInvite?.larkDocxTable?.profile ?? '',
+    authorInviteDocxLarkCliBin: rule.authorInvite?.larkDocxTable?.larkCliBin ?? '',
+    authorInviteDocxCacheTtlSecText:
+      rule.authorInvite?.larkDocxTable?.cacheTtlSec !== undefined
+        ? String(rule.authorInvite.larkDocxTable.cacheTtlSec)
+        : '',
+    authorInviteResolverCommand: rule.authorInvite?.resolverCommand?.command ?? '',
+    authorInviteResolverArgsText: formatResolverArgsText(
+      rule.authorInvite?.resolverCommand?.args,
+    ),
+    authorInviteResolverTimeoutMsText:
+      rule.authorInvite?.resolverCommand?.timeoutMs !== undefined
+        ? String(rule.authorInvite.resolverCommand.timeoutMs)
+        : '',
+    authorInviteInviterMode: rule.authorInvite?.inviter?.mode ?? 'lark_cli_user',
+    authorInviteInviterProfile: rule.authorInvite?.inviter?.profile ?? '',
+    authorInviteInviterLarkCliBin: rule.authorInvite?.inviter?.larkCliBin ?? '',
+    authorInviteInviterReadbackDelayMsText:
+      rule.authorInvite?.inviter?.readbackDelayMs !== undefined
+        ? String(rule.authorInvite.inviter.readbackDelayMs)
+        : '',
     onNewCommit: rule.onNewCommit,
     ignoreCommitAuthorsText: (rule.ignoreCommitAuthors ?? []).join('\n'),
     mentionKickoffOnNewCommit: rule.mentionKickoffOnNewCommit === true,
@@ -294,6 +367,77 @@ export function draftToRule(draft: RuleDraft): RepoRule {
   const kickoff = draft.kickoffBotAppId.trim();
   const existingPrefix = draft.existingGroupPrefixTemplate.trim();
   const newCommitTpl = draft.newCommitPromptTemplate.trim();
+  const shareLinkTpl = draft.shareLinkCommentTemplate.trim();
+
+  const staticParsed = parseStaticMapText(draft.authorInviteStaticMapText);
+  const staticMap = staticParsed.ok ? staticParsed.value : undefined;
+  const docxId = draft.authorInviteDocxDocumentId.trim();
+  const docxProfile = draft.authorInviteDocxProfile.trim();
+  const docxBin = draft.authorInviteDocxLarkCliBin.trim();
+  const docxCacheRaw = draft.authorInviteDocxCacheTtlSecText.trim();
+  const docxCacheTtlSec =
+    docxCacheRaw && /^\d+$/.test(docxCacheRaw) ? Number(docxCacheRaw) : undefined;
+  const resolverCmd = draft.authorInviteResolverCommand.trim();
+  const resolverArgsParsed = parseResolverArgsText(draft.authorInviteResolverArgsText);
+  const resolverArgs = resolverArgsParsed.ok ? resolverArgsParsed.value : undefined;
+  const resolverTimeoutRaw = draft.authorInviteResolverTimeoutMsText.trim();
+  const resolverTimeoutMs =
+    resolverTimeoutRaw && /^\d+$/.test(resolverTimeoutRaw)
+      ? Number(resolverTimeoutRaw)
+      : undefined;
+  const inviterProfile = draft.authorInviteInviterProfile.trim();
+  const inviterBin = draft.authorInviteInviterLarkCliBin.trim();
+  const inviterDelayRaw = draft.authorInviteInviterReadbackDelayMsText.trim();
+  const inviterReadbackDelayMs =
+    inviterDelayRaw && /^\d+$/.test(inviterDelayRaw) ? Number(inviterDelayRaw) : undefined;
+
+  const hasAuthorInviteContent =
+    draft.authorInviteEnabled ||
+    Boolean(staticMap) ||
+    Boolean(docxId) ||
+    Boolean(resolverCmd) ||
+    draft.authorInviteInviterMode !== 'lark_cli_user' ||
+    Boolean(inviterProfile) ||
+    Boolean(inviterBin) ||
+    inviterReadbackDelayMs !== undefined ||
+    draft.authorInviteOnNewCommit === false ||
+    draft.authorInviteSkipShareLinkWhenInGroup === false;
+
+  const authorInvite: AuthorInviteConfig | undefined = hasAuthorInviteContent
+    ? {
+        enabled: draft.authorInviteEnabled,
+        onNewCommit: draft.authorInviteOnNewCommit,
+        skipShareLinkCommentWhenInGroup: draft.authorInviteSkipShareLinkWhenInGroup,
+        ...(staticMap ? { staticMap } : {}),
+        ...(docxId
+          ? {
+              larkDocxTable: {
+                documentId: docxId,
+                ...(docxProfile ? { profile: docxProfile } : {}),
+                ...(docxBin ? { larkCliBin: docxBin } : {}),
+                ...(docxCacheTtlSec !== undefined ? { cacheTtlSec: docxCacheTtlSec } : {}),
+              },
+            }
+          : {}),
+        ...(resolverCmd
+          ? {
+              resolverCommand: {
+                command: resolverCmd,
+                ...(resolverArgs && resolverArgs.length > 0 ? { args: resolverArgs } : {}),
+                ...(resolverTimeoutMs !== undefined ? { timeoutMs: resolverTimeoutMs } : {}),
+              },
+            }
+          : {}),
+        inviter: {
+          mode: draft.authorInviteInviterMode,
+          ...(inviterProfile ? { profile: inviterProfile } : {}),
+          ...(inviterBin ? { larkCliBin: inviterBin } : {}),
+          ...(inviterReadbackDelayMs !== undefined
+            ? { readbackDelayMs: inviterReadbackDelayMs }
+            : {}),
+        },
+      }
+    : undefined;
 
   return {
     id: draft.id || draft.repo.trim().toLowerCase(),
@@ -319,6 +463,8 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     ...(draft.bindWorkingDir.trim() ? { bindWorkingDir: draft.bindWorkingDir.trim() } : {}),
     setTopNotice: draft.setTopNotice,
     postShareLinkToPr: draft.postShareLinkToPr,
+    ...(shareLinkTpl ? { shareLinkCommentTemplate: shareLinkTpl } : {}),
+    ...(authorInvite ? { authorInvite } : {}),
     onNewCommit: draft.onNewCommit,
     ignoreCommitAuthors: splitCsv(draft.ignoreCommitAuthorsText),
     ...(draft.mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
@@ -403,6 +549,21 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.bindWorkingDir.trim().length > 0) count++;
   if (draft.setTopNotice !== true) count++;
   if (draft.postShareLinkToPr !== true) count++;
+  if (draft.shareLinkCommentTemplate.trim().length > 0) count++;
+  if (
+    draft.authorInviteEnabled ||
+    draft.authorInviteOnNewCommit !== true ||
+    draft.authorInviteSkipShareLinkWhenInGroup !== true ||
+    draft.authorInviteStaticMapText.trim().length > 0 ||
+    draft.authorInviteDocxDocumentId.trim().length > 0 ||
+    draft.authorInviteResolverCommand.trim().length > 0 ||
+    draft.authorInviteInviterMode !== 'lark_cli_user' ||
+    draft.authorInviteInviterProfile.trim().length > 0 ||
+    draft.authorInviteInviterLarkCliBin.trim().length > 0 ||
+    draft.authorInviteInviterReadbackDelayMsText.trim().length > 0
+  ) {
+    count++;
+  }
   if (draft.onNewCommit !== false) count++;
   if (splitCsv(draft.ignoreCommitAuthorsText).length > 0) count++;
   if (draft.mentionKickoffOnNewCommit === true) count++;
@@ -470,6 +631,88 @@ export function validateRuleDraft(
   }
   if (draft.newCommitPromptTemplate.includes('\0')) {
     return '新提交提醒模板不能包含 NUL 字符';
+  }
+
+  const shareLinkTplCheck = validateShareLinkCommentTemplate(
+    draft.shareLinkCommentTemplate,
+    '加群链接 PR 评论模板',
+  );
+  if (!shareLinkTplCheck.ok) {
+    return shareLinkTplCheck.error;
+  }
+
+  const staticMapCheck = parseStaticMapText(draft.authorInviteStaticMapText);
+  if (!staticMapCheck.ok) {
+    return staticMapCheck.error;
+  }
+
+  const docxId = draft.authorInviteDocxDocumentId.trim();
+  if (docxId && !DOCX_DOCUMENT_ID_RE.test(docxId)) {
+    return 'Docx 文档 ID 格式无效（需为 4–128 位字母、数字、下划线或连字符，例如 doc_test_123）';
+  }
+  const docxProfile = draft.authorInviteDocxProfile.trim();
+  if (docxProfile && !LARK_CLI_PROFILE_RE.test(docxProfile)) {
+    return 'Docx 读取 Profile 名称格式无效';
+  }
+  const docxBin = draft.authorInviteDocxLarkCliBin.trim();
+  if (docxBin) {
+    const check = validateExecutableRef(docxBin, 'Docx lark-cli 路径');
+    if (!check.ok) return check.error;
+  }
+  const docxCacheText = draft.authorInviteDocxCacheTtlSecText.trim();
+  if (docxCacheText) {
+    if (!/^\d+$/.test(docxCacheText) || Number(docxCacheText) > 86_400) {
+      return 'Docx 名单缓存秒数必须为 0–86400 之间的整数';
+    }
+  }
+  if (!docxId && (docxProfile || docxBin || docxCacheText)) {
+    return '填写 Docx 高级参数前，请先填写 Docx 文档 ID';
+  }
+
+  const resolverCmd = draft.authorInviteResolverCommand.trim();
+  if (resolverCmd) {
+    const check = validateExecutableRef(resolverCmd, '外部名单解析命令');
+    if (!check.ok) return check.error;
+  }
+  const resolverArgsCheck = parseResolverArgsText(draft.authorInviteResolverArgsText);
+  if (!resolverArgsCheck.ok) {
+    return resolverArgsCheck.error;
+  }
+  const resolverTimeoutText = draft.authorInviteResolverTimeoutMsText.trim();
+  if (resolverTimeoutText) {
+    if (
+      !/^\d+$/.test(resolverTimeoutText) ||
+      Number(resolverTimeoutText) < 1_000 ||
+      Number(resolverTimeoutText) > 60_000
+    ) {
+      return '外部名单解析命令超时必须为 1000–60000 之间的整数（毫秒）';
+    }
+  }
+  if (
+    !resolverCmd &&
+    (draft.authorInviteResolverArgsText.trim().length > 0 || resolverTimeoutText.length > 0)
+  ) {
+    return '填写外部解析命令参数或超时前，请先填写可执行文件路径/命令名';
+  }
+
+  const inviterProfile = draft.authorInviteInviterProfile.trim();
+  if (inviterProfile && !LARK_CLI_PROFILE_RE.test(inviterProfile)) {
+    return '拉人 lark-cli Profile 名称格式无效';
+  }
+  const inviterBin = draft.authorInviteInviterLarkCliBin.trim();
+  if (inviterBin) {
+    const check = validateExecutableRef(inviterBin, '拉人 lark-cli 路径');
+    if (!check.ok) return check.error;
+  }
+  const inviterDelayText = draft.authorInviteInviterReadbackDelayMsText.trim();
+  if (inviterDelayText) {
+    if (!/^\d+$/.test(inviterDelayText) || Number(inviterDelayText) > 10_000) {
+      return '拉人回读等待时间必须为 0–10000 之间的整数（毫秒）';
+    }
+  }
+
+  if (draft.authorInviteEnabled && !staticMapCheck.value && !docxId && !resolverCmd) {
+    return '启用「按名单自动拉 PR 作者入群」后，请至少配置一种名单源（Docx 表格文档 ID、静态映射表或外部解析命令）';
   }
 
   const pollText = draft.pollIntervalSecText.trim();
@@ -635,4 +878,15 @@ export function formatCompactTime(iso: string | null | undefined): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatAuthorInviteStatusLabel(
+  invite?: PrAuthorInviteState,
+): { text: string; tone: 'ok' | 'warn' | 'err' | 'muted' } | null {
+  if (!invite) return null;
+  if (invite.status === 'already') return { text: '作者已在群', tone: 'ok' };
+  if (invite.status === 'invited') return { text: '已拉作者', tone: 'ok' };
+  if (invite.status === 'conflict') return { text: '名单冲突', tone: 'err' };
+  if (invite.status === 'not_in_roster') return { text: '未在名单', tone: 'muted' };
+  return { text: '拉人失败', tone: 'warn' };
 }

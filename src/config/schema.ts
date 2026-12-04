@@ -28,6 +28,11 @@ import {
 } from '../security/net.ts';
 import { SecretRegistry, defaultSecretRegistry } from '../security/redact.ts';
 import { validateExistingGroupPrefixTemplate } from './prefix.ts';
+import {
+  cloneAuthorInviteConfig,
+  validateAuthorInviteConfig,
+  validateShareLinkCommentTemplate,
+} from './author-invite.ts';
 
 export const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})\/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
 export const LARK_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
@@ -296,6 +301,24 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     }
   }
 
+  const shareLinkTplCheck = validateShareLinkCommentTemplate(
+    raw.shareLinkCommentTemplate,
+    `${prefix}.shareLinkCommentTemplate`,
+  );
+  if (!shareLinkTplCheck.ok) {
+    throw new ConfigValidationError(`Repo "${repo}": ${shareLinkTplCheck.error}`);
+  }
+  const shareLinkCommentTemplate = shareLinkTplCheck.value;
+
+  const authorInviteCheck = validateAuthorInviteConfig(
+    raw.authorInvite,
+    `${prefix}.authorInvite`,
+  );
+  if (!authorInviteCheck.ok) {
+    throw new ConfigValidationError(`Repo "${repo}": ${authorInviteCheck.error}`);
+  }
+  const authorInvite = authorInviteCheck.value;
+
   const newCommitTplField = assertOptionalStringField(
     raw.newCommitPromptTemplate,
     `${prefix}.newCommitPromptTemplate`,
@@ -375,6 +398,8 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
       `${prefix}.postShareLinkToPr`,
       false,
     ),
+    ...(shareLinkCommentTemplate ? { shareLinkCommentTemplate } : {}),
+    ...(authorInvite ? { authorInvite } : {}),
     onNewCommit: assertOptionalBoolean(raw.onNewCommit, `${prefix}.onNewCommit`, false),
     ignoreCommitAuthors: assertOptionalStringArray(
       raw.ignoreCommitAuthors,
@@ -641,6 +666,7 @@ export function redactConfig(cfg: PluginConfig): RedactedPluginConfig {
       labelAllowlist: [...r.labelAllowlist],
       labelDenylist: [...r.labelDenylist],
       memberBotAppIds: [...r.memberBotAppIds],
+      ...(r.authorInvite ? { authorInvite: cloneAuthorInviteConfig(r.authorInvite) } : {}),
     })),
   };
 }

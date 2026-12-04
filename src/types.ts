@@ -6,6 +6,53 @@ export type PrGroupStatus = 'creating' | 'active' | 'closed';
 export type ServiceMode = 'dormant' | 'active' | 'paused';
 export type LarkBrand = 'feishu' | 'lark';
 export type PrMetadataMode = 'none' | 'compact' | 'xml';
+export type AuthorInviteInviterMode = 'lark_cli_user' | 'creator_bot';
+export type AuthorInviteStatus =
+  | 'already'
+  | 'invited'
+  | 'not_in_roster'
+  | 'conflict'
+  | 'failed';
+
+export interface AuthorInviteLarkDocxTableConfig {
+  documentId: string;
+  profile?: string;
+  larkCliBin?: string;
+  cacheTtlSec?: number;
+}
+
+export interface AuthorInviteResolverCommandConfig {
+  command: string;
+  args?: string[];
+  timeoutMs?: number;
+}
+
+export interface AuthorInviteInviterConfig {
+  mode: AuthorInviteInviterMode;
+  profile?: string;
+  larkCliBin?: string;
+  readbackDelayMs?: number;
+}
+
+export interface AuthorInviteConfig {
+  enabled: boolean;
+  onNewCommit?: boolean;
+  skipShareLinkCommentWhenInGroup?: boolean;
+  staticMap?: Record<string, string>;
+  larkDocxTable?: AuthorInviteLarkDocxTableConfig;
+  resolverCommand?: AuthorInviteResolverCommandConfig;
+  inviter?: AuthorInviteInviterConfig;
+}
+
+export interface PrAuthorInviteState {
+  status: AuthorInviteStatus;
+  login: string;
+  openId?: string;
+  name?: string;
+  code?: string | number;
+  error?: string;
+  updatedAt: string;
+}
 
 export interface GitHubAppConfig {
   appId: string;
@@ -61,6 +108,8 @@ export interface RepoRule {
   bindWorkingDir?: string;
   setTopNotice: boolean;
   postShareLinkToPr: boolean;
+  shareLinkCommentTemplate?: string;
+  authorInvite?: AuthorInviteConfig;
   onNewCommit: boolean;
   ignoreCommitAuthors?: string[];
   mentionKickoffOnNewCommit?: boolean;
@@ -182,6 +231,8 @@ export interface PrGroupRecord {
   topNoticeSet: boolean;
   shareLinkPosted?: boolean;
   shareLinkCommentId?: number;
+  shareLinkSkippedReason?: 'author_in_group' | 'author_conflict';
+  authorInvite?: PrAuthorInviteState;
   adopted?: boolean;
   lifecycleGeneration?: number;
   createAttempt?: GroupCreateAttempt;
@@ -312,6 +363,7 @@ export interface OpenPrResult {
   kickoffVerified?: boolean;
   topNoticeSet?: boolean;
   shareLinkPosted?: boolean;
+  authorInvite?: PrAuthorInviteState;
   groupName?: string;
   kickoffPreview?: string;
   error?: string;
@@ -403,4 +455,8 @@ export const DEFAULT_PR_METADATA_MODE: PrMetadataMode = 'none';
 export const MAX_WEBHOOK_BODY_BYTES = 1_048_576; // 1 MiB
 export const MIN_WEBHOOK_SECRET_BYTES = 32;
 export const MAX_IPC_TEXT_BYTES = 8_192;
+export const MAX_SHARE_LINK_COMMENT_TEMPLATE_CHARS = 16_384;
+export const DEFAULT_AUTHOR_INVITE_CACHE_TTL_SEC = 300;
+export const DEFAULT_AUTHOR_INVITE_READBACK_DELAY_MS = 1_500;
+export const DEFAULT_AUTHOR_INVITE_RESOLVER_TIMEOUT_MS = 15_000;
 export const PLUGIN_ID = 'github';

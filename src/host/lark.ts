@@ -12,6 +12,16 @@ export const LARK_OPEN_API_BASE = 'https://open.larksuite.com';
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+const MEMBER_ID_RE = /^(?:ou|on)_[A-Za-z0-9_-]{1,128}$/;
+const MAX_CHAT_MEMBER_PAGES = 100;
+
+export type LarkMemberIdType = 'open_id' | 'union_id';
+
+export interface LarkChatMember {
+  memberId: string;
+  memberIdType?: string;
+  name?: string;
+}
 
 export function getLarkOpenApiOrigin(
   brand: LarkBrand,
@@ -212,6 +222,317 @@ export class LarkOpenApiClient {
         };
       }
       return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: formatSafeError(err, this.registry),
+      };
+    }
+  }
+
+  /**
+   * Lists chat members via Feishu/Lark Open Platform API using tenant_access_token
+   * (paginated, bounded).
+   */
+  async listChatMembers(opts: {
+    appId: string;
+    appSecret: string;
+    brand: LarkBrand;
+    chatId: string;
+    memberIdType?: LarkMemberIdType;
+  }): Promise<
+    | { ok: true; members: LarkChatMember[] }
+    | { ok: false; code?: number | string; error: string }
+  > {
+    if (!CHAT_ID_RE.test(opts.chatId)) {
+      return { ok: false, error: `Invalid chatId for listChatMembers: ${opts.chatId}` };
+    }
+    const memberIdType: LarkMemberIdType = opts.memberIdType ?? 'open_id';
+
+    try {
+      const tenantToken = await this.getTenantAccessToken(
+        opts.appId,
+        opts.appSecret,
+        opts.brand,
+      );
+      const origin = getLarkOpenApiOrigin(opts.brand, this.testOriginOverrides);
+      const isLocalTest = Boolean(this.testOriginOverrides?.[opts.brand]);
+      const members: LarkChatMember[] = [];
+      let pageToken = '';
+      const seenTokens = new Set<string>();
+
+      for (let page = 0; page < MAX_CHAT_MEMBER_PAGES; page++) {
+        const qs = new URLSearchParams({
+          member_id_type: memberIdType,
+          page_size: '100',
+        });
+        if (pageToken) qs.set('page_token', pageToken);
+        const url = new URL(
+          `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/members?${qs.toString()}`,
+        );
+
+        const res = await secureOutboundRequest({
+          url,
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${tenantToken}`,
+            'User-Agent': 'botmux-plugin-github',
+          },
+          proxy: isLocalTest ? { kind: 'direct' } : this.proxyState,
+          allowPrivateIntranet: isLocalTest,
+          allowedOrigin: url.origin,
+          skipIpBlockCheck: isLocalTest,
+          timeoutMs: 15_000,
+          maxResponseBytes: 4 * 1024 * 1024,
+        });
+
+        if (res.status < 200 || res.status >= 300) {
+          return {
+            ok: false,
+            code: `http_${res.status}`,
+            error: `Lark listChatMembers HTTP ${res.status}`,
+          };
+        }
+
+        const parsed = JSON.parse(res.body.toString('utf8')) as {
+          code?: number;
+          msg?: string;
+          data?: {
+            items?: Array<{
+              member_id?: unknown;
+              member_id_type?: unknown;
+              name?: unknown;
+            }>;
+            has_more?: unknown;
+            page_token?: unknown;
+          };
+        };
+        if (parsed.code !== 0) {
+          return {
+            ok: false,
+            code: parsed.code ?? 'unknown',
+            error: `Lark listChatMembers failed (${parsed.code ?? 'unknown'}): ${this.registry.redactString(parsed.msg ?? 'error')}`,
+          };
+        }
+
+        for (const item of parsed.data?.items ?? []) {
+          if (item && typeof item.member_id === 'string' && item.member_id.trim()) {
+            members.push({
+              memberId: item.member_id.trim(),
+              ...(typeof item.member_id_type === 'string'
+                ? { memberIdType: item.member_id_type }
+                : {}),
+              ...(typeof item.name === 'string' && item.name.trim()
+                ? { name: item.name.trim() }
+                : {}),
+            });
+          }
+        }
+
+        const nextToken =
+          parsed.data?.has_more === true && typeof parsed.data?.page_token === 'string'
+            ? parsed.data.page_token.trim()
+            : '';
+        if (!nextToken) {
+          return { ok: true, members };
+        }
+        if (seenTokens.has(nextToken)) {
+          return {
+            ok: false,
+            code: 'pagination_loop',
+            error: 'Lark listChatMembers returned a duplicate page_token',
+          };
+        }
+        seenTokens.add(nextToken);
+        pageToken = nextToken;
+      }
+
+      return {
+        ok: false,
+        code: 'pagination_cap',
+        error: `Lark listChatMembers exceeded ${MAX_CHAT_MEMBER_PAGES} pages`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: formatSafeError(err, this.registry),
+      };
+    }
+  }
+
+  /**
+   * Adds member(s) to a chat via Feishu/Lark Open Platform API using tenant_access_token.
+   * Callers should pass an isolated single author ID and always confirm via readback.
+   */
+  async addChatMembers(opts: {
+    appId: string;
+    appSecret: string;
+    brand: LarkBrand;
+    chatId: string;
+    memberIds: string[];
+    memberIdType?: LarkMemberIdType;
+  }): Promise<
+    | { ok: true; code: 0; invalidIdList: string[] }
+    | { ok: false; code?: number | string; error: string; invalidIdList: string[] }
+  > {
+    if (!CHAT_ID_RE.test(opts.chatId)) {
+      return {
+        ok: false,
+        error: `Invalid chatId for addChatMembers: ${opts.chatId}`,
+        invalidIdList: [],
+      };
+    }
+    if (opts.memberIds.length === 0 || opts.memberIds.some(id => !MEMBER_ID_RE.test(id))) {
+      return {
+        ok: false,
+        error: 'addChatMembers requires valid memberIds (ou_... or on_...)',
+        invalidIdList: [],
+      };
+    }
+    const memberIdType: LarkMemberIdType = opts.memberIdType ?? 'open_id';
+
+    try {
+      const tenantToken = await this.getTenantAccessToken(
+        opts.appId,
+        opts.appSecret,
+        opts.brand,
+      );
+      const origin = getLarkOpenApiOrigin(opts.brand, this.testOriginOverrides);
+      const url = new URL(
+        `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/members?member_id_type=${encodeURIComponent(memberIdType)}`,
+      );
+      const isLocalTest = Boolean(this.testOriginOverrides?.[opts.brand]);
+
+      const res = await secureOutboundRequest({
+        url,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tenantToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'botmux-plugin-github',
+        },
+        body: Buffer.from(JSON.stringify({ id_list: opts.memberIds }), 'utf8'),
+        proxy: isLocalTest ? { kind: 'direct' } : this.proxyState,
+        allowPrivateIntranet: isLocalTest,
+        allowedOrigin: url.origin,
+        skipIpBlockCheck: isLocalTest,
+        timeoutMs: 15_000,
+        maxResponseBytes: 1024 * 1024,
+      });
+
+      if (res.status < 200 || res.status >= 300) {
+        return {
+          ok: false,
+          code: `http_${res.status}`,
+          error: `Lark addChatMembers HTTP ${res.status}`,
+          invalidIdList: [],
+        };
+      }
+
+      const parsed = JSON.parse(res.body.toString('utf8')) as {
+        code?: number;
+        msg?: string;
+        data?: { invalid_id_list?: unknown };
+      };
+      const invalidIdList = Array.isArray(parsed.data?.invalid_id_list)
+        ? parsed.data.invalid_id_list.filter((x): x is string => typeof x === 'string')
+        : [];
+      if (parsed.code !== 0) {
+        return {
+          ok: false,
+          code: parsed.code ?? 'unknown',
+          error: `Lark addChatMembers failed (${parsed.code ?? 'unknown'}): ${this.registry.redactString(parsed.msg ?? 'error')}`,
+          invalidIdList,
+        };
+      }
+      return { ok: true, code: 0, invalidIdList };
+    } catch (err) {
+      return {
+        ok: false,
+        error: formatSafeError(err, this.registry),
+        invalidIdList: [],
+      };
+    }
+  }
+
+  /**
+   * Generates a chat share link via Feishu/Lark Open Platform API using tenant_access_token.
+   */
+  async getChatShareLink(opts: {
+    appId: string;
+    appSecret: string;
+    brand: LarkBrand;
+    chatId: string;
+    validityPeriod?: 'week' | 'year' | 'permanently';
+  }): Promise<
+    | { ok: true; shareLink: string }
+    | { ok: false; code?: number | string; error: string }
+  > {
+    if (!CHAT_ID_RE.test(opts.chatId)) {
+      return { ok: false, error: `Invalid chatId for getChatShareLink: ${opts.chatId}` };
+    }
+    try {
+      const tenantToken = await this.getTenantAccessToken(
+        opts.appId,
+        opts.appSecret,
+        opts.brand,
+      );
+      const origin = getLarkOpenApiOrigin(opts.brand, this.testOriginOverrides);
+      const url = new URL(
+        `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/link`,
+      );
+      const isLocalTest = Boolean(this.testOriginOverrides?.[opts.brand]);
+
+      const res = await secureOutboundRequest({
+        url,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tenantToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'botmux-plugin-github',
+        },
+        body: Buffer.from(
+          JSON.stringify({ validity_period: opts.validityPeriod ?? 'year' }),
+          'utf8',
+        ),
+        proxy: isLocalTest ? { kind: 'direct' } : this.proxyState,
+        allowPrivateIntranet: isLocalTest,
+        allowedOrigin: url.origin,
+        skipIpBlockCheck: isLocalTest,
+        timeoutMs: 15_000,
+        maxResponseBytes: 1024 * 1024,
+      });
+
+      if (res.status < 200 || res.status >= 300) {
+        return {
+          ok: false,
+          code: `http_${res.status}`,
+          error: `Lark getChatShareLink HTTP ${res.status}`,
+        };
+      }
+
+      const parsed = JSON.parse(res.body.toString('utf8')) as {
+        code?: number;
+        msg?: string;
+        data?: { share_link?: unknown };
+      };
+      if (parsed.code !== 0) {
+        return {
+          ok: false,
+          code: parsed.code ?? 'unknown',
+          error: `Lark getChatShareLink failed (${parsed.code ?? 'unknown'}): ${this.registry.redactString(parsed.msg ?? 'error')}`,
+        };
+      }
+      const rawLink = typeof parsed.data?.share_link === 'string' ? parsed.data.share_link : '';
+      const normalized = normalizeTrustedLarkShareLink(rawLink);
+      if (!normalized) {
+        return {
+          ok: false,
+          code: 'invalid_share_link',
+          error: 'Lark getChatShareLink returned an untrusted or empty share_link',
+        };
+      }
+      return { ok: true, shareLink: normalized };
     } catch (err) {
       return {
         ok: false,

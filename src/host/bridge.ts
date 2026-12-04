@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import type {
   LarkBrand,
+  PrAuthorInviteState,
   PrGroupRecord,
   ProxyConfig,
   PullRequestInfo,
@@ -16,11 +17,16 @@ import {
   buildKickoffPrompt,
   makeCanonicalPrGroupPrefix,
   renderSafeGroupName,
+  renderTemplateSafe,
+  sanitizeSafeHttpUrl,
+  sanitizeUntrustedText,
+  truncateCodePoints,
   truncateUtf8Bytes,
 } from '../security/sanitize.ts';
 import {
   buildStrictPrefixRegex,
   deriveGroupPrefixTemplateFromGroupNameTemplate,
+  extractRepoName,
 } from '../config/prefix.ts';
 import type { StateStore } from '../state/store.ts';
 import { makePrKey } from '../state/store.ts';
@@ -36,6 +42,11 @@ import {
   type DiscoveryOptions,
 } from './discovery.ts';
 import { LarkOpenApiClient, normalizeTrustedLarkShareLink } from './lark.ts';
+import {
+  AuthorInviteService,
+  type AuthorInviteOutcome,
+  type SubprocessExecFn,
+} from './author-invite.ts';
 
 export const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
@@ -64,6 +75,10 @@ export interface HostBridgeOptions {
   registry?: SecretRegistry;
   larkClient?: LarkOpenApiClient;
   cliExec?: CliExecFn;
+  authorInviteService?: AuthorInviteService;
+  larkCliExec?: SubprocessExecFn;
+  resolverExec?: SubprocessExecFn;
+  sleep?: (ms: number) => Promise<void>;
   unknownOutcomeSettleMs?: number;
   now?: () => number;
 }
@@ -250,10 +265,29 @@ function prependPrefixWithinUtf8Limit(
   return `${prefix}${truncateUtf8Bytes(content, allowedContentBytes)}`;
 }
 
+export function isShareLinkIntentionallySkipped(
+  record: PrGroupRecord | undefined,
+  rule: RepoRule,
+): boolean {
+  if (!record || rule.authorInvite?.enabled !== true) {
+    return false;
+  }
+  if (record.shareLinkSkippedReason === 'author_conflict') {
+    return true;
+  }
+  if (
+    record.shareLinkSkippedReason === 'author_in_group' &&
+    rule.authorInvite.skipShareLinkCommentWhenInGroup !== false
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Returns true iff a PR group record has completed every required orchestration
  * step for `rule` (chat created, kickoff verified when present, top notice pinned
- * when required, share-link PR comment posted when required).
+ * when required, share-link PR comment posted when required and not skipped by authorInvite).
  */
 export function isPrGroupComplete(
   record: PrGroupRecord | undefined,
@@ -279,7 +313,12 @@ export function isPrGroupComplete(
   if (rule.setTopNotice && !record.topNoticeSet) {
     return false;
   }
-  if (rule.postShareLinkToPr && record.shareLink && !record.shareLinkPosted) {
+  if (
+    rule.postShareLinkToPr &&
+    record.shareLink &&
+    !record.shareLinkPosted &&
+    !isShareLinkIntentionallySkipped(record, rule)
+  ) {
     return false;
   }
   return true;
@@ -390,15 +429,146 @@ export function kickoffTextMatchesPr(
   return urlLineRe.test(trustedPrefix);
 }
 
-export function buildShareLinkPrComment(shareLink: string, chatId: string): string {
-  // Strictly zero untrusted PR metadata in outgoing GitHub comments (prevents ChatOps /merge injection).
-  return [
-    `A Botmux review group has been created for this pull request.`,
-    ``,
-    `- Join review group: ${shareLink}`,
-    ``,
-    `<!-- botmux-plugin-github:share-link:${chatId} -->`,
-  ].join('\n');
+export interface BuildShareLinkPrCommentOptions {
+  template?: string;
+  pr?: Pick<PullRequestInfo, 'repo' | 'number' | 'title' | 'author' | 'htmlUrl'>;
+}
+
+export function makeShareLinkCommentMarker(chatId: string): string {
+  return `<!-- botmux-plugin-github:share-link:${chatId} -->`;
+}
+
+function breakGfmAutolinks(input: string): string {
+  return (
+    input
+      // Break protocol autolinks (https://, http://, ftp://, etc.) including inside escaped parens
+      .replace(/:\/\//g, '\u200b://')
+      // Break mailto: / xmpp: extended autolinks
+      .replace(/(?<![A-Za-z0-9])(mailto|xmpp):/gi, '$1\u200b:')
+      // Break domain-style www. autolinks (case-insensitive, non-consuming boundary)
+      .replace(/(?<![A-Za-z0-9])(www)\./gi, '$1\u200b.')
+      // Break any remaining @ (e.g. email autolinks like a@evil.example) on both sides
+      .replace(/@/g, '\u200b@\u200b')
+  );
+}
+
+/**
+ * Sanitizes an untrusted PR title specifically for safe embedding inside GitHub
+ * Markdown comments:
+ * - Single-line, strips ANSI/BiDi/Unicode Tags/control chars/angle brackets.
+ * - Escapes Markdown control syntax and HTML/CommonMark entities (`\&[]()!*_`~#>|`
+ *   and leading list markers `-`/`+`/`1.`) so `&commat;`, `&#64;`, `&#x40;`, etc.
+ *   are never decoded into mentions or active syntax.
+ * - Neutralizes leading `/` slash commands (e.g. `/merge`, `/approve`) so ChatOps bots
+ *   cannot be triggered even when `{{title}}` starts the comment or follows a newline.
+ * - Neutralizes ALL GitHub `@mention` triggers (`@user`, `@org/team`, etc.).
+ * - Neutralizes GFM extended autolinks (`http(s)://`, `www.`, `mailto:`, `xmpp:`, and email `@`).
+ */
+export function sanitizeGitHubCommentTitle(rawTitle: string): string {
+  let s = sanitizeUntrustedText(rawTitle, {
+    allowNewlines: false,
+    maxCodePoints: 180,
+    stripAngleBrackets: true,
+    neutralizeMentions: true,
+  });
+  if (!s) return '';
+  // 1. Escape GFM Markdown control syntax & HTML entity starter `&` (backslash first)
+  s = s.replace(/[\\&\[\]()!*_`~#>|]/g, ch => `\\${ch}`);
+  // 2. Neutralize leading Markdown list markers when rendered at line start
+  s = s.replace(/^([-+])(?=\s|$)/, '\\$1');
+  s = s.replace(/^(\d+)\.(?=\s|$)/, '$1\\.');
+  // 3. Neutralize leading slash commands (/merge, /approve, /lgtm, ...)
+  s = s.replace(/^\/+/, slashes => '⁄'.repeat(slashes.length));
+  // 4. Neutralize ALL GitHub @mentions (@user, @org/team) without consuming boundary chars
+  s = s.replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9])/g, '[at]');
+  // 5. Neutralize GFM extended autolinks (protocol ://, mailto:/xmpp:, www., and remaining @ emails)
+  s = breakGfmAutolinks(s);
+  return s;
+}
+
+/**
+ * Sanitizes an untrusted PR author handle for GitHub comment interpolation while preserving
+ * normal GitHub logins (including `[bot]`) and operator-authored `@{{author}}` mentions.
+ */
+export function sanitizeGitHubCommentAuthor(rawAuthor: string): string {
+  const s = sanitizeUntrustedText(rawAuthor, {
+    allowNewlines: false,
+    maxCodePoints: 64,
+    stripAngleBrackets: true,
+    neutralizeMentions: true,
+  });
+  if (!s) return '';
+  const botSuffix = s.endsWith('[bot]') ? '[bot]' : '';
+  const coreRaw = botSuffix ? s.slice(0, -botSuffix.length) : s;
+  const core = breakGfmAutolinks(
+    coreRaw
+      .replace(/[\\&\[\]()!*_`~#>|]/g, ch => `\\${ch}`)
+      .replace(/^\/+/, slashes => '⁄'.repeat(slashes.length))
+      .replace(/@/g, '[at]'),
+  );
+  return `${core}${botSuffix}`;
+}
+
+const MAX_GITHUB_COMMENT_CHARS = 65_000;
+
+export function buildShareLinkPrComment(
+  shareLink: string,
+  chatId: string,
+  opts?: BuildShareLinkPrCommentOptions,
+): string {
+  const marker = makeShareLinkCommentMarker(chatId);
+  const trimmedTemplate = opts?.template?.trim() ?? '';
+  if (!trimmedTemplate) {
+    // Strictly zero untrusted PR metadata in default outgoing GitHub comments (prevents ChatOps /merge injection).
+    return [
+      `A Botmux review group has been created for this pull request.`,
+      ``,
+      `- Join review group: ${shareLink}`,
+      ``,
+      marker,
+    ].join('\n');
+  }
+
+  const pr = opts?.pr;
+  const safeAuthor = pr ? sanitizeGitHubCommentAuthor(pr.author) : '';
+  const safeTitle = pr ? sanitizeGitHubCommentTitle(pr.title) : '';
+  const safeUrl = pr ? sanitizeSafeHttpUrl(pr.htmlUrl) : '';
+  const repo = pr ? pr.repo : '';
+  const repoName = repo ? extractRepoName(repo) : '';
+  const prNumber = pr ? String(pr.number) : '';
+  const prKey = pr ? `${pr.repo}#${pr.number}` : '';
+
+  const rendered = renderTemplateSafe(trimmedTemplate, {
+    shareLink,
+    author: safeAuthor,
+    prNumber,
+    repo,
+    repoName,
+    title: safeTitle,
+    chatId,
+    url: safeUrl,
+    prKey,
+  }).trim();
+
+  // Always strip ALL exact marker occurrences first (preventing duplicate markers regardless of length),
+  // then bound body length and append strictly ONE canonical marker at the end.
+  const bodyWithoutMarkers = rendered.split(marker).join('').trim();
+  if (!bodyWithoutMarkers) {
+    return [
+      `A Botmux review group has been created for this pull request.`,
+      ``,
+      `- Join review group: ${shareLink}`,
+      ``,
+      marker,
+    ].join('\n');
+  }
+
+  const maxBodyChars = Math.max(0, MAX_GITHUB_COMMENT_CHARS - marker.length - 2);
+  const boundedBody =
+    Array.from(bodyWithoutMarkers).length <= maxBodyChars
+      ? bodyWithoutMarkers
+      : truncateCodePoints(bodyWithoutMarkers, maxBodyChars).trimEnd();
+  return `${boundedBody}\n\n${marker}`;
 }
 
 /**
@@ -422,6 +592,7 @@ export class HostBridge {
   private readonly registry: SecretRegistry;
   private readonly larkClient: LarkOpenApiClient;
   private readonly cliExec: CliExecFn;
+  private readonly authorInviteService: AuthorInviteService;
   private readonly unknownOutcomeSettleMs: number;
   private readonly now: () => number;
 
@@ -437,6 +608,15 @@ export class HostBridge {
         now: opts.now,
       });
     this.cliExec = opts.cliExec ?? defaultCliExec;
+    this.authorInviteService =
+      opts.authorInviteService ??
+      new AuthorInviteService({
+        larkCliExec: opts.larkCliExec,
+        resolverExec: opts.resolverExec,
+        sleep: opts.sleep,
+        now: opts.now,
+        registry: this.registry,
+      });
     this.unknownOutcomeSettleMs = Math.max(
       0,
       opts.unknownOutcomeSettleMs ?? DEFAULT_UNKNOWN_OUTCOME_SETTLE_MS,
@@ -942,11 +1122,75 @@ export class HostBridge {
     return { chatId, kickoffMessageId, kickoffError };
   }
 
+  private async fetchChatShareLinkDualPath(opts: {
+    rule: RepoRule;
+    chatId: string;
+    ipcPort?: number;
+    secret?: string;
+  }): Promise<string | null> {
+    // Path 1: Creator daemon IPC POST /api/groups/:chatId/share-link
+    if (opts.ipcPort && opts.secret) {
+      try {
+        const resp = await this.daemonRequest({
+          ipcPort: opts.ipcPort,
+          secret: opts.secret,
+          method: 'POST',
+          path: `/api/groups/${encodeURIComponent(opts.chatId)}/share-link`,
+          body: { validityPeriod: 'year' },
+          timeoutMs: 10_000,
+        });
+        if (resp.status === 200 && resp.json && typeof resp.json === 'object') {
+          const rawLink = (resp.json as { shareLink?: unknown }).shareLink;
+          if (typeof rawLink === 'string') {
+            const normalized = normalizeTrustedLarkShareLink(rawLink);
+            if (normalized) return normalized;
+          }
+        }
+      } catch {
+        // Fall through to Open API / lark-cli fallback
+      }
+    }
+
+    // Path 2: Creator bot brand-aware Feishu / Lark Open Platform API
+    try {
+      const bots = await loadBotsConfig(this.discovery, this.registry);
+      const bot = bots.find(b => b.larkAppId === opts.rule.creatorBotAppId);
+      if (bot && bot.larkAppSecret && !bot.apiOnly) {
+        const res = await this.larkClient.getChatShareLink({
+          appId: bot.larkAppId,
+          appSecret: bot.larkAppSecret,
+          brand: bot.brand,
+          chatId: opts.chatId,
+          validityPeriod: 'year',
+        });
+        if (res.ok) return res.shareLink;
+      }
+    } catch {
+      // Fall through
+    }
+
+    // Path 3: Optional lark-cli user-identity fallback when authorInvite is configured in lark_cli_user mode
+    if (
+      opts.rule.authorInvite?.enabled === true &&
+      (opts.rule.authorInvite.inviter?.mode ?? 'lark_cli_user') === 'lark_cli_user'
+    ) {
+      const link = await this.authorInviteService.fetchChatShareLinkViaLarkCli({
+        chatId: opts.chatId,
+        config: opts.rule.authorInvite,
+        validityPeriod: 'year',
+      });
+      if (link) return link;
+    }
+
+    return null;
+  }
+
   private async postShareLinkIdempotently(opts: {
     githubClient: GitHubClient;
     pr: PullRequestInfo;
     chatId: string;
     shareLink: string;
+    template?: string;
     existingCommentId?: number;
   }): Promise<{ posted: boolean; commentId?: number }> {
     const normalizedLink = normalizeTrustedLarkShareLink(opts.shareLink);
@@ -956,7 +1200,7 @@ export class HostBridge {
     const [owner, repo] = opts.pr.repo.split('/');
     if (!owner || !repo) return { posted: false };
 
-    const marker = `<!-- botmux-plugin-github:share-link:${opts.chatId} -->`;
+    const marker = makeShareLinkCommentMarker(opts.chatId);
 
     // Fast path: if we previously persisted shareLinkCommentId, verify it directly
     if (opts.existingCommentId) {
@@ -986,9 +1230,155 @@ export class HostBridge {
       );
     }
 
-    const commentBody = buildShareLinkPrComment(normalizedLink, opts.chatId);
+    const commentBody = buildShareLinkPrComment(normalizedLink, opts.chatId, {
+      template: opts.template,
+      pr: opts.pr,
+    });
     const created = await opts.githubClient.createIssueComment(owner, repo, opts.pr.number, commentBody);
     return { posted: true, commentId: created.id || undefined };
+  }
+
+  private async persistAndLogAuthorInviteOutcome(opts: {
+    rule: RepoRule;
+    pr: PullRequestInfo;
+    chatId: string;
+    outcome: AuthorInviteOutcome;
+    trigger: 'group_setup' | 'new_commit';
+  }): Promise<PrGroupRecord | undefined> {
+    const { rule, pr, chatId, outcome, trigger } = opts;
+    const prKey = makePrKey(rule.repo, pr.number);
+    const nowIso = new Date(this.now()).toISOString();
+
+    const inviteState: PrAuthorInviteState = {
+      status: outcome.status,
+      login: outcome.login,
+      ...('openId' in outcome && outcome.openId ? { openId: outcome.openId } : {}),
+      ...('name' in outcome && outcome.name ? { name: outcome.name } : {}),
+      ...('code' in outcome && outcome.code !== undefined ? { code: outcome.code } : {}),
+      ...('error' in outcome && outcome.error ? { error: outcome.error } : {}),
+      updatedAt: nowIso,
+    };
+
+    const skipWhenInGroup = rule.authorInvite?.skipShareLinkCommentWhenInGroup !== false;
+    const updatedRecord = await this.stateStore.update(state => {
+      const cur = state.prGroups[prKey];
+      if (!cur) return undefined;
+      cur.authorInvite = inviteState;
+      if (outcome.status === 'already' || outcome.status === 'invited') {
+        if (skipWhenInGroup && !cur.shareLinkPosted) {
+          cur.shareLinkSkippedReason = 'author_in_group';
+        } else if (!skipWhenInGroup) {
+          delete cur.shareLinkSkippedReason;
+        }
+      } else if (outcome.status === 'conflict') {
+        if (!cur.shareLinkPosted) {
+          cur.shareLinkSkippedReason = 'author_conflict';
+        }
+      } else {
+        // not_in_roster or failed -> clear any prior skip reason so share-link fallback can run
+        delete cur.shareLinkSkippedReason;
+      }
+      cur.updatedAt = nowIso;
+      return { ...cur };
+    });
+
+    if (outcome.status === 'already') {
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'author_invite_already_in_group',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId,
+        message: `PR author ${outcome.login} is already in group ${chatId}${skipWhenInGroup ? '; skipping share-link PR comment' : ''}`,
+        details: {
+          trigger,
+          login: outcome.login,
+          openId: outcome.openId,
+          ...(outcome.name ? { name: outcome.name } : {}),
+        },
+      });
+    } else if (outcome.status === 'invited') {
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'author_invite_succeeded',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId,
+        message: `Invited PR author ${outcome.login} to group ${chatId} (verified by readback)${skipWhenInGroup ? '; skipping share-link PR comment' : ''}`,
+        details: {
+          trigger,
+          login: outcome.login,
+          openId: outcome.openId,
+          ...(outcome.name ? { name: outcome.name } : {}),
+        },
+      });
+    } else if (outcome.status === 'conflict') {
+      await this.stateStore.appendEvent({
+        level: 'warn',
+        kind: 'author_invite_conflict',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId,
+        message: `Roster conflict for PR author ${outcome.login} in group ${chatId}; failing closed without inviting or posting share-link comment (${outcome.error})`,
+        details: {
+          trigger,
+          login: outcome.login,
+          reason: outcome.error,
+        },
+      });
+    } else if (outcome.status === 'not_in_roster') {
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'author_invite_not_in_roster',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId,
+        message: `PR author ${outcome.login} not found in roster; ${rule.postShareLinkToPr ? 'falling back to share-link PR comment' : 'skipping invite'}`,
+        details: {
+          trigger,
+          login: outcome.login,
+        },
+      });
+    } else {
+      await this.stateStore.appendEvent({
+        level: 'warn',
+        kind: 'author_invite_failed',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId,
+        message: `Failed to invite PR author ${outcome.login} to group ${chatId}${outcome.code !== undefined ? ` (code=${outcome.code})` : ''}: ${outcome.error}`,
+        details: {
+          trigger,
+          login: outcome.login,
+          ...(outcome.openId ? { openId: outcome.openId } : {}),
+          ...(outcome.code !== undefined ? { code: outcome.code } : {}),
+          ...(outcome.invalidIdList?.length ? { invalidIdList: outcome.invalidIdList } : {}),
+        },
+      });
+    }
+
+    return updatedRecord;
+  }
+
+  private async withPerPrLock<T>(
+    repo: string,
+    prNumber: number,
+    fn: (prLock: { verifyOwned(): Promise<boolean> }) => Promise<T>,
+  ): Promise<T> {
+    const prKey = makePrKey(repo, prNumber);
+    const lockHash = createHash('sha256').update(prKey).digest('hex').slice(0, 24);
+    const prLockPath = join(this.stateStore.pluginHome, 'locks', `pr-${lockHash}.lock`);
+    const prLock = await acquireSecureLock(prLockPath, {
+      timeoutMs: 45_000,
+      staleMs: 90_000,
+      pollMs: 30,
+      now: this.now,
+    });
+    try {
+      return await fn(prLock);
+    } finally {
+      await prLock.release();
+    }
   }
 
   /**
@@ -1007,21 +1397,9 @@ export class HostBridge {
     pr: PullRequestInfo;
     githubClient: GitHubClient;
   }): Promise<GroupOrchestrationResult> {
-    const prKey = makePrKey(opts.rule.repo, opts.pr.number);
-    const lockHash = createHash('sha256').update(prKey).digest('hex').slice(0, 24);
-    const prLockPath = join(this.stateStore.pluginHome, 'locks', `pr-${lockHash}.lock`);
-    const prLock = await acquireSecureLock(prLockPath, {
-      timeoutMs: 45_000,
-      staleMs: 90_000,
-      pollMs: 30,
-      now: this.now,
-    });
-
-    try {
-      return await this.ensurePrReviewGroupLocked(opts, prLock);
-    } finally {
-      await prLock.release();
-    }
+    return this.withPerPrLock(opts.rule.repo, opts.pr.number, prLock =>
+      this.ensurePrReviewGroupLocked(opts, prLock),
+    );
   }
 
   private async ensurePrReviewGroupLocked(
@@ -1583,35 +1961,98 @@ export class HostBridge {
       }
     }
 
-    // Step 7: Optional idempotent PR share-link comment (paginates all comments + persists commentId!)
-    if (rule.postShareLinkToPr && record.shareLink && !record.shareLinkPosted) {
-      try {
-        const res = await this.postShareLinkIdempotently({
-          githubClient,
+    // Step 6.5: Optional PR author auto-invite (by configured roster + readback confirmation)
+    if (rule.authorInvite?.enabled === true) {
+      const alreadyConfirmedInGroup =
+        record.authorInvite !== undefined &&
+        (record.authorInvite.status === 'already' || record.authorInvite.status === 'invited') &&
+        record.authorInvite.login.toLowerCase() === pr.author.trim().toLowerCase();
+
+      if (!alreadyConfirmedInGroup) {
+        const outcome = await this.authorInviteService.inviteAuthorToGroup({
+          rule,
           pr,
           chatId,
-          shareLink: record.shareLink,
-          existingCommentId: record.shareLinkCommentId,
+          larkClient: this.larkClient,
+          discovery: this.discovery,
         });
-        if (!res.posted) {
-          throw new Error('Share link rejected by trusted Feishu/Lark domain validation');
+        const updated = await this.persistAndLogAuthorInviteOutcome({
+          rule,
+          pr,
+          chatId,
+          outcome,
+          trigger: 'group_setup',
+        });
+        if (updated) record = updated;
+        if (outcome.status === 'conflict') {
+          warnings.push(`Author roster conflict for ${outcome.login}: ${outcome.error}`);
+        } else if (outcome.status === 'failed') {
+          warnings.push(`Author invite failed for ${outcome.login}: ${outcome.error}`);
         }
+      } else if (
+        rule.authorInvite.skipShareLinkCommentWhenInGroup !== false &&
+        !record.shareLinkPosted &&
+        record.shareLinkSkippedReason !== 'author_in_group'
+      ) {
         record = await this.stateStore.update(state => {
           const cur = state.prGroups[prKey]!;
-          cur.shareLinkPosted = true;
-          if (res.commentId) cur.shareLinkCommentId = res.commentId;
+          cur.shareLinkSkippedReason = 'author_in_group';
           cur.updatedAt = new Date(this.now()).toISOString();
           return { ...cur };
         });
-      } catch (err) {
-        const errMsg = `Share-link PR comment failed: ${formatSafeError(err, this.registry)}`;
-        await this.stateStore.update(state => {
-          const cur = state.prGroups[prKey]!;
-          cur.status = 'creating';
-          cur.lastError = errMsg;
-          cur.updatedAt = new Date(this.now()).toISOString();
+      }
+    }
+
+    // Step 7: Optional idempotent PR share-link comment (skipped when authorInvite confirmed author in group or hit conflict!)
+    const shareLinkSkipped = isShareLinkIntentionallySkipped(record, rule);
+    if (rule.postShareLinkToPr && !record.shareLinkPosted && !shareLinkSkipped) {
+      if (!record.shareLink) {
+        const fetchedShareLink = await this.fetchChatShareLinkDualPath({
+          rule,
+          chatId,
+          ipcPort: creatorDaemon?.ipcPort,
+          secret: dashboardSecret ?? undefined,
         });
-        throw new Error(errMsg);
+        if (fetchedShareLink) {
+          record = await this.stateStore.update(state => {
+            const cur = state.prGroups[prKey]!;
+            cur.shareLink = fetchedShareLink;
+            cur.updatedAt = new Date(this.now()).toISOString();
+            return { ...cur };
+          });
+        }
+      }
+      if (record.shareLink) {
+        try {
+          const res = await this.postShareLinkIdempotently({
+            githubClient,
+            pr,
+            chatId,
+            shareLink: record.shareLink,
+            template: rule.shareLinkCommentTemplate,
+            existingCommentId: record.shareLinkCommentId,
+          });
+          if (!res.posted) {
+            throw new Error('Share link rejected by trusted Feishu/Lark domain validation');
+          }
+          record = await this.stateStore.update(state => {
+            const cur = state.prGroups[prKey]!;
+            cur.shareLinkPosted = true;
+            if (res.commentId) cur.shareLinkCommentId = res.commentId;
+            delete cur.shareLinkSkippedReason;
+            cur.updatedAt = new Date(this.now()).toISOString();
+            return { ...cur };
+          });
+        } catch (err) {
+          const errMsg = `Share-link PR comment failed: ${formatSafeError(err, this.registry)}`;
+          await this.stateStore.update(state => {
+            const cur = state.prGroups[prKey]!;
+            cur.status = 'creating';
+            cur.lastError = errMsg;
+            cur.updatedAt = new Date(this.now()).toISOString();
+          });
+          throw new Error(errMsg);
+        }
       }
     }
 
@@ -1626,7 +2067,12 @@ export class HostBridge {
     if (rule.setTopNotice && !record.topNoticeSet) {
       missingReasons.push('top_notice_not_set');
     }
-    if (rule.postShareLinkToPr && record.shareLink && !record.shareLinkPosted) {
+    if (
+      rule.postShareLinkToPr &&
+      record.shareLink &&
+      !record.shareLinkPosted &&
+      !isShareLinkIntentionallySkipped(record, rule)
+    ) {
       missingReasons.push('share_link_not_posted');
     }
     if (missingReasons.length > 0) {
@@ -1652,6 +2098,147 @@ export class HostBridge {
     });
 
     return { record, reusedExisting, warnings };
+  }
+
+  /**
+   * Attempts/backfills PR author auto-invite on an already-active review group (e.g. when
+   * `onNewCommit` fires after the author added themselves to the contributor roster) under
+   * the SAME cross-process exclusive per-PR lock as `ensurePrReviewGroup`:
+   * - Reloads state after acquiring the lock so concurrent processes never double-invite or
+   *   double-post PR comments.
+   * - No-ops when author is already confirmed in group (`already` / `invited`).
+   * - Forces fresh roster read so newly added entries take effect immediately.
+   * - Fails closed on `conflict` (never invites, never posts PR comments).
+   * - On `not_in_roster` / `failed`, triggers idempotent share-link PR comment ONLY if
+   *   `postShareLinkToPr` is enabled and no share-link comment has been posted yet
+   *   (marker + `shareLinkPosted` prevent duplicate comments).
+   */
+  async ensureAuthorInvitedForExistingGroup(opts: {
+    rule: RepoRule;
+    pr: PullRequestInfo;
+    chatId: string;
+    githubClient: GitHubClient;
+    trigger?: 'new_commit';
+  }): Promise<AuthorInviteOutcome | null> {
+    if (opts.rule.authorInvite?.enabled !== true) {
+      return null;
+    }
+    return this.withPerPrLock(opts.rule.repo, opts.pr.number, prLock =>
+      this.ensureAuthorInvitedForExistingGroupLocked(opts, prLock),
+    );
+  }
+
+  private async ensureAuthorInvitedForExistingGroupLocked(
+    opts: {
+      rule: RepoRule;
+      pr: PullRequestInfo;
+      chatId: string;
+      githubClient: GitHubClient;
+      trigger?: 'new_commit';
+    },
+    prLock: { verifyOwned(): Promise<boolean> },
+  ): Promise<AuthorInviteOutcome | null> {
+    const { rule, pr, chatId, githubClient } = opts;
+    const prKey = makePrKey(rule.repo, pr.number);
+
+    // Reload fresh state AFTER acquiring per-PR lock!
+    const state = await this.stateStore.load();
+    const existing = state.prGroups[prKey];
+    if (
+      existing?.authorInvite &&
+      (existing.authorInvite.status === 'already' || existing.authorInvite.status === 'invited') &&
+      existing.authorInvite.login.toLowerCase() === pr.author.trim().toLowerCase()
+    ) {
+      return null;
+    }
+
+    const outcome = await this.authorInviteService.inviteAuthorToGroup({
+      rule,
+      pr,
+      chatId,
+      larkClient: this.larkClient,
+      discovery: this.discovery,
+      forceRefresh: true,
+    });
+
+    let updated = await this.persistAndLogAuthorInviteOutcome({
+      rule,
+      pr,
+      chatId,
+      outcome,
+      trigger: opts.trigger ?? 'new_commit',
+    });
+
+    // Re-read authoritative shareLinkPosted flag while still holding the per-PR lock
+    const freshRecord = (await this.stateStore.load()).prGroups[prKey] ?? updated;
+    if (
+      (outcome.status === 'not_in_roster' || outcome.status === 'failed') &&
+      rule.postShareLinkToPr &&
+      freshRecord &&
+      !freshRecord.shareLinkPosted
+    ) {
+      let shareLink = freshRecord.shareLink ?? null;
+      if (!shareLink) {
+        const daemons = await discoverOnlineDaemons(this.discovery);
+        const creatorDaemon = daemons.get(rule.creatorBotAppId);
+        const dashboardSecret = await loadDashboardSecret(this.discovery, this.registry);
+        shareLink = await this.fetchChatShareLinkDualPath({
+          rule,
+          chatId,
+          ipcPort: creatorDaemon?.ipcPort,
+          secret: dashboardSecret ?? undefined,
+        });
+        if (shareLink) {
+          updated = await this.stateStore.update(s => {
+            const cur = s.prGroups[prKey];
+            if (!cur) return undefined;
+            cur.shareLink = shareLink;
+            cur.updatedAt = new Date(this.now()).toISOString();
+            return { ...cur };
+          });
+        }
+      }
+      if (shareLink) {
+        if (!(await prLock.verifyOwned())) {
+          throw new Error(
+            `Lost ownership of per-PR lock for ${prKey} before posting fallback share-link PR comment`,
+          );
+        }
+        try {
+          const res = await this.postShareLinkIdempotently({
+            githubClient,
+            pr,
+            chatId,
+            shareLink,
+            template: rule.shareLinkCommentTemplate,
+            existingCommentId: (updated ?? freshRecord).shareLinkCommentId,
+          });
+          if (res.posted) {
+            await this.stateStore.update(s => {
+              const cur = s.prGroups[prKey];
+              if (!cur) return;
+              cur.shareLinkPosted = true;
+              if (res.commentId) cur.shareLinkCommentId = res.commentId;
+              delete cur.shareLinkSkippedReason;
+              cur.updatedAt = new Date(this.now()).toISOString();
+            });
+          }
+        } catch (err) {
+          await this.stateStore
+            .appendEvent({
+              level: 'warn',
+              kind: 'share_link_fallback_comment_failed',
+              repo: rule.repo,
+              prNumber: pr.number,
+              chatId,
+              message: `Fallback share-link PR comment failed during backfill: ${formatSafeError(err, this.registry)}`,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    return outcome;
   }
 
   async sendFollowUpUpdate(
