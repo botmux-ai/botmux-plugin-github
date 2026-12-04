@@ -293,3 +293,74 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     assert.match(formatCompactTime('2026-12-02T06:37:12.942Z'), /^\d{2}-\d{2} \d{2}:\d{2}$/);
   });
 });
+
+describe('Dashboard postHooks lossless editing', () => {
+  it('round-trips every hook field, preserves hostile static args, and counts each configured hook', () => {
+    const existing = validateRepoRule(
+      {
+        repo: 'acme/hooks-ui',
+        enabled: true,
+        creatorBotAppId: 'cli_creator',
+        groupNameTemplate: PRESET_GROUP_NAME_TEMPLATE,
+        setTopNotice: true,
+        postShareLinkToPr: true,
+        postHooks: [
+          {
+            id: 'external-ledger',
+            enabled: false,
+            events: ['pr_updated', 'pr_closed'],
+            command: '/opt/pr-hooks/ledger',
+            args: ['', ' leading ', 'multi\nline', '$(id); echo pwned'],
+            timeoutMs: 45_000,
+            cwd: '/var/lib/pr-hooks',
+          },
+          {
+            events: ['group_created'],
+            command: 'node',
+            args: [],
+          },
+        ],
+      },
+      0,
+    );
+    const draft = ruleToDraft(existing);
+    assert.equal(draft.postHooks.length, 2);
+    assert.equal(countCustomizedAdvancedFields(draft), 2);
+    assert.equal(validateRuleDraft(draft, [], null), null);
+    assert.deepEqual(validateRepoRule(draftToRule(draft), 0), existing);
+
+    const editedOtherField = {
+      ...draft,
+      baseBranchesText: 'main',
+    };
+    const roundTripped = validateRepoRule(draftToRule(editedOtherField), 0);
+    assert.deepEqual(roundTripped.postHooks, existing.postHooks);
+    assert.equal(countCustomizedAdvancedFields(editedOtherField), 3);
+  });
+
+  it('rejects invalid hook drafts before save and keeps the preset empty by default', () => {
+    const preset = createPresetRuleDraft('cli_creator');
+    assert.deepEqual(preset.postHooks, []);
+    const base = {
+      ...preset,
+      repo: 'acme/hooks-ui-validation',
+      postHooks: [
+        {
+          id: '',
+          enabled: true,
+          events: ['group_created' as const],
+          command: '/opt/pr-hooks/run',
+          argsText: '',
+          timeoutMsText: '',
+          cwd: '',
+        },
+      ],
+    };
+    assert.equal(validateRuleDraft(base, [], null), null);
+    assert.ok(validateRuleDraft({ ...base, postHooks: [{ ...base.postHooks[0]!, command: 'sh -c id' }] }, [], null));
+    assert.ok(validateRuleDraft({ ...base, postHooks: [{ ...base.postHooks[0]!, events: [] }] }, [], null));
+    assert.ok(validateRuleDraft({ ...base, postHooks: [{ ...base.postHooks[0]!, timeoutMsText: '999' }] }, [], null));
+    assert.ok(validateRuleDraft({ ...base, postHooks: [{ ...base.postHooks[0]!, cwd: '/tmp/../escape' }] }, [], null));
+    assert.ok(validateRuleDraft({ ...base, postHooks: [{ ...base.postHooks[0]!, argsText: '["unterminated"' }] }, [], null));
+  });
+});

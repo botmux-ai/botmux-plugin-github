@@ -14,6 +14,18 @@ export type AuthorInviteStatus =
   | 'conflict'
   | 'failed';
 
+export type PostHookEvent = 'group_created' | 'pr_updated' | 'pr_closed';
+
+export interface PostHookConfig {
+  id?: string;
+  enabled?: boolean;
+  events: PostHookEvent[];
+  command: string;
+  args?: string[];
+  timeoutMs?: number;
+  cwd?: string;
+}
+
 export interface AuthorInviteLarkDocxTableConfig {
   documentId: string;
   profile?: string;
@@ -115,6 +127,7 @@ export interface RepoRule {
   mentionKickoffOnNewCommit?: boolean;
   newCommitPromptTemplate?: string;
   onPrClosed: boolean;
+  postHooks?: PostHookConfig[];
   pollIntervalSec?: number;
 }
 
@@ -459,4 +472,7 @@ export const MAX_SHARE_LINK_COMMENT_TEMPLATE_CHARS = 16_384;
 export const DEFAULT_AUTHOR_INVITE_CACHE_TTL_SEC = 300;
 export const DEFAULT_AUTHOR_INVITE_READBACK_DELAY_MS = 1_500;
 export const DEFAULT_AUTHOR_INVITE_RESOLVER_TIMEOUT_MS = 15_000;
+export const DEFAULT_POST_HOOK_TIMEOUT_MS = 30_000;
+export const MAX_POST_HOOKS_PER_REPO = 16;
+export const MAX_POST_HOOK_ARGS = 32;
 export const PLUGIN_ID = 'github';

@@ -190,7 +190,7 @@ function parseJsonFromStdout(stdout: string): unknown | undefined {
   }
 }
 
-function makeSanitizedChildEnv(): Record<string, string | undefined> {
+export function makeSanitizedChildEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.BUN_BE_BUN;
   return env;

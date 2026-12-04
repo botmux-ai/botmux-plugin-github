@@ -67,7 +67,7 @@ Open the Botmux Dashboard and navigate to **`#/plugins/github`**. The configurat
 2. **2-Step Repository Watch Rule**: Clicking **Add Repository Rule** applies the **PR Auto Review Group** preset, surfacing only 2 required fields:
    - **Repository (`owner/repo`)**, e.g. `deepcoldy/botmux`;
    - **Bot Roles** selected by friendly Bot name from Botmux (`Creator Bot` auto-preselected, `Reviewer Bots` multi-select with automatic first-reviewer `Kickoff Bot` selection).
-   All low-frequency options (base branches, trigger events, author/label allow/denylists, chat mode, templates, existing-group prefix deduplication, working dir, top notice, PR share-link comment, new-commit/PR-closed notices, new-commit `@ kickoffBot` wake-up & prompt template, custom poll interval) start with sensible defaults inside the collapsed **Advanced Filter & Template Settings** section (showing a customized-count badge when editing customized rules).
+   All low-frequency options (base branches, trigger events, author/label allow/denylists, chat mode, templates, existing-group prefix deduplication, working dir, top notice, PR share-link comment, new-commit/PR-closed notices, new-commit `@ kickoffBot` wake-up & prompt template, non-blocking lifecycle postHooks, custom poll interval) start with sensible defaults inside the collapsed **Advanced Filter & Template Settings** section (showing a customized-count badge when editing customized rules).
 3. **Global Advanced Settings & Diagnostics**: Proxy, loopback Webhook, service port, global poll interval, and per-repo hourly group-creation cap are collapsed at the bottom with a single-line summary. Tracked PR-to-group mappings, recent events, manual PR backfill, and batch scan/adopt of pre-existing review groups are available inside the collapsible diagnostics section.
 
 ### Configuration Example (`~/.botmux/plugins/github/config.json`, mode `0600`)
@@ -140,7 +140,18 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
       "ignoreCommitAuthors": ["review-bot", "bot@example.invalid"],
       "mentionKickoffOnNewCommit": true,
       "newCommitPromptTemplate": "New commits pushed to {{repo}}#{{prNumber}} ({{shortPreviousHeadSha}} -> {{shortHeadSha}}). Please re-review: {{url}}",
-      "onPrClosed": false
+      "onPrClosed": false,
+      "postHooks": [
+        {
+          "id": "external-ledger",
+          "enabled": true,
+          "events": ["group_created", "pr_updated", "pr_closed"],
+          "command": "/opt/pr-hooks/sync-ledger",
+          "args": ["--format", "json"],
+          "timeoutMs": 30000,
+          "cwd": "/var/lib/pr-hooks"
+        }
+      ]
     }
   ]
 }
@@ -166,6 +177,60 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
     - `resolverCommand` (`{ command, args?, timeoutMs? }`): Read-only external executable invoked directly (`shell: false`, JSON `{ repo, prNumber, author, chatId }` on stdin, JSON `{ status: "found" | "not_in_roster" | "conflict", openId? }` or login map on stdout).
   - `inviter` (`{ mode: "lark_cli_user" | "creator_bot", profile?, larkCliBin?, readbackDelayMs? }`, default `{ mode: "lark_cli_user" }`): Invitation transport. `lark_cli_user` uses `lark-cli api ... --as user` (recommended for internal org members where bot tenant tokens may return `232024`, and shares the exact `open_id` domain of `larkDocxTable`). `creator_bot` uses the creator bot's tenant token via Feishu/Lark Open Platform API. Always performs an isolated single-ID invite call followed by chat-member readback verification.
   - Fail-closed conflict & fallback behavior: Roster conflicts never invite and never post PR comments (recorded as `conflict` in state/events/Dashboard). `not_in_roster` and invite failures (e.g. external user code `232028`) fall back to `postShareLinkToPr` idempotently (posting at most once per PR via the comment marker).
+
+#### Non-blocking `postHooks` for PR lifecycle scripts
+
+`RepoRule.postHooks` is an optional array (default `[]`) for reusable external programs that run **after** PR lifecycle processing. It is fully backward-compatible with v0.1.6 and with `authorInvite`. The Dashboard's advanced rule section provides per-hook controls and includes configured hooks in the customized-field count; editing or saving unrelated settings preserves every hook field.
+
+Each rule accepts at most **16** hooks. Every hook supports:
+
+- `id` (optional, 1–128 characters): Stable log/queue identity; omitted IDs are reported as `postHooks[index]`.
+- `enabled` (optional, default `true`).
+- `events` (required, non-empty, deduplicated): Any of `group_created`, `pr_updated`, `pr_closed`.
+- `command` (required): A plain executable name or absolute path, validated by the same `validateExecutableRef` rules as `authorInvite`. Shell strings such as `sh -c ...` and relative paths are rejected.
+- `args` (optional): At most **32 static strings**, with NUL bytes rejected. PR values are never interpolated into this array.
+- `timeoutMs` (optional integer, **1000–60000**, default **30000**).
+- `cwd` (optional): An absolute working directory without NUL bytes or `..` path segments.
+
+All processes use `shell: false`. The child inherits the same sanitized environment style as `author-invite.ts`, with `BUN_BE_BUN` removed; plugin credentials are not added to the child environment. Untrusted PR titles, branches, authors, URLs, and other context are passed **only as UTF-8 JSON on stdin**, never as shell text. The versioned payload is provider-neutral so another provider plugin can reuse the same script:
+
+```json
+{
+  "schemaVersion": 1,
+  "provider": "github",
+  "event": "pr_updated",
+  "triggeredAt": "2026-12-04T00:00:00.000Z",
+  "repo": "owner/repo",
+  "prNumber": 42,
+  "prKey": "owner/repo#42",
+  "chatId": "oc_...",
+  "url": "https://github.com/owner/repo/pull/42",
+  "title": "...",
+  "state": "open",
+  "merged": false,
+  "draft": false,
+  "headSha": "...",
+  "previousHeadSha": "...",
+  "baseBranch": "main",
+  "headBranch": "...",
+  "author": { "login": "..." }
+}
+```
+
+`previousHeadSha` is an empty string when no previous head is available. `triggeredAt` is the scheduling time in ISO-8601 UTC, not the process completion time.
+
+**Event ordering and `onNewCommit` semantics:**
+
+- `group_created`: Scheduled only after review-group setup, kickoff/readback where configured, activation, and lifecycle dedup persistence have succeeded. Covers `opened`, `ready_for_review`, and `manual_open` creation/resume paths. Reopening an already-complete group or adopting an existing group is not a new `group_created` event.
+- `pr_updated`: For an active tracked group with a changed `headSha`, scheduled after the new-commit Feishu/Lark follow-up and model wake-up (when enabled), after `lastHeadSha`/dedup state advances, and after the audit write. With `onNewCommit: false`, configuring a `pr_updated` hook still tracks new heads and runs the hook, but sends **no** Feishu/Lark message; the cursor still advances so the same head is not repeatedly executed. `ignoreCommitAuthors` applies to both modes: an ignored head advances the normal dedup cursor but triggers neither a model notification nor `pr_updated`. Without a `pr_updated` hook, `onNewCommit: false` preserves the legacy no-op behavior and performs no extra commit-author lookup.
+- `pr_closed`: Scheduled after close/merge handling and persisted group closure, independently of `onPrClosed`; that option controls only the review-group message.
+- Dry-run operations never execute external scripts.
+
+**Hard isolation and bounded execution:** scheduling is synchronous fire-and-forget and is never awaited by `PerPrSerialQueue`, polling, webhook admission, kickoff/model notification, or close processing. `PostHookRunner` has its own global process limit (default **4**) and bounded pending queue (default **64**). Each `(prKey, hook)` has at most one running and one pending task; a newer pending task replaces the older one (latest-wins coalescing). Superseded or queue-full work records `post_hook_dropped`. Non-zero exits, `ENOENT`, spawn errors, stdin `EPIPE`, excessive output, and timeouts are contained. Timeout uses `SIGTERM`, then `SIGKILL` if needed. Reload/stop cancels pending work and terminates/tracks active children; `drain()` and `shutdown()` are available for graceful lifecycle handling and tests.
+
+Outcomes are written only to `events.jsonl` as `post_hook_succeeded` (info) or `post_hook_failed` / `post_hook_timed_out` / `post_hook_dropped` (warn), with `hookId`, `event`, and timing/exit details. Failure stdout/stderr fragments are redacted through `SecretRegistry.redactString` and limited to **512 UTF-8 bytes each** (captured output itself is bounded at 64 KiB per stream). Hooks never mutate `lastHeadSha`, `processedEvents`, ETags, or group records, and never send error messages into the review chat.
+
+PostHooks are **best-effort, bounded, and non-durable**: there is no automatic retry, pending work can be coalesced or dropped, and a process/service crash does not persist queued work. Write scripts to be idempotent and use a key such as `prKey + event + headSha` (plus `chatId` where relevant) for external deduplication. A non-zero exit is audit-only and does not roll back an already-completed review action.
 
 ### GitHub App & GHES Example
 
@@ -279,7 +344,7 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
 2. **2 步添加监控仓库**：点击「+ 添加监控仓库」默认应用「**PR 自动拉群评审**」预设，主界面仅需填 2 项：
    - **仓库名**（`owner/repo`，如 `deepcoldy/botmux`）；
    - **Bot 角色选择**（直接展示 Bot 名称：建群 Bot 自动预选首个可用 Bot，评审 Bot 支持多选并自动将首个评审 Bot 设为首审触发 Bot，可下拉改选）。
-   其余分支/作者/标签过滤、会话模式、群名与既有群名前缀模板（`existingGroupPrefixTemplate`）、首审提示词模板、工作目录、置顶公告、PR 留加群链接、新提交/关闭通知、新提交提交者过滤（`ignoreCommitAuthors`）、新提交 `@ 首审 Bot` 唤醒（`mentionKickoffOnNewCommit`）与自定义新提交提醒模板（`newCommitPromptTemplate`）及自定义轮询间隔均提供合理默认值并折叠在「高级过滤与模板设置」中（编辑含自定义项的规则时会显示「已自定义 N 项」徽标）。
+   其余分支/作者/标签过滤、会话模式、群名与既有群名前缀模板（`existingGroupPrefixTemplate`）、首审提示词模板、工作目录、置顶公告、PR 留加群链接、新提交/关闭通知、新提交提交者过滤（`ignoreCommitAuthors`）、新提交 `@ 首审 Bot` 唤醒（`mentionKickoffOnNewCommit`）与自定义新提交提醒模板（`newCommitPromptTemplate`）、非阻塞生命周期 `postHooks` 及自定义轮询间隔均提供合理默认值并折叠在「高级过滤与模板设置」中（编辑含自定义项的规则时会显示「已自定义 N 项」徽标）。
 3. **高级设置与运行诊断**：代理、Webhook、服务端口、全局轮询间隔与每小时拉群上限折叠在底部（未展开时一行摘要展示当前值）；已拉群记录、最近事件日志、历史 PR 手动补建及存量 PR 评审群批量扫描接管（预览/执行）收纳在底部诊断折叠区。
 
 #### 增强配置项说明（完全向后兼容 v0.1.0）
@@ -298,6 +363,60 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
     - `resolverCommand`（`{ command, args?, timeoutMs? }`）：外部只读可执行命令（禁用 shell，通过 stdin JSON 传入上下文，stdout 输出标准 JSON 契约）。
   - `inviter`（`{ mode: "lark_cli_user" | "creator_bot", profile?, larkCliBin?, readbackDelayMs? }`，默认 `lark_cli_user`）：支持 `lark-cli --as user` 用户态通道（可拉内部员工且与 Docx 名单 `open_id` 同域，规避 bot tenant token 拉人报 `232024`）或建群 Bot 开放平台通道；始终单 ID 独立调用拉人并回读群成员确认。
   - 安全与防刷屏：名单冲突时 fail-closed 不拉人也不发 PR 评论（在状态、事件日志与 Dashboard 标注 `conflict`）；未收录或拉人失败（如外部成员错误码 `232028`）时幂等回退 `postShareLinkToPr`（依赖 marker 防重复，单 PR 至多留一次加群链接评论）。
+
+#### 非阻塞 `postHooks`：PR 生命周期后置脚本
+
+`RepoRule.postHooks` 是可选数组（默认 `[]`），用于在 PR 生命周期处理完成后执行通用外部程序，例如复用跨 GitHub/GitLab 的自动拉群脚本、写标签或同步外部台账。该字段与 v0.1.6 及现有 `authorInvite` 完全兼容；Dashboard 规则高级设置提供逐条 hook 的启用、事件、命令、静态参数、超时、工作目录和删除控件，并将每个 hook 计入「已自定义 N 项」。保存其他字段或折叠状态下保存规则都不会丢失 postHooks。
+
+每条仓库规则最多 **16** 个 hook：
+
+- `id`：可选稳定标识（1–128 字符），用于日志和排队归属；缺省显示为 `postHooks[index]`。
+- `enabled`：可选，默认 `true`。
+- `events`：必填、非空、自动去重，仅允许 `group_created`、`pr_updated`、`pr_closed`。
+- `command`：必填，可执行文件名或绝对路径，复用 `validateExecutableRef`；拒绝 `sh -c ...` 等 shell 字符串及相对路径。
+- `args`：可选，最多 **32** 个静态字符串，禁止 NUL；不会把 PR 字段拼入参数。
+- `timeoutMs`：可选整数，范围 **1000–60000**，默认 **30000**。
+- `cwd`：可选绝对工作目录，禁止 NUL 和 `..` 路径段。
+
+子进程始终 `shell: false`，环境继承方式与 `author-invite.ts` 一致并删除 `BUN_BE_BUN`，不会向子进程额外注入插件密钥。PR 标题、分支、作者、URL 等不可信上下文**只通过 stdin UTF-8 JSON 传递**，绝不作为 shell 文本解析。统一契约如下，`schemaVersion` 与 `provider` 便于未来其他代码托管平台插件复用同一脚本：
+
+```json
+{
+  "schemaVersion": 1,
+  "provider": "github",
+  "event": "pr_updated",
+  "triggeredAt": "2026-12-04T00:00:00.000Z",
+  "repo": "owner/repo",
+  "prNumber": 42,
+  "prKey": "owner/repo#42",
+  "chatId": "oc_...",
+  "url": "https://github.com/owner/repo/pull/42",
+  "title": "...",
+  "state": "open",
+  "merged": false,
+  "draft": false,
+  "headSha": "...",
+  "previousHeadSha": "...",
+  "baseBranch": "main",
+  "headBranch": "...",
+  "author": { "login": "..." }
+}
+```
+
+没有旧 head 时 `previousHeadSha` 为空字符串；`triggeredAt` 是调度时的 ISO-8601 UTC 时间，而非脚本结束时间。
+
+**触发顺序与 `onNewCommit` 语义：**
+
+- `group_created`：仅在评审群设置、已配置的 kickoff/读回、激活和生命周期去重落盘全部成功后调度，覆盖 `opened`、`ready_for_review`、`manual_open` 建群/补全流程；重开一个已完成群或接管已有群不算新建群事件。
+- `pr_updated`：已有活跃评审群检测到 `headSha` 变化时，在新提交飞书/Lark 提醒及模型唤醒（如启用）、`lastHeadSha`/去重状态推进和对应审计写完后调度。`onNewCommit: false` 但配置了 `pr_updated` hook 时，仍跟踪新 head 并后台执行脚本，但**不发送飞书/Lark 消息**；游标正常推进，避免同一 head 反复执行。`ignoreCommitAuthors` 对两种模式都生效：命中后推进正常去重游标，但既不唤醒模型也不执行 `pr_updated`。若未配置该事件 hook，`onNewCommit: false` 保持旧版无操作行为，也不会增加提交者查询。
+- `pr_closed`：关闭/合并处理及群状态关闭归档后调度，独立于 `onPrClosed`；后者只控制是否往评审群发关闭消息。
+- 所有 dry-run 均不执行外部脚本。
+
+**硬隔离与有界后台执行：**调度是同步 fire-and-forget，主 `PerPrSerialQueue`、轮询、Webhook 接收、首审/模型通知和关闭链路都不等待脚本。独立 `PostHookRunner` 默认全局最多 **4** 个子进程、全局待执行队列上限 **64**；同一 `(prKey, hook)` 最多一个运行中任务和一个待执行任务，新待执行任务替换旧任务（latest-wins 合并）。被合并或队列满丢弃的任务记录 `post_hook_dropped`。非零退出、`ENOENT`、spawn 异常、stdin `EPIPE`、超大输出和超时都被隔离；超时先 `SIGTERM`，必要时兜底 `SIGKILL`。reload/stop 会取消未启动任务并终止/追踪活动子进程，执行器另提供 `drain()` / `shutdown()` 供优雅停服和测试使用。
+
+结果只写 `events.jsonl`：`post_hook_succeeded`（info）以及 `post_hook_failed` / `post_hook_timed_out` / `post_hook_dropped`（warn），含 `hookId`、`event`、耗时和退出信息。失败时 stdout/stderr 片段先经 `SecretRegistry.redactString` 脱敏，再分别截断至 **512 UTF-8 字节**（每个输出流实际采集上限 64 KiB）。脚本不会修改 `lastHeadSha`、`processedEvents`、ETag 或群记录，也不会把错误发送到评审群干扰模型。
+
+postHooks 是 **best-effort、有界、非持久化**机制：不自动重试，排队任务可能合并/丢弃，进程或服务崩溃不会恢复待执行队列。脚本必须幂等，建议使用 `prKey + event + headSha`（必要时再加 `chatId`）作为外部去重键。脚本非零退出只产生审计事件，不回滚已经完成的评审动作。
 
 ### 常用 CLI 命令
 

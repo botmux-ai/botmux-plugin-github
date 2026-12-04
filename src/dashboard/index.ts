@@ -5,6 +5,7 @@ import type {
   ChatMode,
   EventLogEntry,
   GitHubAuthMode,
+  PostHookEvent,
   PrGroupRecord,
   RateLimitState,
   RedactedPluginConfig,
@@ -1183,6 +1184,235 @@ export default function GitHubPluginDashboard(props: {
     const kickoffInList =
       !ruleDraft.kickoffBotAppId || kickoffCandidates.some(b => b.id === ruleDraft.kickoffBotAppId);
 
+    const updatePostHook = (
+      index: number,
+      patch: Partial<RuleDraft['postHooks'][number]>,
+    ) => {
+      const postHooks = [...ruleDraft.postHooks];
+      postHooks[index] = { ...postHooks[index]!, ...patch };
+      setRuleDraft({ ...ruleDraft, postHooks });
+    };
+    const togglePostHookEvent = (index: number, event: PostHookEvent, checked: boolean) => {
+      const current = ruleDraft.postHooks[index]?.events ?? [];
+      const events = checked ? [...new Set([...current, event])] : current.filter(e => e !== event);
+      updatePostHook(index, { events });
+    };
+    const renderPostHooks = () =>
+      h(
+        'div',
+        {
+          style: {
+            marginTop: '12px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            border: '1px solid rgba(128,128,128,0.2)',
+            background: 'rgba(128,128,128,0.03)',
+          },
+          'data-section': 'post-hooks',
+        },
+        h(
+          'div',
+          { style: { ...STYLES.between, marginBottom: '8px' } },
+          h(
+            'div',
+            null,
+            h('div', { style: { fontSize: '13px', fontWeight: 650 } }, 'PR 生命周期 postHooks'),
+            h(
+              'div',
+              { style: STYLES.hint },
+              '外部脚本通过 stdin JSON 接收上下文；独立后台执行，失败、超时或慢执行均不会阻塞评审。',
+            ),
+          ),
+          h(
+            'span',
+            { style: STYLES.badge(ruleDraft.postHooks.length > 0 ? 'info' : 'muted'), 'data-badge': 'post-hook-count' },
+            `${ruleDraft.postHooks.length} / 16`,
+          ),
+        ),
+        ...ruleDraft.postHooks.map((hook, index) =>
+          h(
+            'div',
+            {
+              key: index,
+              style: {
+                marginTop: '8px',
+                padding: '10px',
+                borderRadius: '7px',
+                border: '1px solid rgba(128,128,128,0.18)',
+              },
+              'data-section': 'post-hook',
+              'data-hook-index': String(index),
+            },
+            h(
+              'div',
+              { style: { ...STYLES.between, marginBottom: '8px' } },
+              h('strong', { style: { fontSize: '12.5px' } }, `Hook #${index + 1}`),
+              h(
+                'div',
+                { style: STYLES.row },
+                h(
+                  'label',
+                  { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px' } },
+                  h('input', {
+                    type: 'checkbox',
+                    'data-field': 'post-hook-enabled',
+                    'data-hook-index': String(index),
+                    checked: hook.enabled,
+                    onChange: (e: { target: { checked: boolean } }) =>
+                      updatePostHook(index, { enabled: e.target.checked }),
+                  }),
+                  '启用',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: STYLES.btn,
+                    'data-action': `remove-post-hook-${index}`,
+                    onClick: () =>
+                      setRuleDraft({
+                        ...ruleDraft,
+                        postHooks: ruleDraft.postHooks.filter((_item, i) => i !== index),
+                      }),
+                  },
+                  '删除',
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { style: STYLES.grid2 },
+              h(
+                'div',
+                null,
+                h('label', { style: STYLES.label }, '稳定 ID（可选，用于日志与排队归属）'),
+                h('input', {
+                  style: STYLES.input,
+                  'data-field': 'post-hook-id',
+                  'data-hook-index': String(index),
+                  value: hook.id,
+                  placeholder: `默认 postHooks[${index}]`,
+                  onChange: (e: { target: { value: string } }) =>
+                    updatePostHook(index, { id: e.target.value }),
+                }),
+              ),
+              h(
+                'div',
+                null,
+                h('label', { style: STYLES.label }, '可执行文件名或绝对路径（禁用 shell）'),
+                h('input', {
+                  style: STYLES.input,
+                  'data-field': 'post-hook-command',
+                  'data-hook-index': String(index),
+                  value: hook.command,
+                  placeholder: '例如 /opt/pr-hooks/notify',
+                  onChange: (e: { target: { value: string } }) =>
+                    updatePostHook(index, { command: e.target.value }),
+                }),
+              ),
+              h(
+                'div',
+                null,
+                h('label', { style: STYLES.label }, '超时（毫秒，留空默认 30000）'),
+                h('input', {
+                  style: STYLES.input,
+                  type: 'number',
+                  'data-field': 'post-hook-timeout',
+                  'data-hook-index': String(index),
+                  value: hook.timeoutMsText,
+                  placeholder: '30000',
+                  onChange: (e: { target: { value: string } }) =>
+                    updatePostHook(index, { timeoutMsText: e.target.value }),
+                }),
+              ),
+              h(
+                'div',
+                null,
+                h('label', { style: STYLES.label }, '工作目录（可选绝对路径）'),
+                h('input', {
+                  style: STYLES.input,
+                  'data-field': 'post-hook-cwd',
+                  'data-hook-index': String(index),
+                  value: hook.cwd,
+                  placeholder: '/var/lib/pr-hooks',
+                  onChange: (e: { target: { value: string } }) =>
+                    updatePostHook(index, { cwd: e.target.value }),
+                }),
+              ),
+            ),
+            h(
+              'div',
+              { style: { ...STYLES.row, marginTop: '8px', fontSize: '12px', gap: '12px' } },
+              ...([
+                ['group_created', '建群并激活后'],
+                ['pr_updated', '新提交处理后'],
+                ['pr_closed', '关闭/合并处理后'],
+              ] as Array<[PostHookEvent, string]>).map(([event, label]) =>
+                h(
+                  'label',
+                  { key: event, style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h('input', {
+                    type: 'checkbox',
+                    'data-field': 'post-hook-event',
+                    'data-hook-index': String(index),
+                    'data-event': event,
+                    checked: hook.events.includes(event),
+                    onChange: (e: { target: { checked: boolean } }) =>
+                      togglePostHookEvent(index, event, e.target.checked),
+                  }),
+                  label,
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { style: { marginTop: '8px' } },
+              h('label', { style: STYLES.label }, '静态参数（每行一个，或 JSON 字符串数组）'),
+              h('textarea', {
+                style: { ...STYLES.input, minHeight: '48px', fontFamily: 'monospace' },
+                'data-field': 'post-hook-args',
+                'data-hook-index': String(index),
+                value: hook.argsText,
+                placeholder: '--format\njson',
+                onChange: (e: { target: { value: string } }) =>
+                  updatePostHook(index, { argsText: e.target.value }),
+              }),
+              h(
+                'div',
+                { style: STYLES.hint },
+                'PR 标题、分支等不可信字段只会出现在 stdin JSON 中，绝不会拼接进命令或参数。',
+              ),
+            ),
+          ),
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            style: { ...STYLES.btn, marginTop: '8px' },
+            'data-action': 'add-post-hook',
+            disabled: ruleDraft.postHooks.length >= 16,
+            onClick: () =>
+              setRuleDraft({
+                ...ruleDraft,
+                postHooks: [
+                  ...ruleDraft.postHooks,
+                  {
+                    id: '',
+                    enabled: true,
+                    events: ['group_created'],
+                    command: '',
+                    argsText: '',
+                    timeoutMsText: '',
+                    cwd: '',
+                  },
+                ],
+              }),
+          },
+          '+ 添加 postHook',
+        ),
+      );
+
     return h(
       'div',
       { style: STYLES.subCard, 'data-section': 'rule-editor' },
@@ -2105,6 +2335,7 @@ export default function GitHubPluginDashboard(props: {
                       '已保存 PR 作者名单配置，勾选上方「按名单自动拉 PR 作者入群」后生效。',
                     )
                   : null,
+              renderPostHooks(),
               ruleDraft.onNewCommit
                 ? h(
                     'div',

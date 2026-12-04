@@ -654,6 +654,17 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
                 groupNameTemplate: '{{repoName}}#{{prNumber}} {{title}}',
                 setTopNotice: true,
                 postShareLinkToPr: true,
+                postHooks: [
+                  {
+                    id: 'dashboard-round-trip',
+                    enabled: false,
+                    events: ['group_created', 'pr_updated', 'pr_closed'],
+                    command: process.execPath,
+                    args: ['', ' leading ', '$(id); echo pwned'],
+                    timeoutMs: 12_345,
+                    cwd: '/tmp',
+                  },
+                ],
               },
             ],
           },
@@ -724,6 +735,21 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         savedLosslessRule.labelDenylist,
         ['wip,hold'],
         'Collapsed save must NOT split comma-containing labelDenylist',
+      );
+      assert.deepEqual(
+        savedLosslessRule.postHooks,
+        [
+          {
+            id: 'dashboard-round-trip',
+            enabled: false,
+            events: ['group_created', 'pr_updated', 'pr_closed'],
+            command: process.execPath,
+            args: ['', ' leading ', '$(id); echo pwned'],
+            timeoutMs: 12_345,
+            cwd: '/tmp',
+          },
+        ],
+        'Collapsed Dashboard save must preserve every postHooks field and static arg losslessly',
       );
 
       // Scenario 6 (P2-3): Saving one section preserves unsaved draft & secret inputs in the other section
