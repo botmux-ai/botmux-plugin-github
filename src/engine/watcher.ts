@@ -7,6 +7,7 @@ import type {
   OpenPrResult,
   PluginConfig,
   PullRequestInfo,
+  PostHookEvent,
   RateLimitState,
   RepoRule,
   ServiceMode,
@@ -44,6 +45,7 @@ import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../secur
 import { buildKickoffPrompt, renderSafeGroupName } from '../security/sanitize.ts';
 import { buildNewCommitMessage, buildPrClosedMessage, evaluateRepoRule } from './rules.ts';
 import { PerPrSerialQueue } from './queue.ts';
+import { PostHookRunner } from './post-hook-runner.ts';
 import { DeliveryDedupCache } from './webhook.ts';
 
 export interface GitHubWatcherOptions {
@@ -57,6 +59,7 @@ export interface GitHubWatcherOptions {
   authorInviteService?: AuthorInviteService;
   larkCliExec?: SubprocessExecFn;
   resolverExec?: SubprocessExecFn;
+  postHookRunner?: PostHookRunner;
   sleep?: (ms: number) => Promise<void>;
   allowInsecureLocalApiForTests?: boolean;
   maxPendingPerKey?: number;
@@ -152,6 +155,7 @@ export class GitHubWatcher {
   private githubClient: GitHubClient | null = null;
   private hostBridge: HostBridge | null = null;
   private readonly queue: PerPrSerialQueue;
+  private postHookRunner: PostHookRunner;
   readonly deliveryDedup: DeliveryDedupCache;
 
   private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -204,6 +208,9 @@ export class GitHubWatcher {
           .catch(() => {});
       },
     });
+    this.postHookRunner =
+      opts.postHookRunner ??
+      new PostHookRunner({ stateStore: this.stateStore, registry: this.registry });
   }
 
   getConfig(): PluginConfig {
@@ -230,6 +237,57 @@ export class GitHubWatcher {
 
   getQueueStats(): { active: number; queued: number; pending: number } {
     return this.queue.stats();
+  }
+
+  getPostHookRunner(): PostHookRunner {
+    return this.postHookRunner;
+  }
+
+  private hasEnabledPostHook(rule: RepoRule, event: PostHookEvent): boolean {
+    return Boolean(
+      rule.postHooks?.some(hook => hook.enabled !== false && hook.events.includes(event)),
+    );
+  }
+
+  /**
+   * HARD INVARIANT: never await this method or the runner from PerPrSerialQueue,
+   * polling, webhook admission, kickoff, follow-up notification, or close paths.
+   */
+  private schedulePostHooks(opts: {
+    rule: RepoRule;
+    event: PostHookEvent;
+    pr: PullRequestInfo;
+    chatId: string;
+    previousHeadSha?: string;
+    guard?: GenerationGuard;
+  }): void {
+    try {
+      if (opts.guard && !this.isGuardActive(opts.guard)) return;
+      this.postHookRunner.schedule(opts);
+    } catch (err) {
+      // Last-resort boundary around injected/custom runners and payload getters.
+      // Audit failures remain isolated and never surface into review execution.
+      const safeErr = formatSafeError(err, this.registry);
+      void this.stateStore
+        .appendEvent({
+          level: 'warn',
+          kind: 'post_hook_failed',
+          repo: opts.rule.repo,
+          prNumber: opts.pr.number,
+          chatId: opts.chatId,
+          message: `Failed to schedule postHooks for ${opts.event}: ${safeErr}`,
+          details: {
+            hookId: 'scheduler',
+            event: opts.event,
+            stage: 'schedule',
+            durationMs: 0,
+            exitCode: null,
+            signal: null,
+            error: safeErr,
+          },
+        })
+        .catch(() => {});
+    }
   }
 
   private bumpGeneration(): void {
@@ -332,6 +390,12 @@ export class GitHubWatcher {
   async start(): Promise<void> {
     this.started = true;
     this.queue.resetForRestart();
+    if (this.postHookRunner.isStopping()) {
+      this.postHookRunner = new PostHookRunner({
+        stateStore: this.stateStore,
+        registry: this.registry,
+      });
+    }
     this.bumpGeneration();
     registerConfigSecrets(this.config, this.registry);
 
@@ -425,6 +489,15 @@ export class GitHubWatcher {
       this.githubClient = candidateGithub;
       this.hostBridge = candidateBridge;
 
+      // Reconfiguration owns a fresh isolated executor. Pending old hooks are
+      // cancelled and every old active child is explicitly terminated/tracked.
+      const oldPostHookRunner = this.postHookRunner;
+      this.postHookRunner = new PostHookRunner({
+        stateStore: this.stateStore,
+        registry: this.registry,
+      });
+      await oldPostHookRunner.shutdown(1_000);
+
       if (this.started && nextEnabled.length > 0) {
         this.armPollTimers();
       }
@@ -457,7 +530,9 @@ export class GitHubWatcher {
     for (const r of this.getEnabledRules()) {
       this.bumpRepoEpoch(normalizeRepoKey(r.repo));
     }
+    const postHookShutdown = this.postHookRunner.shutdown(1_000);
     await this.queue.drain(drainTimeoutMs);
+    await postHookShutdown;
     if (this.githubClient) {
       await this.persistRateLimits();
     }
@@ -694,7 +769,13 @@ export class GitHubWatcher {
         return;
       }
 
-      if (rule.onNewCommit && existingGroup && existingGroup.status === 'active' && existingGroup.chatId) {
+      if (
+        (rule.onNewCommit || this.hasEnabledPostHook(rule, 'pr_updated')) &&
+        existingGroup &&
+        existingGroup.status === 'active' &&
+        existingGroup.chatId &&
+        existingGroup.lastHeadSha !== pr.headSha
+      ) {
         await this.handleNewCommit(rule, pr, existingGroup.lastHeadSha, false, guard);
       }
       await commitKnownCursor('open');
@@ -707,6 +788,16 @@ export class GitHubWatcher {
           await this.handlePrClosed(rule, pr, false, guard);
         } else if (existingGroup.status !== 'closed') {
           await this.markGroupClosedIdempotently(rule.repo, pr.number, pr.headSha, guard);
+          if (existingGroup.chatId) {
+            this.schedulePostHooks({
+              rule,
+              event: 'pr_closed',
+              pr,
+              chatId: existingGroup.chatId,
+              previousHeadSha: existingGroup.lastHeadSha,
+              guard,
+            });
+          }
         }
       }
       await commitKnownCursor('closed');
@@ -934,6 +1025,16 @@ export class GitHubWatcher {
 
     const finalGen = result.record.lifecycleGeneration ?? generation;
     await this.stateStore.markEventProcessed(rule.repo, pr.number, pr.headSha, eventKind, finalGen);
+    // Fire only after HostBridge has completed kickoff/readback/activation and
+    // the lifecycle dedup record is durable. Scheduling itself is synchronous.
+    this.schedulePostHooks({
+      rule,
+      event: 'group_created',
+      pr,
+      chatId: result.record.chatId!,
+      previousHeadSha: existingGroup?.lastHeadSha ?? '',
+      guard,
+    });
     return {
       repo: rule.repo,
       prNumber: pr.number,
@@ -983,7 +1084,8 @@ export class GitHubWatcher {
       return {
         repo: rule.repo,
         prNumber: pr.number,
-        action: 'notify_new_commit',
+        action: rule.onNewCommit ? 'notify_new_commit' : 'skip_filtered',
+        ...(rule.onNewCommit ? {} : { reason: 'on_new_commit_disabled' }),
         chatId: group.chatId,
       };
     }
@@ -1058,7 +1160,11 @@ export class GitHubWatcher {
       }
     }
 
-    if (rule.authorInvite?.enabled === true && rule.authorInvite.onNewCommit !== false) {
+    if (
+      rule.onNewCommit &&
+      rule.authorInvite?.enabled === true &&
+      rule.authorInvite.onNewCommit !== false
+    ) {
       try {
         await bridge.ensureAuthorInvitedForExistingGroup({
           rule,
@@ -1083,25 +1189,28 @@ export class GitHubWatcher {
       this.assertGenerationCurrent(guard);
     }
 
-    const kickoffBotAppId =
-      rule.mentionKickoffOnNewCommit === true && rule.kickoffBotAppId
-        ? rule.kickoffBotAppId
-        : undefined;
-    // Reserve headroom for `<at user_id="ou_..."></at> ` so XML metadata shrinks cleanly without exceeding MAX_IPC_TEXT_BYTES.
-    const reservedMentionBytes = kickoffBotAppId ? 180 : 0;
-    const content = buildNewCommitMessage(pr, previousHeadSha, {
-      template: rule.newCommitPromptTemplate,
-      maxUtf8Bytes: MAX_IPC_TEXT_BYTES - reservedMentionBytes,
-    });
-    const sendRes = await bridge.sendFollowUpUpdate({
-      creatorLarkAppId: group.creatorLarkAppId,
-      chatId: group.chatId,
-      dedupSeed: dedupKey,
-      content,
-      ...(kickoffBotAppId ? { kickoffBotAppId } : {}),
-      repo: rule.repo,
-      prNumber: pr.number,
-    });
+    let sendRes: { mentionedOpenId?: string; warning?: string } | undefined;
+    if (rule.onNewCommit) {
+      const kickoffBotAppId =
+        rule.mentionKickoffOnNewCommit === true && rule.kickoffBotAppId
+          ? rule.kickoffBotAppId
+          : undefined;
+      // Reserve headroom for `<at user_id="ou_..."></at> ` so XML metadata shrinks cleanly without exceeding MAX_IPC_TEXT_BYTES.
+      const reservedMentionBytes = kickoffBotAppId ? 180 : 0;
+      const content = buildNewCommitMessage(pr, previousHeadSha, {
+        template: rule.newCommitPromptTemplate,
+        maxUtf8Bytes: MAX_IPC_TEXT_BYTES - reservedMentionBytes,
+      });
+      sendRes = await bridge.sendFollowUpUpdate({
+        creatorLarkAppId: group.creatorLarkAppId,
+        chatId: group.chatId,
+        dedupSeed: dedupKey,
+        content,
+        ...(kickoffBotAppId ? { kickoffBotAppId } : {}),
+        repo: rule.repo,
+        prNumber: pr.number,
+      });
+    }
 
     await this.stateStore.update(s => {
       const g = s.prGroups[prKey];
@@ -1117,24 +1226,38 @@ export class GitHubWatcher {
       });
     });
 
-    await this.stateStore.appendEvent({
-      level: 'info',
-      kind: 'pr_new_commit_notified',
-      repo: rule.repo,
-      prNumber: pr.number,
+    if (sendRes) {
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'pr_new_commit_notified',
+        repo: rule.repo,
+        prNumber: pr.number,
+        chatId: group.chatId,
+        message: `Notified group ${group.chatId} of new head ${pr.headSha.slice(0, 12)}${sendRes.mentionedOpenId ? ' (mentioned kickoff bot)' : ''}`,
+        details: {
+          ...(sendRes.mentionedOpenId ? { mentionedOpenId: sendRes.mentionedOpenId } : {}),
+          ...(sendRes.warning ? { mentionWarning: sendRes.warning } : {}),
+          customTemplate: Boolean(rule.newCommitPromptTemplate),
+        },
+      });
+    }
+
+    // When onNewCommit is false but a pr_updated hook exists, the head cursor
+    // still advances and the hook runs without sending a Feishu/Lark wake-up.
+    this.schedulePostHooks({
+      rule,
+      event: 'pr_updated',
+      pr,
       chatId: group.chatId,
-      message: `Notified group ${group.chatId} of new head ${pr.headSha.slice(0, 12)}${sendRes.mentionedOpenId ? ' (mentioned kickoff bot)' : ''}`,
-      details: {
-        ...(sendRes.mentionedOpenId ? { mentionedOpenId: sendRes.mentionedOpenId } : {}),
-        ...(sendRes.warning ? { mentionWarning: sendRes.warning } : {}),
-        customTemplate: Boolean(rule.newCommitPromptTemplate),
-      },
+      previousHeadSha,
+      guard,
     });
 
     return {
       repo: rule.repo,
       prNumber: pr.number,
-      action: 'notify_new_commit',
+      action: sendRes ? 'notify_new_commit' : 'skip_filtered',
+      ...(sendRes ? {} : { reason: 'on_new_commit_disabled' }),
       chatId: group.chatId,
     };
   }
@@ -1182,6 +1305,14 @@ export class GitHubWatcher {
     if (Object.hasOwn(state.processedEvents, dedupKey)) {
       if (!dryRun) {
         await this.markGroupClosedIdempotently(rule.repo, pr.number, pr.headSha, guard);
+        this.schedulePostHooks({
+          rule,
+          event: 'pr_closed',
+          pr,
+          chatId: group.chatId,
+          previousHeadSha: group.lastHeadSha,
+          guard,
+        });
       }
       return {
         repo: rule.repo,
@@ -1233,6 +1364,15 @@ export class GitHubWatcher {
       prNumber: pr.number,
       chatId: group.chatId,
       message: `Notified group ${group.chatId} that PR was ${pr.merged ? 'merged' : 'closed'}`,
+    });
+
+    this.schedulePostHooks({
+      rule,
+      event: 'pr_closed',
+      pr,
+      chatId: group.chatId,
+      previousHeadSha: group.lastHeadSha,
+      guard,
     });
 
     return {
@@ -1563,9 +1703,10 @@ export class GitHubWatcher {
           continue;
         }
 
-        // Case 4: Optional onNewCommit on already-active PR group
+        // Case 4: New head on an active PR group. Model notification remains
+        // optional; pr_updated postHooks can independently track this head.
         if (
-          rule.onNewCommit &&
+          (rule.onNewCommit || this.hasEnabledPostHook(rule, 'pr_updated')) &&
           existingGroup?.status === 'active' &&
           existingGroup.lastHeadSha !== pr.headSha
         ) {
@@ -1605,6 +1746,16 @@ export class GitHubWatcher {
                   latestPr.headSha,
                   pollGuard,
                 );
+                if (group.chatId) {
+                  this.schedulePostHooks({
+                    rule,
+                    event: 'pr_closed',
+                    pr: latestPr,
+                    chatId: group.chatId,
+                    previousHeadSha: group.lastHeadSha,
+                    guard: pollGuard,
+                  });
+                }
               }
             }
           } catch (err) {
@@ -1915,6 +2066,13 @@ export class GitHubWatcher {
           s.repos[repoKey] = r;
         });
         this.githubClient?.clearEtagCache();
+        this.schedulePostHooks({
+          rule,
+          event: 'group_created',
+          pr,
+          chatId: orchestrated.record.chatId!,
+          previousHeadSha: existing?.lastHeadSha ?? '',
+        });
 
         return {
           ok: true,

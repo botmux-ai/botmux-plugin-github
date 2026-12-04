@@ -27,6 +27,10 @@ import {
   validateGitHubApiBaseUrl,
 } from '../security/net.ts';
 import { SecretRegistry, defaultSecretRegistry } from '../security/redact.ts';
+import {
+  clonePostHooksConfig,
+  validatePostHooksConfig,
+} from './post-hooks.ts';
 import { validateExistingGroupPrefixTemplate } from './prefix.ts';
 import {
   cloneAuthorInviteConfig,
@@ -319,6 +323,12 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
   }
   const authorInvite = authorInviteCheck.value;
 
+  const postHooksCheck = validatePostHooksConfig(raw.postHooks, `${prefix}.postHooks`);
+  if (!postHooksCheck.ok) {
+    throw new ConfigValidationError(`Repo "${repo}": ${postHooksCheck.error}`);
+  }
+  const postHooks = postHooksCheck.value;
+
   const newCommitTplField = assertOptionalStringField(
     raw.newCommitPromptTemplate,
     `${prefix}.newCommitPromptTemplate`,
@@ -408,6 +418,7 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     ...(mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitPromptTemplate ? { newCommitPromptTemplate } : {}),
     onPrClosed: assertOptionalBoolean(raw.onPrClosed, `${prefix}.onPrClosed`, false),
+    postHooks,
     ...(pollIntervalSec !== undefined ? { pollIntervalSec } : {}),
   };
 }
@@ -666,6 +677,7 @@ export function redactConfig(cfg: PluginConfig): RedactedPluginConfig {
       labelAllowlist: [...r.labelAllowlist],
       labelDenylist: [...r.labelDenylist],
       memberBotAppIds: [...r.memberBotAppIds],
+      postHooks: clonePostHooksConfig(r.postHooks),
       ...(r.authorInvite ? { authorInvite: cloneAuthorInviteConfig(r.authorInvite) } : {}),
     })),
   };

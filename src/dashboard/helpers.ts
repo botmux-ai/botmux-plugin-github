@@ -2,6 +2,8 @@ import type {
   AuthorInviteConfig,
   AuthorInviteInviterMode,
   ChatMode,
+  PostHookConfig,
+  PostHookEvent,
   PrAuthorInviteState,
   PrMetadataMode,
   RedactedPluginConfig,
@@ -14,6 +16,7 @@ import {
   DEFAULT_MAX_GROUP_CREATES_PER_HOUR,
   DEFAULT_PR_METADATA_MODE,
   DEFAULT_SERVICE_PORT,
+  MAX_POST_HOOKS_PER_REPO,
   MIN_POLL_INTERVAL_SEC,
 } from '../types.ts';
 import { validateExistingGroupPrefixTemplate } from '../config/prefix.ts';
@@ -56,6 +59,16 @@ export interface NormalizedBotOption {
   brand?: string;
   online?: boolean;
   apiOnly: boolean;
+}
+
+export interface PostHookDraft {
+  id: string;
+  enabled: boolean;
+  events: PostHookEvent[];
+  command: string;
+  argsText: string;
+  timeoutMsText: string;
+  cwd: string;
 }
 
 export interface RuleDraft {
@@ -102,6 +115,7 @@ export interface RuleDraft {
   mentionKickoffOnNewCommit: boolean;
   newCommitPromptTemplate: string;
   onPrClosed: boolean;
+  postHooks: PostHookDraft[];
   pollIntervalSecText: string;
 }
 
@@ -286,6 +300,7 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     mentionKickoffOnNewCommit: false,
     newCommitPromptTemplate: '',
     onPrClosed: false,
+    postHooks: [],
     pollIntervalSecText: '',
   };
 }
@@ -347,6 +362,15 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     mentionKickoffOnNewCommit: rule.mentionKickoffOnNewCommit === true,
     newCommitPromptTemplate: rule.newCommitPromptTemplate ?? '',
     onPrClosed: rule.onPrClosed,
+    postHooks: (rule.postHooks ?? []).map(hook => ({
+      id: hook.id ?? '',
+      enabled: hook.enabled !== false,
+      events: [...hook.events],
+      command: hook.command,
+      argsText: hook.args?.length === 0 ? '[]' : formatResolverArgsText(hook.args),
+      timeoutMsText: hook.timeoutMs !== undefined ? String(hook.timeoutMs) : '',
+      cwd: hook.cwd ?? '',
+    })),
     pollIntervalSecText: rule.pollIntervalSec !== undefined ? String(rule.pollIntervalSec) : '',
   };
 }
@@ -439,6 +463,24 @@ export function draftToRule(draft: RuleDraft): RepoRule {
       }
     : undefined;
 
+  const postHooks: PostHookConfig[] = draft.postHooks.map(hook => {
+    const parsedArgs =
+      hook.argsText.trim() === '[]'
+        ? { ok: true as const, value: [] as string[] }
+        : parseResolverArgsText(hook.argsText);
+    const args = parsedArgs.ok ? parsedArgs.value : undefined;
+    const timeoutText = hook.timeoutMsText.trim();
+    return {
+      ...(hook.id.trim() ? { id: hook.id.trim() } : {}),
+      enabled: hook.enabled,
+      events: [...new Set(hook.events)],
+      command: hook.command.trim(),
+      ...(args ? { args } : {}),
+      ...(timeoutText && /^\d+$/.test(timeoutText) ? { timeoutMs: Number(timeoutText) } : {}),
+      ...(hook.cwd.trim() ? { cwd: hook.cwd.trim() } : {}),
+    };
+  });
+
   return {
     id: draft.id || draft.repo.trim().toLowerCase(),
     repo: draft.repo.trim(),
@@ -470,6 +512,7 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     ...(draft.mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitTpl ? { newCommitPromptTemplate: newCommitTpl } : {}),
     onPrClosed: draft.onPrClosed,
+    postHooks,
     ...(parsedPoll !== undefined && Number.isInteger(parsedPoll)
       ? { pollIntervalSec: parsedPoll }
       : {}),
@@ -569,6 +612,7 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.mentionKickoffOnNewCommit === true) count++;
   if (draft.newCommitPromptTemplate.trim().length > 0) count++;
   if (draft.onPrClosed !== false) count++;
+  count += draft.postHooks.length;
   if (draft.pollIntervalSecText.trim().length > 0) count++;
   return count;
 }
@@ -713,6 +757,46 @@ export function validateRuleDraft(
 
   if (draft.authorInviteEnabled && !staticMapCheck.value && !docxId && !resolverCmd) {
     return '启用「按名单自动拉 PR 作者入群」后，请至少配置一种名单源（Docx 表格文档 ID、静态映射表或外部解析命令）';
+  }
+
+  if (draft.postHooks.length > MAX_POST_HOOKS_PER_REPO) {
+    return `每条仓库规则最多配置 ${MAX_POST_HOOKS_PER_REPO} 个 postHooks`;
+  }
+  for (let i = 0; i < draft.postHooks.length; i++) {
+    const hook = draft.postHooks[i]!;
+    const label = `Post hook #${i + 1}`;
+    const id = hook.id.trim();
+    if (id && (id.length > 128 || /[\x00-\x1f\x7f]/.test(id))) {
+      return `${label} ID 不能超过 128 字符或包含控制字符`;
+    }
+    if (
+      hook.events.length === 0 ||
+      hook.events.some(
+        event => event !== 'group_created' && event !== 'pr_updated' && event !== 'pr_closed',
+      )
+    ) {
+      return `${label} 至少选择一个有效生命周期事件`;
+    }
+    const commandCheck = validateExecutableRef(hook.command, `${label} 可执行文件`);
+    if (!commandCheck.ok) return commandCheck.error;
+    const argsCheck = parseResolverArgsText(hook.argsText);
+    if (!argsCheck.ok) {
+      return `${label}：${argsCheck.error.replaceAll('外部名单解析命令参数', '静态参数')}`;
+    }
+    const timeoutText = hook.timeoutMsText.trim();
+    if (
+      timeoutText &&
+      (!/^\d+$/.test(timeoutText) || Number(timeoutText) < 1_000 || Number(timeoutText) > 60_000)
+    ) {
+      return `${label} 超时必须为 1000–60000 之间的整数（毫秒）`;
+    }
+    const cwd = hook.cwd.trim();
+    if (
+      cwd &&
+      (!cwd.startsWith('/') || cwd.includes('\0') || cwd.split('/').some(segment => segment === '..'))
+    ) {
+      return `${label} 工作目录必须是无 NUL 和 .. 路径段的绝对路径`;
+    }
   }
 
   const pollText = draft.pollIntervalSecText.trim();
