@@ -75,6 +75,20 @@ async function waitFor(
   throw new Error(`Timed out after ${timeoutMs}ms`);
 }
 
+async function drainWithTimeout(runner: PostHookRunner, timeoutMs = 4_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      runner.drain(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('PostHookRunner drain did not converge')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function readCapture(path: string): Promise<Array<Record<string, unknown>>> {
   try {
     const text = await fsp.readFile(path, 'utf8');
@@ -202,7 +216,7 @@ describe('postHooks strict schema and v0.1.6 compatibility', () => {
 });
 
 describe('PostHookRunner process isolation and stdin contract', () => {
-  it('passes hostile PR text only through stdin JSON, removes BUN_BE_BUN, and never invokes a shell', async () => {
+  it('passes hostile PR text only through stdin JSON, strips host tokens and BUN_BE_BUN, and never invokes a shell', async () => {
     await withRunner({}, async ({ tmp, store, runner }) => {
       const capture = join(tmp, 'capture.jsonl');
       const markerTitle = join(tmp, 'title-injection-executed');
@@ -218,8 +232,18 @@ describe('PostHookRunner process isolation and stdin contract', () => {
           args: [fixturePath, '--capture-file', capture],
         }),
       ]);
-      const previousBun = process.env.BUN_BE_BUN;
-      process.env.BUN_BE_BUN = '1';
+      const sensitiveEnv: Record<string, string> = {
+        BUN_BE_BUN: '1',
+        BOTMUX_PLUGIN_SERVICE_TOKEN: 'service-token-test-only',
+        BOTMUX_SERVICE_AUTH: 'service-auth-test-only',
+        BOTMUX_PLUGIN_WEBHOOK_TOKEN: 'webhook-token-test-only',
+        BOTMUX_PLUGIN_CARD_ACTION_TOKEN: 'card-action-token-test-only',
+      };
+      const previousEnv = new Map<string, string | undefined>();
+      for (const [key, value] of Object.entries(sensitiveEnv)) {
+        previousEnv.set(key, process.env[key]);
+        process.env[key] = value;
+      }
       try {
         runner.schedule({
           rule,
@@ -230,8 +254,11 @@ describe('PostHookRunner process isolation and stdin contract', () => {
         });
         await runner.drain();
       } finally {
-        if (previousBun === undefined) delete process.env.BUN_BE_BUN;
-        else process.env.BUN_BE_BUN = previousBun;
+        for (const [key] of Object.entries(sensitiveEnv)) {
+          const previous = previousEnv.get(key);
+          if (previous === undefined) delete process.env[key];
+          else process.env[key] = previous;
+        }
       }
 
       const records = await readCapture(capture);
@@ -239,6 +266,10 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       const start = records[0]!;
       assert.equal(start.type, 'start');
       assert.equal(start.bunBeBun, null);
+      assert.equal(start.serviceToken, null);
+      assert.equal(start.serviceAuth, null);
+      assert.equal(start.webhookToken, null);
+      assert.equal(start.cardActionToken, null);
       const payload = start.payload as Record<string, unknown>;
       assert.equal(payload.schemaVersion, 1);
       assert.equal(payload.provider, 'github');
@@ -363,6 +394,57 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       const pid = Number((await fsp.readFile(pidFile, 'utf8')).trim());
       assert.equal(processExists(pid), false);
       assert.equal(runner.stats().childProcesses, 0);
+    });
+  });
+
+  it('kills a pipe-inheriting grandchild on timeout and converges exit, close, audit, and drain', async () => {
+    await withRunner({}, async ({ tmp, store, runner }) => {
+      const capture = join(tmp, 'tree-timeout.jsonl');
+      const pidFile = join(tmp, 'tree-parent.pid');
+      const grandchildPidFile = join(tmp, 'tree-grandchild.pid');
+      const rule = makeRule([
+        validHook({
+          id: 'tree-timeout',
+          events: ['pr_updated'],
+          timeoutMs: 1_000,
+          args: [
+            fixturePath,
+            '--capture-file',
+            capture,
+            '--pid-file',
+            pidFile,
+            '--spawn-grandchild',
+            '--grandchild-pid-file',
+            grandchildPidFile,
+            '--delay-ms',
+            '10000',
+          ],
+        }),
+      ]);
+      runner.schedule({ rule, event: 'pr_updated', pr: makePr(), chatId: 'oc_hooks_tree' });
+      await waitFor(async () => {
+        try {
+          await fsp.access(pidFile);
+          await fsp.access(grandchildPidFile);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      await drainWithTimeout(runner);
+
+      const parentPid = Number((await fsp.readFile(pidFile, 'utf8')).trim());
+      const grandchildPid = Number((await fsp.readFile(grandchildPidFile, 'utf8')).trim());
+      await waitFor(() => !processExists(parentPid) && !processExists(grandchildPid));
+      assert.equal(runner.stats().active, 0);
+      assert.equal(runner.stats().childProcesses, 0);
+      const timedOut = (await store.readRecentEvents(10)).find(
+        event =>
+          event.kind === 'post_hook_timed_out' && event.details?.hookId === 'tree-timeout',
+      );
+      assert.equal(timedOut?.level, 'warn');
+      assert.ok(Number(timedOut?.details?.durationMs) >= 1_000);
+      assert.equal((await readCapture(capture)).filter(record => record.type === 'end').length, 0);
     });
   });
 

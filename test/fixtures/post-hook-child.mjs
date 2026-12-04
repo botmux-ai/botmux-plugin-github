@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 const option = (name, fallback = undefined) => {
@@ -22,6 +23,10 @@ const record = (type) => {
       payload,
       rawStdin,
       bunBeBun: process.env.BUN_BE_BUN ?? null,
+      serviceToken: process.env.BOTMUX_PLUGIN_SERVICE_TOKEN ?? null,
+      serviceAuth: process.env.BOTMUX_SERVICE_AUTH ?? null,
+      webhookToken: process.env.BOTMUX_PLUGIN_WEBHOOK_TOKEN ?? null,
+      cardActionToken: process.env.BOTMUX_PLUGIN_CARD_ACTION_TOKEN ?? null,
     })}\n`,
     { mode: 0o600 },
   );
@@ -31,6 +36,15 @@ record('start');
 const pidFile = option('--pid-file');
 if (pidFile) fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 if (argv.includes('--ignore-sigterm')) process.on('SIGTERM', () => {});
+if (argv.includes('--spawn-grandchild')) {
+  const grandchildPidFile = option('--grandchild-pid-file');
+  const source = `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid), { mode: 0o600 }); setInterval(() => {}, 1000);`;
+  const grandchild = spawn(process.execPath, ['-e', source], {
+    detached: false,
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  grandchild.on('error', () => {});
+}
 const gateFile = option('--gate-file');
 if (gateFile) {
   while (!fs.existsSync(gateFile)) {

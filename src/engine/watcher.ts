@@ -261,8 +261,33 @@ export class GitHubWatcher {
     previousHeadSha?: string;
     guard?: GenerationGuard;
   }): void {
-    if (opts.guard && !this.isGuardActive(opts.guard)) return;
-    this.postHookRunner.schedule(opts);
+    try {
+      if (opts.guard && !this.isGuardActive(opts.guard)) return;
+      this.postHookRunner.schedule(opts);
+    } catch (err) {
+      // Last-resort boundary around injected/custom runners and payload getters.
+      // Audit failures remain isolated and never surface into review execution.
+      const safeErr = formatSafeError(err, this.registry);
+      void this.stateStore
+        .appendEvent({
+          level: 'warn',
+          kind: 'post_hook_failed',
+          repo: opts.rule.repo,
+          prNumber: opts.pr.number,
+          chatId: opts.chatId,
+          message: `Failed to schedule postHooks for ${opts.event}: ${safeErr}`,
+          details: {
+            hookId: 'scheduler',
+            event: opts.event,
+            stage: 'schedule',
+            durationMs: 0,
+            exitCode: null,
+            signal: null,
+            error: safeErr,
+          },
+        })
+        .catch(() => {});
+    }
   }
 
   private bumpGeneration(): void {

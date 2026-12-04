@@ -210,6 +210,42 @@ async function createInProcessWatcher(
   });
 }
 
+const CLI_POST_HOOK_DRAIN_TIMEOUT_MS = 2_000;
+
+/** Runs a one-shot live fallback and always converges its isolated postHook runner. */
+async function runWithInProcessWatcher<T>(opts: {
+  pluginHome: string;
+  config: PluginConfig;
+  registry: SecretRegistry;
+  dryRun: boolean;
+  action: (watcher: GitHubWatcher) => Promise<T>;
+}): Promise<T> {
+  const watcher = await createInProcessWatcher(opts.pluginHome, opts.config, opts.registry);
+  try {
+    return await opts.action(watcher);
+  } finally {
+    try {
+      if (!opts.dryRun) {
+        const runner = watcher.getPostHookRunner();
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            runner.drain(),
+            new Promise<void>(resolvePromise => {
+              drainTimer = setTimeout(resolvePromise, CLI_POST_HOOK_DRAIN_TIMEOUT_MS);
+            }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+        }
+        await runner.shutdown(500).catch(() => {});
+      }
+    } finally {
+      await watcher.stop(500).catch(() => {});
+    }
+  }
+}
+
 function formatStatusText(data: {
   online: boolean;
   mode: string;
@@ -388,8 +424,13 @@ const commands = {
         });
 
         if (live.kind === 'unreachable') {
-          const watcher = await createInProcessWatcher(pluginHome, config, registry);
-          result = await watcher.sync({ repo, dryRun });
+          result = await runWithInProcessWatcher({
+            pluginHome,
+            config,
+            registry,
+            dryRun,
+            action: watcher => watcher.sync({ repo, dryRun }),
+          });
         } else if (live.kind === 'ok' && live.json && typeof live.json === 'object') {
           result = live.json as SyncResult;
         } else {
@@ -486,11 +527,17 @@ const commands = {
         });
 
         if (live.kind === 'unreachable') {
-          const watcher = await createInProcessWatcher(pluginHome, config, registry);
-          result = await watcher.openPr({
-            repo: parsed.repo,
-            prNumber: parsed.prNumber,
+          result = await runWithInProcessWatcher({
+            pluginHome,
+            config,
+            registry,
             dryRun,
+            action: watcher =>
+              watcher.openPr({
+                repo: parsed.repo,
+                prNumber: parsed.prNumber,
+                dryRun,
+              }),
           });
         } else if (
           (live.kind === 'ok' || live.kind === 'http_error') &&
@@ -689,12 +736,18 @@ const commands = {
         });
 
         if (live.kind === 'unreachable') {
-          const watcher = await createInProcessWatcher(pluginHome, config, registry);
-          result = await watcher.adoptGroup({
-            repo: parsed.repo,
-            prNumber: parsed.prNumber,
-            chatId,
+          result = await runWithInProcessWatcher({
+            pluginHome,
+            config,
+            registry,
             dryRun,
+            action: watcher =>
+              watcher.adoptGroup({
+                repo: parsed.repo,
+                prNumber: parsed.prNumber,
+                chatId,
+                dryRun,
+              }),
           });
         } else if (
           (live.kind === 'ok' || live.kind === 'http_error') &&
@@ -791,8 +844,13 @@ const commands = {
         });
 
         if (live.kind === 'unreachable') {
-          const watcher = await createInProcessWatcher(pluginHome, config, registry);
-          result = await watcher.adoptGroups({ ...(repo ? { repo } : {}), dryRun });
+          result = await runWithInProcessWatcher({
+            pluginHome,
+            config,
+            registry,
+            dryRun,
+            action: watcher => watcher.adoptGroups({ ...(repo ? { repo } : {}), dryRun }),
+          });
         } else if (
           (live.kind === 'ok' || live.kind === 'http_error') &&
           live.json &&

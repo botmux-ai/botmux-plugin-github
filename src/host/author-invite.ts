@@ -190,9 +190,14 @@ function parseJsonFromStdout(stdout: string): unknown | undefined {
   }
 }
 
+const HOST_SENSITIVE_ENV_RE = /^BOTMUX_[A-Z0-9_]*(?:TOKEN|SECRET|AUTH|PASSWORD|CREDENTIAL|PRIVATE_KEY)$/;
+
 export function makeSanitizedChildEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.BUN_BE_BUN;
+  for (const key of Object.keys(env)) {
+    if (HOST_SENSITIVE_ENV_RE.test(key)) delete env[key];
+  }
   return env;
 }
 

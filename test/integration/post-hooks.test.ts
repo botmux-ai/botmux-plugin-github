@@ -11,6 +11,7 @@ import {
   computeRuleFilterHash,
   createDefaultConfig,
 } from '../../src/config/schema.ts';
+import { savePluginConfig } from '../../src/config/store.ts';
 import { GitHubWatcher } from '../../src/engine/watcher.ts';
 import { PostHookRunner } from '../../src/engine/post-hook-runner.ts';
 import { StateStore, makePrKey } from '../../src/state/store.ts';
@@ -487,6 +488,41 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
     }
   });
 
+  it('contains and audits an unexpected scheduler exception without disturbing model notification', async () => {
+    const harness = await createHarness({
+      seedActiveGroup: true,
+      onNewCommit: true,
+      postHooks: [
+        {
+          id: 'scheduler-fault',
+          events: ['pr_updated'],
+          command: process.execPath,
+          args: [fixturePath],
+        },
+      ],
+    });
+    try {
+      const runner = harness.watcher.getPostHookRunner();
+      runner.schedule = () => {
+        throw new Error('injected schedule fault');
+      };
+      const result = await harness.watcher.sync();
+      assert.equal(result.ok, true);
+      assert.equal(harness.postedMessages.length, 1);
+      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+      await waitFor(async () =>
+        (await harness.stateStore.readRecentEvents(20)).some(
+          event =>
+            event.kind === 'post_hook_failed' &&
+            event.details?.stage === 'schedule' &&
+            event.details?.hookId === 'scheduler',
+        ),
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
   it('supports pr_updated with onNewCommit:false, advances cursors without messages, and skips ignored authors', async () => {
     const harness = await createHarness({
       seedActiveGroup: true,
@@ -667,6 +703,67 @@ describe('Settings API postHooks round-trip', () => {
       assert.deepEqual((stored as { repos: Array<{ postHooks: unknown }> }).repos[0]?.postHooks, postHooks);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('One-shot CLI postHook lifecycle', () => {
+  it('drains and shuts down the in-process live fallback, while dry-run stays side-effect free', async () => {
+    const harness = await createHarness({
+      seedActiveGroup: true,
+      onNewCommit: false,
+      postHooks: [],
+    });
+    const capture = join(harness.tmp, 'one-shot-cli.jsonl');
+    const previousAllow = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+    try {
+      process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = '1';
+      const config = harness.makeConfig({
+        postHooks: [
+          {
+            id: 'one-shot-cli',
+            events: ['pr_updated'],
+            command: process.execPath,
+            args: [fixturePath, '--capture-file', capture, '--delay-ms', '400'],
+          },
+        ],
+      });
+      await savePluginConfig(harness.pluginHome, config, {
+        allowInsecureLocalApiForTests: true,
+      });
+      const cliModule = await import(
+        pathToFileURL(resolve(import.meta.dirname, '..', '..', 'dist', 'cli', 'index.js')).href
+      );
+      const api = { config: { path: join(harness.pluginHome, 'config.json') } };
+      const startedAt = Date.now();
+      const code = await cliModule.default['github:sync'].run(
+        { args: ['--json'], api },
+        api,
+      );
+      assert.equal(code, 0);
+      assert.ok(Date.now() - startedAt >= 300, 'CLI must give the accepted hook a chance to drain');
+      const records = await readCapture(capture);
+      assert.deepEqual(records.map(record => record.type), ['start', 'end']);
+      const pid = Number(records[0]?.pid);
+      assert.equal(processExists(pid), false);
+      assert.ok(
+        (await harness.stateStore.readRecentEvents(20)).some(
+          event =>
+            event.kind === 'post_hook_succeeded' && event.details?.hookId === 'one-shot-cli',
+        ),
+      );
+
+      harness.setCurrentPr(makeRawPr('c'.repeat(40)));
+      const dryCode = await cliModule.default['github:sync'].run(
+        { args: ['--dry-run', '--json'], api },
+        api,
+      );
+      assert.equal(dryCode, 0);
+      assert.equal((await readCapture(capture)).length, 2, 'Dry-run must not execute another hook');
+    } finally {
+      if (previousAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+      else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = previousAllow;
+      await harness.close();
     }
   });
 });

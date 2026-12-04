@@ -192,7 +192,7 @@ Each rule accepts at most **16** hooks. Every hook supports:
 - `timeoutMs` (optional integer, **1000–60000**, default **30000**).
 - `cwd` (optional): An absolute working directory without NUL bytes or `..` path segments.
 
-All processes use `shell: false`. The child inherits the same sanitized environment style as `author-invite.ts`, with `BUN_BE_BUN` removed; plugin credentials are not added to the child environment. Untrusted PR titles, branches, authors, URLs, and other context are passed **only as UTF-8 JSON on stdin**, never as shell text. The versioned payload is provider-neutral so another provider plugin can reuse the same script:
+All processes use `shell: false`. The child inherits the normal environment after removing `BUN_BE_BUN` and host-sensitive `BOTMUX_*` variables whose names end in `TOKEN`, `SECRET`, `AUTH`, `PASSWORD`, `CREDENTIAL`, or `PRIVATE_KEY` (including service, card-action, and webhook tokens); `PATH`, `HOME`, proxy settings, and other non-sensitive environment remain available. Plugin credentials are never added to the child environment. Untrusted PR titles, branches, authors, URLs, and other context are passed **only as UTF-8 JSON on stdin**, never as shell text. The versioned payload is provider-neutral so another provider plugin can reuse the same script:
 
 ```json
 {
@@ -224,9 +224,9 @@ All processes use `shell: false`. The child inherits the same sanitized environm
 - `group_created`: Scheduled only after review-group setup, kickoff/readback where configured, activation, and lifecycle dedup persistence have succeeded. Covers `opened`, `ready_for_review`, and `manual_open` creation/resume paths. Reopening an already-complete group or adopting an existing group is not a new `group_created` event.
 - `pr_updated`: For an active tracked group with a changed `headSha`, scheduled after the new-commit Feishu/Lark follow-up and model wake-up (when enabled), after `lastHeadSha`/dedup state advances, and after the audit write. With `onNewCommit: false`, configuring a `pr_updated` hook still tracks new heads and runs the hook, but sends **no** Feishu/Lark message; the cursor still advances so the same head is not repeatedly executed. `ignoreCommitAuthors` applies to both modes: an ignored head advances the normal dedup cursor but triggers neither a model notification nor `pr_updated`. Without a `pr_updated` hook, `onNewCommit: false` preserves the legacy no-op behavior and performs no extra commit-author lookup.
 - `pr_closed`: Scheduled after close/merge handling and persisted group closure, independently of `onPrClosed`; that option controls only the review-group message.
-- Dry-run operations never execute external scripts.
+- Dry-run operations never execute external scripts. One-shot CLI live-fallback actions give accepted hooks a bounded drain window and then shut down the runner, so they do not leave child processes or event-loop handles behind.
 
-**Hard isolation and bounded execution:** scheduling is synchronous fire-and-forget and is never awaited by `PerPrSerialQueue`, polling, webhook admission, kickoff/model notification, or close processing. `PostHookRunner` has its own global process limit (default **4**) and bounded pending queue (default **64**). Each `(prKey, hook)` has at most one running and one pending task; a newer pending task replaces the older one (latest-wins coalescing). Superseded or queue-full work records `post_hook_dropped`. Non-zero exits, `ENOENT`, spawn errors, stdin `EPIPE`, excessive output, and timeouts are contained. Timeout uses `SIGTERM`, then `SIGKILL` if needed. Reload/stop cancels pending work and terminates/tracks active children; `drain()` and `shutdown()` are available for graceful lifecycle handling and tests.
+**Hard isolation and bounded execution:** scheduling is synchronous fire-and-forget and is never awaited by `PerPrSerialQueue`, polling, webhook admission, kickoff/model notification, or close processing. `PostHookRunner` has its own global process limit (default **4**) and bounded pending queue (default **64**). Each `(prKey, hook)` has at most one running and one pending task; a newer pending task replaces the older one (latest-wins coalescing). Superseded or queue-full work records `post_hook_dropped`. Non-zero exits, `ENOENT`, spawn errors, stdin `EPIPE`, excessive output, and timeouts are contained. Timeout uses a detached process group on POSIX and `taskkill /T /F` on Windows, with `SIGTERM` followed by `SIGKILL` where applicable. If a direct child exits but inherited pipes prevent `close`, a bounded fallback destroys the stdio streams and settles from the `exit` result, releasing the runner slot and preserving the audit event. Reload/stop cancels pending work and terminates/tracks active process trees; `drain()` and `shutdown()` are available for graceful lifecycle handling and tests.
 
 Outcomes are written only to `events.jsonl` as `post_hook_succeeded` (info) or `post_hook_failed` / `post_hook_timed_out` / `post_hook_dropped` (warn), with `hookId`, `event`, and timing/exit details. Failure stdout/stderr fragments are redacted through `SecretRegistry.redactString` and limited to **512 UTF-8 bytes each** (captured output itself is bounded at 64 KiB per stream). Hooks never mutate `lastHeadSha`, `processedEvents`, ETags, or group records, and never send error messages into the review chat.
 
@@ -378,7 +378,7 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
 - `timeoutMs`：可选整数，范围 **1000–60000**，默认 **30000**。
 - `cwd`：可选绝对工作目录，禁止 NUL 和 `..` 路径段。
 
-子进程始终 `shell: false`，环境继承方式与 `author-invite.ts` 一致并删除 `BUN_BE_BUN`，不会向子进程额外注入插件密钥。PR 标题、分支、作者、URL 等不可信上下文**只通过 stdin UTF-8 JSON 传递**，绝不作为 shell 文本解析。统一契约如下，`schemaVersion` 与 `provider` 便于未来其他代码托管平台插件复用同一脚本：
+子进程始终 `shell: false`。继承环境时会删除 `BUN_BE_BUN`，并剥离名称以 `TOKEN`、`SECRET`、`AUTH`、`PASSWORD`、`CREDENTIAL` 或 `PRIVATE_KEY` 结尾的宿主敏感 `BOTMUX_*` 变量（包括服务、卡片动作和 Webhook 令牌）；`PATH`、`HOME`、代理设置及其他非敏感环境仍可使用，且绝不额外注入插件密钥。PR 标题、分支、作者、URL 等不可信上下文**只通过 stdin UTF-8 JSON 传递**，绝不作为 shell 文本解析。统一契约如下，`schemaVersion` 与 `provider` 便于未来其他代码托管平台插件复用同一脚本：
 
 ```json
 {
@@ -410,9 +410,9 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
 - `group_created`：仅在评审群设置、已配置的 kickoff/读回、激活和生命周期去重落盘全部成功后调度，覆盖 `opened`、`ready_for_review`、`manual_open` 建群/补全流程；重开一个已完成群或接管已有群不算新建群事件。
 - `pr_updated`：已有活跃评审群检测到 `headSha` 变化时，在新提交飞书/Lark 提醒及模型唤醒（如启用）、`lastHeadSha`/去重状态推进和对应审计写完后调度。`onNewCommit: false` 但配置了 `pr_updated` hook 时，仍跟踪新 head 并后台执行脚本，但**不发送飞书/Lark 消息**；游标正常推进，避免同一 head 反复执行。`ignoreCommitAuthors` 对两种模式都生效：命中后推进正常去重游标，但既不唤醒模型也不执行 `pr_updated`。若未配置该事件 hook，`onNewCommit: false` 保持旧版无操作行为，也不会增加提交者查询。
 - `pr_closed`：关闭/合并处理及群状态关闭归档后调度，独立于 `onPrClosed`；后者只控制是否往评审群发关闭消息。
-- 所有 dry-run 均不执行外部脚本。
+- 所有 dry-run 均不执行外部脚本。一次性 CLI live 回退动作会给已接受的 hook 一个有界 drain 窗口，随后关闭 runner，不遗留子进程或事件循环句柄。
 
-**硬隔离与有界后台执行：**调度是同步 fire-and-forget，主 `PerPrSerialQueue`、轮询、Webhook 接收、首审/模型通知和关闭链路都不等待脚本。独立 `PostHookRunner` 默认全局最多 **4** 个子进程、全局待执行队列上限 **64**；同一 `(prKey, hook)` 最多一个运行中任务和一个待执行任务，新待执行任务替换旧任务（latest-wins 合并）。被合并或队列满丢弃的任务记录 `post_hook_dropped`。非零退出、`ENOENT`、spawn 异常、stdin `EPIPE`、超大输出和超时都被隔离；超时先 `SIGTERM`，必要时兜底 `SIGKILL`。reload/stop 会取消未启动任务并终止/追踪活动子进程，执行器另提供 `drain()` / `shutdown()` 供优雅停服和测试使用。
+**硬隔离与有界后台执行：**调度是同步 fire-and-forget，主 `PerPrSerialQueue`、轮询、Webhook 接收、首审/模型通知和关闭链路都不等待脚本。独立 `PostHookRunner` 默认全局最多 **4** 个子进程、全局待执行队列上限 **64**；同一 `(prKey, hook)` 最多一个运行中任务和一个待执行任务，新待执行任务替换旧任务（latest-wins 合并）。被合并或队列满丢弃的任务记录 `post_hook_dropped`。非零退出、`ENOENT`、spawn 异常、stdin `EPIPE`、超大输出和超时都被隔离；超时在 POSIX 下通过独立进程组、Windows 下通过 `taskkill /T /F` 清理进程树，并按平台执行 `SIGTERM` 后兜底 `SIGKILL`。若直接子进程已 `exit`、但继承管道导致 `close` 不到达，有界兜底会销毁 stdio 流并按 exit 结果收敛，确保执行槽释放且审计事件落盘。reload/stop 会取消未启动任务并终止/追踪活动进程树，执行器另提供 `drain()` / `shutdown()` 供优雅停服和测试使用。
 
 结果只写 `events.jsonl`：`post_hook_succeeded`（info）以及 `post_hook_failed` / `post_hook_timed_out` / `post_hook_dropped`（warn），含 `hookId`、`event`、耗时和退出信息。失败时 stdout/stderr 片段先经 `SecretRegistry.redactString` 脱敏，再分别截断至 **512 UTF-8 字节**（每个输出流实际采集上限 64 KiB）。脚本不会修改 `lastHeadSha`、`processedEvents`、ETag 或群记录，也不会把错误发送到评审群干扰模型。
 

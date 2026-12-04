@@ -15,6 +15,7 @@ import { StateStore, makePrKey } from '../state/store.ts';
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const MAX_LOG_OUTPUT_BYTES = 512;
 const SIGKILL_GRACE_MS = 250;
+const EXIT_CLOSE_FALLBACK_MS = 300;
 
 export interface PostHookStdinPayload {
   schemaVersion: 1;
@@ -93,16 +94,41 @@ function capturedText(target: CapturedOutput): string {
   return Buffer.concat(target.chunks, target.length).toString('utf8');
 }
 
-function isChildRunning(child: ChildProcess): boolean {
-  return child.exitCode === null && child.signalCode === null;
-}
+function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  // detached:true makes the child the process-group leader on POSIX. Never
+  // negate the host PID; only a positive, distinct child PID is acceptable.
+  if (!pid || pid <= 0 || pid === process.pid) return;
 
-function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (!isChildRunning(child)) return;
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        shell: false,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.once('error', () => {});
+      killer.unref();
+    } catch {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Process-tree cleanup is best-effort and never reaches the watcher.
+      }
+    }
+    return;
+  }
+
   try {
-    child.kill(signal);
+    // The negative child PID addresses only the detached child's process group,
+    // including grandchildren that inherited its stdout/stderr pipes.
+    process.kill(-pid, signal);
   } catch {
-    // ESRCH and platform-specific kill failures are isolated from the watcher.
+    try {
+      child.kill(signal);
+    } catch {
+      // ESRCH and platform-specific kill failures are isolated from the watcher.
+    }
   }
 }
 
@@ -383,6 +409,8 @@ export class PostHookRunner {
       try {
         child = spawn(task.config.command, task.config.args ?? [], {
           shell: false,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
           cwd: task.config.cwd,
           env: makeSanitizedChildEnv(),
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -408,12 +436,14 @@ export class PostHookRunner {
       this.children.add(child);
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       let killHandle: ReturnType<typeof setTimeout> | undefined;
+      let exitCloseHandle: ReturnType<typeof setTimeout> | undefined;
 
       const finish = (exitCode: number | null, signal: string | null): void => {
         if (settled) return;
         settled = true;
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (killHandle) clearTimeout(killHandle);
+        if (exitCloseHandle) clearTimeout(exitCloseHandle);
         this.children.delete(child);
         resolvePromise({
           exitCode,
@@ -431,8 +461,22 @@ export class PostHookRunner {
         const code = (err as NodeJS.ErrnoException).code;
         if (typeof code === 'string') spawnErrorCode = code;
         // Failed spawns (notably ENOENT) have no pid and may not emit close on
-        // every supported runtime. Successful spawns wait for close instead.
+        // every supported runtime. Successful spawns wait for exit/close instead.
         if (!child.pid) finish(null, null);
+      });
+      child.once('exit', (code, signal) => {
+        // Node emits close only after every inherited stdio pipe reaches EOF. A
+        // long-lived grandchild can therefore hold close forever after the direct
+        // child exited. Bound that window, detach the streams, and settle from the
+        // authoritative exit result so the runner slot and audit cannot leak.
+        exitCloseHandle = setTimeout(() => {
+          if (settled) return;
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code, signal);
+        }, EXIT_CLOSE_FALLBACK_MS);
+        exitCloseHandle.unref?.();
       });
       child.once('close', (code, signal) => finish(code, signal));
 
@@ -448,11 +492,13 @@ export class PostHookRunner {
       }
 
       timeoutHandle = setTimeout(() => {
-        if (settled || !isChildRunning(child)) return;
+        if (settled) return;
+        // The direct child may already have emitted exit while a grandchild still
+        // holds the pipes. The detached process group remains addressable by pid.
         timedOut = true;
-        signalChild(child, 'SIGTERM');
+        killProcessTree(child, 'SIGTERM');
         killHandle = setTimeout(() => {
-          if (!settled) signalChild(child, 'SIGKILL');
+          if (!settled) killProcessTree(child, 'SIGKILL');
         }, SIGKILL_GRACE_MS);
         killHandle.unref?.();
       }, task.config.timeoutMs ?? DEFAULT_POST_HOOK_TIMEOUT_MS);
@@ -534,8 +580,10 @@ export class PostHookRunner {
       this.ready.length = 0;
       for (const task of pending) this.recordDropped(task, 'shutdown');
       for (const child of this.children) {
-        signalChild(child, 'SIGTERM');
-        const killTimer = setTimeout(() => signalChild(child, 'SIGKILL'), SIGKILL_GRACE_MS);
+        killProcessTree(child, 'SIGTERM');
+        const killTimer = setTimeout(() => {
+          if (this.children.has(child)) killProcessTree(child, 'SIGKILL');
+        }, SIGKILL_GRACE_MS);
         killTimer.unref?.();
       }
       this.notifyIdleIfNeeded();
@@ -552,7 +600,7 @@ export class PostHookRunner {
         resolvePromise();
       };
       const timer = setTimeout(() => {
-        for (const child of this.children) signalChild(child, 'SIGKILL');
+        for (const child of this.children) killProcessTree(child, 'SIGKILL');
         finish();
       }, Math.max(0, timeoutMs));
       timer.unref?.();
