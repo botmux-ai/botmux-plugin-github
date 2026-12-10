@@ -76,6 +76,7 @@ export interface StartServiceOptions {
   maxInFlightDeliveries?: number;
   allowInsecureLocalApiForTests?: boolean;
   configPollIntervalMs?: number;
+  dismissRetryBaseMs?: number;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -144,6 +145,7 @@ export async function startGitHubService(
     maxGlobalPending: opts.maxGlobalPending,
     maxInFlightDeliveries: opts.maxInFlightDeliveries,
     allowInsecureLocalApiForTests: allowInsecure,
+    dismissRetryBaseMs: opts.dismissRetryBaseMs,
   });
 
   await watcher.start();
@@ -445,6 +447,26 @@ export async function startGitHubService(
         }
         const result = await watcher.sync({ repo: body.repo, dryRun: body.dryRun === true });
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/dismiss-closed') {
+        const raw = await readRawBodyBounded(req, {
+          maxBytes: MAX_CONTROL_BODY_BYTES,
+          timeoutMs: 5_000,
+        });
+        const body =
+          raw.length > 0
+            ? (JSON.parse(raw.toString('utf8')) as { repo?: string; dryRun?: boolean })
+            : {};
+        const repo =
+          typeof body.repo === 'string' && body.repo.trim() ? body.repo.trim() : undefined;
+        const result = await watcher.dismissClosed({
+          ...(repo ? { repo } : {}),
+          // Manual reclamation is read-only unless the operator explicitly opts in.
+          dryRun: body.dryRun !== false,
+        });
+        sendJson(res, result.ok ? 200 : 400, result);
         return;
       }
 

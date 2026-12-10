@@ -241,6 +241,64 @@ describe('Config validation & write-only secret tri-state merging', () => {
     );
   });
 
+  it('validates auto-dismiss defaults, bounds, and worktree cleanup policy without changing legacy behavior', () => {
+    const legacy = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule()],
+    }).repos[0]!;
+    assert.equal(legacy.autoDismissOnClose, false);
+    assert.equal(legacy.dismissDelayMinutes, 0);
+    assert.equal(legacy.cleanupWorktreesOnDismiss, 'clean-only');
+
+    const configured = applyConfigPatch(createDefaultConfig(), {
+      repos: [
+        makeRule({
+          autoDismissOnClose: true,
+          dismissDelayMinutes: 10,
+          cleanupWorktreesOnDismiss: 'none',
+        }),
+      ],
+    }).repos[0]!;
+    assert.equal(configured.autoDismissOnClose, true);
+    assert.equal(configured.dismissDelayMinutes, 10);
+    assert.equal(configured.cleanupWorktreesOnDismiss, 'none');
+    assert.equal(redactConfig(createDefaultConfig()).repos.length, 0);
+
+    for (const delay of [-1, 1.5, 1441, '5', null]) {
+      assert.throws(
+        () =>
+          applyConfigPatch(createDefaultConfig(), {
+            repos: [
+              makeRule({ dismissDelayMinutes: delay as unknown as number }),
+            ],
+          }),
+        ConfigValidationError,
+        `invalid dismissDelayMinutes: ${String(delay)}`,
+      );
+    }
+    for (const invalid of ['true', 1, null]) {
+      assert.throws(
+        () =>
+          applyConfigPatch(createDefaultConfig(), {
+            repos: [makeRule({ autoDismissOnClose: invalid as unknown as boolean })],
+          }),
+        ConfigValidationError,
+      );
+    }
+    for (const invalid of ['all', 'dirty', true, null]) {
+      assert.throws(
+        () =>
+          applyConfigPatch(createDefaultConfig(), {
+            repos: [
+              makeRule({
+                cleanupWorktreesOnDismiss: invalid as unknown as 'none' | 'clean-only',
+              }),
+            ],
+          }),
+        ConfigValidationError,
+      );
+    }
+  });
+
   it('validates ignoreCommitAuthors with trimmed non-empty deduplication and preserves it in redacted config', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],

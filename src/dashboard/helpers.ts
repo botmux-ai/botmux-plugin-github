@@ -10,12 +10,16 @@ import type {
   RepoRule,
   RepoRuntimeState,
   TriggerKind,
+  WorktreeCleanupMode,
 } from '../types.ts';
 import {
   DEFAULT_KICKOFF_PROMPT_TEMPLATE,
+  DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+  DEFAULT_DISMISS_DELAY_MINUTES,
   DEFAULT_MAX_GROUP_CREATES_PER_HOUR,
   DEFAULT_PR_METADATA_MODE,
   DEFAULT_SERVICE_PORT,
+  MAX_DISMISS_DELAY_MINUTES,
   MAX_POST_HOOKS_PER_REPO,
   MIN_POLL_INTERVAL_SEC,
 } from '../types.ts';
@@ -115,6 +119,9 @@ export interface RuleDraft {
   mentionKickoffOnNewCommit: boolean;
   newCommitPromptTemplate: string;
   onPrClosed: boolean;
+  autoDismissOnClose: boolean;
+  dismissDelayMinutesText: string;
+  cleanupWorktreesOnDismiss: WorktreeCleanupMode;
   postHooks: PostHookDraft[];
   pollIntervalSecText: string;
 }
@@ -300,6 +307,9 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     mentionKickoffOnNewCommit: false,
     newCommitPromptTemplate: '',
     onPrClosed: false,
+    autoDismissOnClose: false,
+    dismissDelayMinutesText: String(DEFAULT_DISMISS_DELAY_MINUTES),
+    cleanupWorktreesOnDismiss: DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
     postHooks: [],
     pollIntervalSecText: '',
   };
@@ -362,6 +372,10 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     mentionKickoffOnNewCommit: rule.mentionKickoffOnNewCommit === true,
     newCommitPromptTemplate: rule.newCommitPromptTemplate ?? '',
     onPrClosed: rule.onPrClosed,
+    autoDismissOnClose: rule.autoDismissOnClose === true,
+    dismissDelayMinutesText: String(rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES),
+    cleanupWorktreesOnDismiss:
+      rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
     postHooks: (rule.postHooks ?? []).map(hook => ({
       id: hook.id ?? '',
       enabled: hook.enabled !== false,
@@ -383,6 +397,10 @@ export function draftToRule(draft: RuleDraft): RepoRule {
 
   const trimmedPoll = draft.pollIntervalSecText.trim();
   const parsedPoll = trimmedPoll ? Number(trimmedPoll) : undefined;
+  const trimmedDismissDelay = draft.dismissDelayMinutesText.trim();
+  const parsedDismissDelay = trimmedDismissDelay
+    ? Number(trimmedDismissDelay)
+    : DEFAULT_DISMISS_DELAY_MINUTES;
   const creator = draft.creatorBotAppId.trim();
   // Preserve existing valid memberBotAppIds losslessly (schema allows creatorBotAppId in memberBotAppIds)
   const members = Array.from(
@@ -512,6 +530,9 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     ...(draft.mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitTpl ? { newCommitPromptTemplate: newCommitTpl } : {}),
     onPrClosed: draft.onPrClosed,
+    autoDismissOnClose: draft.autoDismissOnClose,
+    dismissDelayMinutes: parsedDismissDelay,
+    cleanupWorktreesOnDismiss: draft.cleanupWorktreesOnDismiss,
     postHooks,
     ...(parsedPoll !== undefined && Number.isInteger(parsedPoll)
       ? { pollIntervalSec: parsedPoll }
@@ -612,6 +633,9 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.mentionKickoffOnNewCommit === true) count++;
   if (draft.newCommitPromptTemplate.trim().length > 0) count++;
   if (draft.onPrClosed !== false) count++;
+  if (draft.autoDismissOnClose !== false) count++;
+  if (draft.dismissDelayMinutesText.trim() !== String(DEFAULT_DISMISS_DELAY_MINUTES)) count++;
+  if (draft.cleanupWorktreesOnDismiss !== DEFAULT_CLEANUP_WORKTREES_ON_DISMISS) count++;
   count += draft.postHooks.length;
   if (draft.pollIntervalSecText.trim().length > 0) count++;
   return count;
@@ -797,6 +821,22 @@ export function validateRuleDraft(
     ) {
       return `${label} 工作目录必须是无 NUL 和 .. 路径段的绝对路径`;
     }
+  }
+
+  const dismissDelayText = draft.dismissDelayMinutesText.trim();
+  if (
+    dismissDelayText &&
+    (!/^\d+$/.test(dismissDelayText) ||
+      Number(dismissDelayText) < 0 ||
+      Number(dismissDelayText) > MAX_DISMISS_DELAY_MINUTES)
+  ) {
+    return `自动收尾延迟必须为 0–${MAX_DISMISS_DELAY_MINUTES} 之间的整数分钟`;
+  }
+  if (
+    draft.cleanupWorktreesOnDismiss !== 'none' &&
+    draft.cleanupWorktreesOnDismiss !== 'clean-only'
+  ) {
+    return 'worktree 清理策略仅支持 none 或 clean-only';
   }
 
   const pollText = draft.pollIntervalSecText.trim();

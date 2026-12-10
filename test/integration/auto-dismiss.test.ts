@@ -1,0 +1,615 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { promises as fsp } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { PluginConfig, PrGroupRecord, PullRequestInfo, RepoRule } from '../../src/types.ts';
+import { applyConfigPatch, createDefaultConfig } from '../../src/config/schema.ts';
+import { savePluginConfig } from '../../src/config/store.ts';
+import { GitHubWatcher } from '../../src/engine/watcher.ts';
+import { verifyDaemonIpcHeaders } from '../../src/host/discovery.ts';
+import { StateStore } from '../../src/state/store.ts';
+import commands from '../../src/cli/index.ts';
+
+const REPO = 'acme/dismiss';
+const PR_NUMBER = 42;
+const PR_KEY = 'acme/dismiss#42';
+const HEAD_SHA = 'a'.repeat(40);
+
+function makeRawPr(state: 'open' | 'closed' = 'closed') {
+  return {
+    number: PR_NUMBER,
+    title: 'Auto dismiss lifecycle',
+    body: 'Lifecycle fixture',
+    state,
+    draft: false,
+    merged: state === 'closed',
+    html_url: `https://github.com/${REPO}/pull/${PR_NUMBER}`,
+    user: { login: 'octocat' },
+    base: { ref: 'main', repo: { full_name: REPO } },
+    head: {
+      ref: 'feature/dismiss',
+      sha: HEAD_SHA,
+      repo: { full_name: REPO, fork: false },
+    },
+    labels: [],
+    maintainer_can_modify: true,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:05:00Z',
+  };
+}
+
+function makePrInfo(state: 'open' | 'closed' = 'closed'): PullRequestInfo {
+  return {
+    repo: REPO,
+    number: PR_NUMBER,
+    title: 'Auto dismiss lifecycle',
+    body: 'Lifecycle fixture',
+    state,
+    draft: false,
+    merged: state === 'closed',
+    htmlUrl: `https://github.com/${REPO}/pull/${PR_NUMBER}`,
+    author: 'octocat',
+    baseBranch: 'main',
+    headBranch: 'feature/dismiss',
+    headSha: HEAD_SHA,
+    headRepoFullName: REPO,
+    labels: [],
+    isFork: false,
+    maintainerCanModify: true,
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:05:00Z',
+  };
+}
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+interface DismissCall {
+  body: {
+    disbandChat?: boolean;
+    cleanupWorktrees?: string;
+    cardVisibility?: string;
+  };
+}
+
+interface FixtureOptions {
+  onlineBot?: 'creator' | 'member' | 'none';
+  dismissResponse?: () => { status: number; body: unknown };
+}
+
+async function createFixture(opts: FixtureOptions = {}) {
+  const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-gh-auto-dismiss-'));
+  const pluginHome = join(tmp, 'plugin');
+  const botmuxHome = join(tmp, 'botmux');
+  const dataDir = join(tmp, 'data');
+  const daemonsDir = join(dataDir, 'dashboard-daemons');
+  await fsp.mkdir(daemonsDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(botmuxHome, { recursive: true, mode: 0o700 });
+  const dashSecret = 'd'.repeat(43);
+  await fsp.writeFile(join(botmuxHome, '.dashboard-secret'), `${dashSecret}\n`, { mode: 0o600 });
+  await fsp.writeFile(
+    join(botmuxHome, 'bots.json'),
+    JSON.stringify([
+      { larkAppId: 'cli_creator', larkAppSecret: 'creator-secret', brand: 'feishu' },
+      { larkAppId: 'cli_member', larkAppSecret: 'member-secret', brand: 'feishu' },
+    ]),
+    { mode: 0o600 },
+  );
+
+  let currentPr = makeRawPr('closed');
+  const githubServer = http.createServer((req, res) => {
+    if (req.url?.startsWith('/repos/acme/dismiss/pulls?')) {
+      res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"dismiss-fixture"' });
+      res.end(JSON.stringify(currentPr.state === 'open' ? [currentPr] : []));
+      return;
+    }
+    if (req.url === '/repos/acme/dismiss/pulls/42') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(currentPr));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+
+  const order: string[] = [];
+  const dismissCalls: DismissCall[] = [];
+  const postedMessages: Array<{ content: string }> = [];
+  const createCalls: Array<{ chatId: string; kickoffPrompt: string }> = [];
+  const seenNonces = new Map<string, number>();
+  let daemonPort = 0;
+  let messageCounter = 0;
+  const daemonServer = http.createServer((req, res) => {
+    const authenticated = verifyDaemonIpcHeaders(
+      req.headers,
+      dashSecret,
+      req.method ?? 'GET',
+      req.url ?? '/',
+      daemonPort,
+      seenNonces,
+    );
+    if (!authenticated) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      if (req.method === 'GET' && req.url === '/api/groups') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, chats: [] }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/groups/create') {
+        const chatId = `oc_new_${createCalls.length + 1}`;
+        const kickoffMessageId = `om_kick_${createCalls.length + 1}`;
+        createCalls.push({ chatId, kickoffPrompt: body.kickoffPrompt });
+        order.push('create');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, chatId, kickoffMessageId, shareLink: null }));
+        return;
+      }
+      const readMessage = /^\/api\/groups\/(oc_[^/]+)\/messages\/(om_[^/]+)$/.exec(req.url ?? '');
+      if (req.method === 'GET' && readMessage) {
+        const created = createCalls.find(call => call.chatId === readMessage[1]);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            messageId: readMessage[2],
+            chatId: readMessage[1],
+            deleted: false,
+            text: created?.kickoffPrompt ?? '',
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/groups/oc_pr_42/messages') {
+        postedMessages.push({ content: body.content });
+        order.push('message');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            chatId: 'oc_pr_42',
+            messageId: `om_close_${++messageCounter}`,
+            requestId: body.requestId,
+            replayed: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/groups/oc_pr_42/dismiss') {
+        dismissCalls.push({ body });
+        order.push('dismiss');
+        const response = opts.dismissResponse?.() ?? {
+          status: 200,
+          body: {
+            ok: true,
+            status: 'dismissed',
+            closedSessionCount: 3,
+            chatDisbanded: true,
+            cleanup: { removed: ['/worktree/a'], skipped: ['/worktree/b', '/worktree/c'] },
+          },
+        };
+        res.writeHead(response.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(response.body));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+    });
+  });
+
+  await Promise.all([
+    new Promise<void>(resolve => githubServer.listen(0, '127.0.0.1', () => resolve())),
+    new Promise<void>(resolve => daemonServer.listen(0, '127.0.0.1', () => resolve())),
+  ]);
+  const githubPort = (githubServer.address() as { port: number }).port;
+  daemonPort = (daemonServer.address() as { port: number }).port;
+  const onlineBot = opts.onlineBot ?? 'creator';
+  if (onlineBot !== 'none') {
+    const larkAppId = onlineBot === 'member' ? 'cli_member' : 'cli_creator';
+    await fsp.writeFile(
+      join(daemonsDir, `${larkAppId}.json`),
+      JSON.stringify({
+        larkAppId,
+        ipcPort: daemonPort,
+        lastHeartbeat: Date.now(),
+        resolvedAllowedUsers: [],
+      }),
+      { mode: 0o600 },
+    );
+  }
+
+  const makeConfig = (ruleOverrides: Partial<RepoRule> = {}): PluginConfig =>
+    applyConfigPatch(
+      createDefaultConfig(),
+      {
+        github: {
+          mode: 'pat',
+          apiBaseUrl: `http://127.0.0.1:${githubPort}`,
+          pat: 'github_pat_autoDismissFixtureToken1234567890',
+        },
+        repos: [
+          {
+            repo: REPO,
+            enabled: true,
+            creatorBotAppId: 'cli_creator',
+            memberBotAppIds: ['cli_member'],
+            kickoffBotAppId: 'cli_member',
+            setTopNotice: false,
+            postShareLinkToPr: false,
+            onPrClosed: false,
+            autoDismissOnClose: true,
+            dismissDelayMinutes: 0,
+            ...ruleOverrides,
+          },
+        ],
+      },
+      { allowInsecureLocalApiForTests: true },
+    );
+
+  const stateStore = new StateStore(pluginHome);
+  const watchers: GitHubWatcher[] = [];
+  const makeWatcher = (config: PluginConfig, dismissRetryBaseMs?: number): GitHubWatcher => {
+    const watcher = new GitHubWatcher({
+      config,
+      stateStore,
+      discovery: { botmuxHome, dataDir },
+      allowInsecureLocalApiForTests: true,
+      ...(dismissRetryBaseMs !== undefined ? { dismissRetryBaseMs } : {}),
+    });
+    watchers.push(watcher);
+    return watcher;
+  };
+  const seedGroup = async (overrides: Partial<PrGroupRecord> = {}) => {
+    await stateStore.update(state => {
+      state.repos['acme/dismiss'] = {
+        baselineCapturedAt: '2026-12-01T00:00:00Z',
+        knownPrs: {
+          '42': {
+            headSha: HEAD_SHA,
+            draft: false,
+            state: 'open',
+            updatedAt: '2026-12-01T00:00:00Z',
+          },
+        },
+      };
+      state.prGroups[PR_KEY] = {
+        status: 'active',
+        repo: REPO,
+        prNumber: PR_NUMBER,
+        chatId: 'oc_pr_42',
+        groupName: 'PR #42 acme/dismiss - Auto dismiss lifecycle',
+        creatorLarkAppId: 'cli_creator',
+        kickoffMessageId: 'om_seed',
+        kickoffVerified: true,
+        topNoticeSet: false,
+        lifecycleGeneration: 1,
+        lastHeadSha: HEAD_SHA,
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        ...overrides,
+      };
+    });
+  };
+  const enqueue = (
+    watcher: GitHubWatcher,
+    deliveryId: string,
+    action: 'closed' | 'reopened',
+    state: 'open' | 'closed',
+  ) => {
+    currentPr = makeRawPr(state);
+    const admission = watcher.enqueueWebhookPrEvent({
+      deliveryId,
+      action,
+      pr: makePrInfo(state),
+    });
+    assert.equal(admission.accepted, true);
+  };
+
+  return {
+    pluginHome,
+    botmuxHome,
+    dataDir,
+    stateStore,
+    makeConfig,
+    makeWatcher,
+    seedGroup,
+    enqueue,
+    order,
+    dismissCalls,
+    postedMessages,
+    createCalls,
+    async close() {
+      for (const watcher of watchers) await watcher.stop(100).catch(() => {});
+      await Promise.all([
+        new Promise<void>(resolve => githubServer.close(() => resolve())),
+        new Promise<void>(resolve => daemonServer.close(() => resolve())),
+      ]);
+      await fsp.rm(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
+describe('PR group automatic dismiss lifecycle', () => {
+  it('notifies before immediate dismiss, persists counts/audit, deduplicates, and recreates a disbanded group on reopen', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ onPrClosed: true, cleanupWorktreesOnDismiss: 'clean-only' }),
+      );
+      fixture.enqueue(watcher, 'close-success', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      const state = await fixture.stateStore.load();
+      const group = state.prGroups[PR_KEY]!;
+      assert.deepEqual(fixture.order.slice(0, 2), ['message', 'dismiss']);
+      assert.equal(fixture.dismissCalls.length, 1);
+      assert.deepEqual(fixture.dismissCalls[0]?.body, {
+        disbandChat: true,
+        cleanupWorktrees: 'clean-only',
+        cardVisibility: 'private',
+      });
+      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      assert.equal(group.dismissOutcome?.closedSessionCount, 3);
+      assert.equal(group.dismissOutcome?.chatDisbanded, true);
+      assert.equal(group.dismissOutcome?.worktreesRemoved, 1);
+      assert.equal(group.dismissOutcome?.worktreesSkipped, 2);
+      assert.equal(group.pendingDismissAt, undefined);
+      const events = await fixture.stateStore.readRecentEvents(30);
+      assert.ok(events.some(event => event.kind === 'pr_closed_notified'));
+      assert.ok(events.some(event => event.kind === 'pr_group_dismissed'));
+
+      fixture.enqueue(watcher, 'close-duplicate', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).processedDeliveries['close-duplicate']));
+      assert.equal(fixture.dismissCalls.length, 1, 'same generation must never dismiss twice');
+
+      fixture.enqueue(watcher, 'reopen-after-dismiss', 'reopened', 'open');
+      await waitFor(async () => {
+        const current = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return current?.status === 'active' && current.chatId === 'oc_new_1';
+      });
+      const reopened = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(reopened.lifecycleGeneration, 2);
+      assert.equal(reopened.dismissedAt, undefined);
+      assert.equal(fixture.createCalls.length, 1, 'a disbanded chat must be recreated, not reactivated');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('persists delayed work, cancels on reopen, and safely cancels on auto-dismiss/rule disable reloads', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ dismissDelayMinutes: 5 }));
+      fixture.enqueue(watcher, 'close-delayed', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt));
+      let group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.status, 'closed');
+      assert.equal(group.pendingDismissGeneration, 1);
+      assert.ok(Date.parse(group.pendingDismissAt!) > Date.now() + 4 * 60_000);
+      assert.equal(fixture.dismissCalls.length, 0);
+      assert.equal(fixture.postedMessages.length, 0, 'auto-dismiss does not depend on onPrClosed');
+
+      fixture.enqueue(watcher, 'reopen-cancel', 'reopened', 'open');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.status === 'active');
+      group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.lifecycleGeneration, 2);
+      assert.equal(group.pendingDismissAt, undefined);
+      assert.equal(fixture.dismissCalls.length, 0);
+
+      fixture.enqueue(watcher, 'close-generation-2', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissGeneration === 2);
+      await watcher.reloadConfig(fixture.makeConfig({ dismissDelayMinutes: 5, autoDismissOnClose: false }));
+      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt, undefined);
+      assert.equal(fixture.dismissCalls.length, 0);
+
+      await watcher.reloadConfig(fixture.makeConfig({ dismissDelayMinutes: 5 }));
+      fixture.enqueue(watcher, 'close-after-reenable', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt));
+      await watcher.reloadConfig(
+        fixture.makeConfig({ dismissDelayMinutes: 5, enabled: false }),
+      );
+      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt, undefined);
+      assert.equal(fixture.dismissCalls.length, 0);
+      const events = await fixture.stateStore.readRecentEvents(30);
+      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'pr_reopened'));
+      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'rule_disabled'));
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('recovers an overdue persisted pendingDismissAt after restart', async () => {
+    const fixture = await createFixture();
+    try {
+      const due = new Date(Date.now() - 1000).toISOString();
+      await fixture.seedGroup({
+        status: 'closed',
+        pendingDismissAt: due,
+        pendingDismissGeneration: 1,
+        dismissNextAttemptAt: due,
+      });
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ dismissDelayMinutes: 5 }));
+      await watcher.start();
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      assert.equal(group.pendingDismissAt, undefined);
+      assert.equal(fixture.dismissCalls.length, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('pollSync also dismisses a non-active creating group after confirming PR closure', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seedGroup({ status: 'creating' });
+      const watcher = fixture.makeWatcher(fixture.makeConfig());
+      const result = await watcher.sync();
+      assert.equal(result.ok, true);
+      assert.ok(result.actions.some(action => action.action === 'dismiss_pr_group'));
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.status, 'closed');
+      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      assert.equal(fixture.dismissCalls.length, 1);
+      assert.equal(fixture.postedMessages.length, 0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('degrades old-daemon 404 to a terminal structured warning without retry storms', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({ status: 404, body: { ok: false, error: 'not_found' } }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(fixture.makeConfig());
+      fixture.enqueue(watcher, 'close-old-daemon', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'unsupported');
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.dismissedAt, undefined);
+      assert.equal(group.pendingDismissAt, undefined);
+      assert.equal(group.dismissOutcome?.attempts, 1);
+      assert.equal(fixture.dismissCalls.length, 1);
+      const events = await fixture.stateStore.readRecentEvents(20);
+      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn'));
+      assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
+
+      fixture.enqueue(watcher, 'close-old-daemon-duplicate', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).processedDeliveries['close-old-daemon-duplicate']));
+      assert.equal(fixture.dismissCalls.length, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('bounds peer_offline retries with persisted exponential backoff and then stops', async () => {
+    const fixture = await createFixture({ onlineBot: 'none' });
+    try {
+      const due = new Date(Date.now() - 1000).toISOString();
+      await fixture.seedGroup({
+        status: 'closed',
+        pendingDismissAt: due,
+        pendingDismissGeneration: 1,
+        dismissNextAttemptAt: due,
+      });
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 10);
+      await watcher.start();
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.dismissOutcome?.status === 'peer_offline' && group.dismissOutcome.attempts === 3;
+      });
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.pendingDismissAt, undefined);
+      assert.equal(group.dismissOutcome?.attempts, 3);
+      await new Promise(resolve => setTimeout(resolve, 80));
+      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts, 3);
+      const events = await fixture.stateStore.readRecentEvents(30);
+      assert.equal(events.filter(event => event.kind === 'pr_group_dismiss_failed').length, 3);
+      assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('records disband_failed without throwing and keeps a bounded retry deadline', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 502,
+        body: { ok: false, error: 'disband_failed', closedSessionCount: 2 },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 60_000);
+      fixture.enqueue(watcher, 'close-disband-failed', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'disband_failed');
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.dismissOutcome?.closedSessionCount, 2);
+      assert.equal(group.dismissedAt, undefined);
+      assert.ok(group.pendingDismissAt);
+      assert.ok(group.dismissNextAttemptAt && Date.parse(group.dismissNextAttemptAt) > Date.now());
+      assert.equal(fixture.dismissCalls.length, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('github:dismiss-closed defaults to read-only dry-run and explicit execution falls back to an online group member', async () => {
+    const fixture = await createFixture({ onlineBot: 'member' });
+    try {
+      await fixture.seedGroup({ status: 'closed' });
+      const config = fixture.makeConfig({
+        autoDismissOnClose: false,
+        cleanupWorktreesOnDismiss: 'none',
+      });
+      await savePluginConfig(fixture.pluginHome, config, { allowInsecureLocalApiForTests: true });
+      const api = { config: { path: join(fixture.pluginHome, 'config.json') } };
+      const logs: string[] = [];
+      const originalLog = console.log;
+      const previousAllowInsecure = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+      const previousBotmuxHome = process.env.BOTMUX_HOME;
+      const previousDataDir = process.env.BOTMUX_DATA_DIR;
+      process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = '1';
+      process.env.BOTMUX_HOME = fixture.botmuxHome;
+      process.env.BOTMUX_DATA_DIR = fixture.dataDir;
+      console.log = (value?: unknown) => logs.push(String(value ?? ''));
+      let previewCode: string | number;
+      let executeCode: string | number;
+      const stateBeforePreview = JSON.stringify(await fixture.stateStore.load());
+      let stateAfterPreview = '';
+      try {
+        previewCode = await commands['github:dismiss-closed'].run({ args: ['--json'], api });
+        stateAfterPreview = JSON.stringify(await fixture.stateStore.load());
+        executeCode = await commands['github:dismiss-closed'].run({
+          args: ['--dry-run=false', '--json'],
+          api,
+        });
+      } finally {
+        console.log = originalLog;
+        if (previousAllowInsecure === undefined) {
+          delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+        } else {
+          process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = previousAllowInsecure;
+        }
+        if (previousBotmuxHome === undefined) delete process.env.BOTMUX_HOME;
+        else process.env.BOTMUX_HOME = previousBotmuxHome;
+        if (previousDataDir === undefined) delete process.env.BOTMUX_DATA_DIR;
+        else process.env.BOTMUX_DATA_DIR = previousDataDir;
+      }
+      assert.equal(previewCode, 0, logs.join('\n'));
+      assert.equal(executeCode, 0, logs.join('\n'));
+      assert.equal(stateAfterPreview, stateBeforePreview, 'dry-run must not mutate state.json');
+      const preview = JSON.parse(logs[0]!) as { dryRun: boolean; summary: { wouldDismiss: number } };
+      const executed = JSON.parse(logs[1]!) as { dryRun: boolean; summary: { dismissed: number } };
+      assert.equal(preview.dryRun, true);
+      assert.equal(preview.summary.wouldDismiss, 1);
+      assert.equal(executed.dryRun, false);
+      assert.equal(executed.summary.dismissed, 1);
+      assert.equal(fixture.dismissCalls.length, 1, 'dry-run must not call daemon dismiss IPC');
+      assert.equal(fixture.dismissCalls[0]?.body.cleanupWorktrees, 'none');
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      assert.equal(group.dismissOutcome?.daemonLarkAppId, 'cli_member');
+    } finally {
+      await fixture.close();
+    }
+  });
+});

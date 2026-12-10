@@ -3,6 +3,7 @@ import type {
   AdoptGroupResult,
   AdoptGroupsResult,
   AuthTestResult,
+  DismissClosedResult,
   OpenPrResult,
   PluginConfig,
   SyncResult,
@@ -241,7 +242,7 @@ async function runWithInProcessWatcher<T>(opts: {
         await runner.shutdown(500).catch(() => {});
       }
     } finally {
-      await watcher.stop(500).catch(() => {});
+      await watcher.stop(500, { persistRateLimits: !opts.dryRun }).catch(() => {});
     }
   }
 }
@@ -479,6 +480,107 @@ const commands = {
         } else {
           console.error(`GitHub sync FAILED: ${safeErr}`);
         }
+        return 1;
+      }
+    },
+  },
+
+  'github:dismiss-closed': {
+    description:
+      'Preview or explicitly dismiss tracked closed-PR groups [--repo owner/repo] [--dry-run=false] [--json]. Defaults to --dry-run.',
+    async run(ctx?: CliContext, api?: CliApi): Promise<string | number> {
+      const { flags, positional } = parseFlags(ctx?.args ?? []);
+      const registry = new SecretRegistry();
+      let asJson = false;
+
+      try {
+        asJson = parseBooleanFlag(flags, 'json');
+        assertAllowedArgs(flags, positional, {
+          allowedFlags: ['repo', 'dry-run', 'json'],
+          maxPositional: 0,
+        });
+        const dryRun = flags['dry-run'] === undefined ? true : parseBooleanFlag(flags, 'dry-run');
+        if (flags.repo === true || (typeof flags.repo === 'string' && !flags.repo.trim())) {
+          const msg = 'Missing value for --repo (expected owner/repo)';
+          if (asJson) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          else console.error(msg);
+          return 1;
+        }
+        const repo = typeof flags.repo === 'string' ? flags.repo.trim() : undefined;
+        const pluginHome = await resolveCliHome(ctx, api);
+        const allowInsecure = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API === '1';
+        const config = await loadPluginConfig(pluginHome, {
+          allowInsecureLocalApiForTests: allowInsecure,
+        });
+        registerConfigSecrets(config, registry);
+        const stateStore = new StateStore(pluginHome, registry);
+        const state = await stateStore.load();
+        const runFallback = () =>
+          runWithInProcessWatcher({
+            pluginHome,
+            config,
+            registry,
+            dryRun,
+            action: watcher => watcher.dismissClosed({ ...(repo ? { repo } : {}), dryRun }),
+          });
+
+        let result: DismissClosedResult;
+        const live = await callRunningService({
+          pluginHome,
+          ports: candidatePorts(state.service.boundPort, config.service.port),
+          method: 'POST',
+          path: '/api/dismiss-closed',
+          body: { ...(repo ? { repo } : {}), dryRun },
+          timeoutMs: 120_000,
+        });
+        if (
+          live.kind === 'unreachable' ||
+          (live.kind === 'http_error' && live.status === 404)
+        ) {
+          result = await runFallback();
+        } else if (
+          (live.kind === 'ok' || live.kind === 'http_error') &&
+          live.json &&
+          typeof live.json === 'object'
+        ) {
+          result = live.json as DismissClosedResult;
+        } else {
+          const msg =
+            live.kind === 'timeout'
+              ? `Live service timed out during dismiss-closed: ${live.error}; check github:status before retrying`
+              : `Live service returned invalid response (HTTP ${live.status}) during dismiss-closed`;
+          if (asJson) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+          else console.error(msg);
+          return 1;
+        }
+
+        if (asJson) {
+          console.log(JSON.stringify(result, null, 2));
+          return result.ok ? 0 : 1;
+        }
+        const s = result.summary;
+        const lines = [
+          `GitHub dismiss-closed ${result.ok ? 'completed' : 'completed with errors'} (dryRun=${result.dryRun})`,
+          `  Scanned: ${s.scanned}; ${result.dryRun ? `wouldDismiss=${s.wouldDismiss}` : `dismissed=${s.dismissed}`}, skipped=${s.skipped}, failed=${s.failed}`,
+        ];
+        if (result.dryRun) {
+          lines.push('  Read-only preview. Re-run with --dry-run=false to dismiss the listed groups.');
+        }
+        for (const item of result.items) {
+          lines.push(
+            `  - ${item.repo}#${item.prNumber}: ${item.action}${item.chatId ? ` (chatId=${item.chatId})` : ''}${item.reason ? ` [${item.reason}]` : ''}`,
+          );
+        }
+        for (const error of result.errors) lines.push(`  ERROR: ${error}`);
+        if (!result.ok) {
+          console.error(lines.join('\n'));
+          return 1;
+        }
+        return lines.join('\n');
+      } catch (err) {
+        const safeErr = formatSafeError(err, registry);
+        if (asJson) console.log(JSON.stringify({ ok: false, error: safeErr }, null, 2));
+        else console.error(`GitHub dismiss-closed FAILED: ${safeErr}`);
         return 1;
       }
     },

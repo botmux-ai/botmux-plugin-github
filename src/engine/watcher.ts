@@ -3,11 +3,14 @@ import type {
   AdoptGroupsItem,
   AdoptGroupsResult,
   AuthTestResult,
+  DismissClosedItem,
+  DismissClosedResult,
   EventKind,
   OpenPrResult,
   PluginConfig,
   PullRequestInfo,
   PostHookEvent,
+  PrGroupRecord,
   RateLimitState,
   RepoRule,
   ServiceMode,
@@ -15,6 +18,7 @@ import type {
   SyncResult,
 } from '../types.ts';
 import { MAX_IPC_TEXT_BYTES } from '../types.ts';
+import { DEFAULT_DISMISS_DELAY_MINUTES } from '../types.ts';
 import {
   computeRuleFilterHash,
   normalizeRepoKey,
@@ -36,6 +40,7 @@ import {
   isPrGroupComplete,
   type CliExecFn,
   type DaemonGroupItem,
+  type DismissPrGroupResult,
   type GroupNameMatchOptions,
 } from '../host/bridge.ts';
 import type { DiscoveryOptions } from '../host/discovery.ts';
@@ -67,6 +72,7 @@ export interface GitHubWatcherOptions {
   maxInFlightDeliveries?: number;
   inFlightDeliveryTimeoutMs?: number;
   taskTimeoutMs?: number;
+  dismissRetryBaseMs?: number;
   now?: () => number;
 }
 
@@ -137,6 +143,12 @@ function matchIgnoredCommitAuthor(
   return undefined;
 }
 
+function clearPendingDismissFields(group: PrGroupRecord): void {
+  delete group.pendingDismissAt;
+  delete group.pendingDismissGeneration;
+  delete group.dismissNextAttemptAt;
+}
+
 export class GitHubWatcher {
   private config: PluginConfig;
   private readonly stateStore: StateStore;
@@ -149,6 +161,7 @@ export class GitHubWatcher {
   private readonly larkCliExec?: SubprocessExecFn;
   private readonly resolverExec?: SubprocessExecFn;
   private readonly sleep?: (ms: number) => Promise<void>;
+  private readonly dismissRetryBaseMs?: number;
   private readonly allowInsecureLocalApiForTests: boolean;
   private readonly now: () => number;
 
@@ -159,6 +172,7 @@ export class GitHubWatcher {
   readonly deliveryDedup: DeliveryDedupCache;
 
   private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private dismissTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pollInFlight = new Map<string, Promise<SyncActionPreview[]>>();
   private readonly repoEpochs = new Map<string, number>();
   private generation = 0;
@@ -183,6 +197,7 @@ export class GitHubWatcher {
     this.larkCliExec = opts.larkCliExec;
     this.resolverExec = opts.resolverExec;
     this.sleep = opts.sleep;
+    this.dismissRetryBaseMs = opts.dismissRetryBaseMs;
     this.allowInsecureLocalApiForTests = opts.allowInsecureLocalApiForTests === true;
     this.now = opts.now ?? (() => Date.now());
     this.startedAtIso = new Date(this.now()).toISOString();
@@ -364,6 +379,7 @@ export class GitHubWatcher {
       larkCliExec: this.larkCliExec,
       resolverExec: this.resolverExec,
       sleep: this.sleep,
+      dismissRetryBaseMs: this.dismissRetryBaseMs,
       now: this.now,
     });
     return { github, bridge };
@@ -415,11 +431,13 @@ export class GitHubWatcher {
 
     if (enabled.length === 0) {
       this.clearTimers();
+      await this.reconcileDismissTasks();
       return;
     }
 
     this.ensureClients(state.rateLimits);
     this.armPollTimers();
+    await this.reconcileDismissTasks();
   }
 
   /**
@@ -498,6 +516,7 @@ export class GitHubWatcher {
       });
       await oldPostHookRunner.shutdown(1_000);
 
+      await this.reconcileDismissTasks();
       if (this.started && nextEnabled.length > 0) {
         this.armPollTimers();
       }
@@ -523,7 +542,10 @@ export class GitHubWatcher {
     }
   }
 
-  async stop(drainTimeoutMs = 7_000): Promise<void> {
+  async stop(
+    drainTimeoutMs = 7_000,
+    opts?: { persistRateLimits?: boolean },
+  ): Promise<void> {
     this.started = false;
     this.clearTimers();
     this.bumpGeneration();
@@ -533,20 +555,32 @@ export class GitHubWatcher {
     const postHookShutdown = this.postHookRunner.shutdown(1_000);
     await this.queue.drain(drainTimeoutMs);
     await postHookShutdown;
-    if (this.githubClient) {
+    if (this.githubClient && opts?.persistRateLimits !== false) {
       await this.persistRateLimits();
     }
   }
 
-  private clearTimers(): void {
+  private clearPollTimers(): void {
     for (const timer of this.pollTimers.values()) {
       clearInterval(timer);
     }
     this.pollTimers.clear();
   }
 
+  private clearDismissTimers(): void {
+    for (const timer of this.dismissTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.dismissTimers.clear();
+  }
+
+  private clearTimers(): void {
+    this.clearPollTimers();
+    this.clearDismissTimers();
+  }
+
   private armPollTimers(): void {
-    this.clearTimers();
+    this.clearPollTimers();
     for (const rule of this.getEnabledRules()) {
       const repoKey = normalizeRepoKey(rule.repo);
       const intervalMs =
@@ -784,7 +818,7 @@ export class GitHubWatcher {
 
     if (action === 'closed') {
       if (existingGroup) {
-        if (rule.onPrClosed && existingGroup.chatId) {
+        if ((rule.onPrClosed || rule.autoDismissOnClose === true) && existingGroup.chatId) {
           await this.handlePrClosed(rule, pr, false, guard);
         } else if (existingGroup.status !== 'closed') {
           await this.markGroupClosedIdempotently(rule.repo, pr.number, pr.headSha, guard);
@@ -801,6 +835,273 @@ export class GitHubWatcher {
         }
       }
       await commitKnownCursor('closed');
+    }
+  }
+
+  private async reconcileDismissTasks(): Promise<void> {
+    try {
+      const cancelled: Array<{ group: PrGroupRecord; reason: string }> = [];
+      const pending: Array<{ group: PrGroupRecord; at: string }> = [];
+      await this.stateStore.update(s => {
+        for (const group of Object.values(s.prGroups)) {
+          if (!group.pendingDismissAt) continue;
+          const rule = this.findRuleByRepo(group.repo);
+          const reason =
+            group.status !== 'closed'
+              ? 'group_reopened'
+              : !rule
+                ? 'rule_removed'
+                : !rule.enabled
+                  ? 'rule_disabled'
+                  : rule.autoDismissOnClose !== true
+                    ? 'auto_dismiss_disabled'
+                    : '';
+          if (reason) {
+            cancelled.push({ group: { ...group }, reason });
+            clearPendingDismissFields(group);
+            group.updatedAt = new Date(this.now()).toISOString();
+            continue;
+          }
+          pending.push({
+            group: { ...group },
+            at: group.dismissNextAttemptAt ?? group.pendingDismissAt,
+          });
+        }
+      });
+      for (const item of cancelled) {
+        await this.stateStore.appendEvent({
+          level: 'info',
+          kind: 'pr_group_dismiss_cancelled',
+          repo: item.group.repo,
+          prNumber: item.group.prNumber,
+          ...(item.group.chatId ? { chatId: item.group.chatId } : {}),
+          message: `Cancelled pending PR group dismiss (${item.reason})`,
+          details: {
+            reason: item.reason,
+            generation: item.group.lifecycleGeneration ?? 1,
+          },
+        });
+      }
+      for (const item of pending) {
+        this.armDismissTimer(makePrKey(item.group.repo, item.group.prNumber), item.at);
+      }
+    } catch (err) {
+      await this.stateStore
+        .appendEvent({
+          level: 'warn',
+          kind: 'dismiss_reconcile_failed',
+          message: `Failed to reconcile pending PR group dismiss tasks: ${formatSafeError(err, this.registry)}`,
+        })
+        .catch(() => {});
+    }
+  }
+
+  private armDismissTimer(prKey: string, at: string): void {
+    const existing = this.dismissTimers.get(prKey);
+    if (existing) clearTimeout(existing);
+    this.dismissTimers.delete(prKey);
+    if (!this.started) return;
+    const parsed = Date.parse(at);
+    const delayMs = Number.isFinite(parsed) ? Math.max(0, parsed - this.now()) : 0;
+    const timer = setTimeout(() => {
+      if (this.dismissTimers.get(prKey) === timer) this.dismissTimers.delete(prKey);
+      void this.runDismissTimer(prKey);
+    }, delayMs);
+    timer.unref?.();
+    this.dismissTimers.set(prKey, timer);
+  }
+
+  private async runDismissTimer(prKey: string): Promise<void> {
+    const state = await this.stateStore.load().catch(() => null);
+    const group = state?.prGroups[prKey];
+    if (!group?.pendingDismissAt) return;
+    const rule = this.findRuleByRepo(group.repo);
+    if (!rule || !rule.enabled || rule.autoDismissOnClose !== true) {
+      await this.reconcileDismissTasks();
+      return;
+    }
+    const repoKey = normalizeRepoKey(rule.repo);
+    const repoEpoch = this.getRepoEpoch(repoKey);
+    const gen = this.generation;
+    try {
+      await this.queue.enqueue(prKey, async taskSignal => {
+        const guard: GenerationGuard = { gen, repoKey, repoEpoch, signal: taskSignal };
+        this.assertGenerationCurrent(guard);
+        await this.executeDismissTask(rule, group.prNumber, { guard });
+      });
+    } catch (err) {
+      if (!isAbortError(err)) {
+        await this.stateStore
+          .appendEvent({
+            level: 'warn',
+            kind: 'dismiss_task_failed',
+            repo: group.repo,
+            prNumber: group.prNumber,
+            ...(group.chatId ? { chatId: group.chatId } : {}),
+            message: `Pending PR group dismiss task failed: ${formatSafeError(err, this.registry)}`,
+          })
+          .catch(() => {});
+      }
+    } finally {
+      await this.refreshDismissTimer(prKey);
+    }
+  }
+
+  private async refreshDismissTimer(prKey: string): Promise<void> {
+    if (!this.started) return;
+    const state = await this.stateStore.load().catch(() => null);
+    const group = state?.prGroups[prKey];
+    if (!group?.pendingDismissAt || group.status !== 'closed' || group.dismissedAt) {
+      const timer = this.dismissTimers.get(prKey);
+      if (timer) clearTimeout(timer);
+      this.dismissTimers.delete(prKey);
+      return;
+    }
+    const rule = this.findRuleByRepo(group.repo);
+    if (!rule || !rule.enabled || rule.autoDismissOnClose !== true) return;
+    this.armDismissTimer(prKey, group.dismissNextAttemptAt ?? group.pendingDismissAt);
+  }
+
+  private async scheduleDismissForClosedGroup(
+    rule: RepoRule,
+    prNumber: number,
+    guard?: GenerationGuard,
+  ): Promise<
+    | { kind: 'scheduled'; pendingAt: string; result?: DismissPrGroupResult }
+    | { kind: 'existing'; pendingAt: string; result?: DismissPrGroupResult }
+    | { kind: 'skipped'; reason: string; result?: DismissPrGroupResult }
+  > {
+    this.assertGenerationCurrent(guard);
+    const prKey = makePrKey(rule.repo, prNumber);
+    const delayMinutes = rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES;
+    const pendingAt = new Date(this.now() + delayMinutes * 60_000).toISOString();
+    const generation = await this.stateStore.update(s => {
+      const group = s.prGroups[prKey];
+      if (!group || group.status !== 'closed' || !group.chatId) return null;
+      if (group.dismissedAt) return { kind: 'dismissed' as const };
+      const currentGeneration = group.lifecycleGeneration ?? 1;
+      if (group.pendingDismissAt) {
+        return {
+          kind: 'existing' as const,
+          pendingAt: group.dismissNextAttemptAt ?? group.pendingDismissAt,
+          generation: currentGeneration,
+        };
+      }
+      if (group.dismissOutcome) {
+        return { kind: 'terminal' as const, status: group.dismissOutcome.status };
+      }
+      group.pendingDismissAt = pendingAt;
+      group.pendingDismissGeneration = currentGeneration;
+      group.dismissNextAttemptAt = pendingAt;
+      group.dismissAttemptCount = 0;
+      delete group.dismissLastAttemptAt;
+      group.updatedAt = new Date(this.now()).toISOString();
+      return { kind: 'scheduled' as const, pendingAt, generation: currentGeneration };
+    });
+    if (!generation) return { kind: 'skipped', reason: 'group_not_closed' };
+    if (generation.kind === 'dismissed') return { kind: 'skipped', reason: 'already_dismissed' };
+    if (generation.kind === 'terminal') {
+      return { kind: 'skipped', reason: `dismiss_${generation.status}` };
+    }
+    if (generation.kind === 'existing') {
+      return { kind: 'existing', pendingAt: generation.pendingAt };
+    }
+
+    this.assertGenerationCurrent(guard);
+    const group = (await this.stateStore.load()).prGroups[prKey];
+    await this.stateStore.appendEvent({
+      level: 'info',
+      kind: 'pr_group_dismiss_scheduled',
+      repo: rule.repo,
+      prNumber,
+      ...(group?.chatId ? { chatId: group.chatId } : {}),
+      message: `Scheduled PR group dismiss ${delayMinutes === 0 ? 'immediately' : `in ${delayMinutes} minute(s)`} (generation=${generation.generation})`,
+      details: {
+        generation: generation.generation,
+        delayMinutes,
+        pendingDismissAt: pendingAt,
+        cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? 'clean-only',
+      },
+    });
+
+    if (delayMinutes > 0) {
+      this.armDismissTimer(prKey, pendingAt);
+      return { kind: 'scheduled', pendingAt };
+    }
+    const result = await this.executeDismissTask(rule, prNumber, { guard });
+    return { kind: 'scheduled', pendingAt, result };
+  }
+
+  private async executeDismissTask(
+    initialRule: RepoRule,
+    prNumber: number,
+    opts?: { guard?: GenerationGuard; manual?: boolean; maxAttempts?: number },
+  ): Promise<DismissPrGroupResult> {
+    const manual = opts?.manual === true;
+    const prKey = makePrKey(initialRule.repo, prNumber);
+    const state = await this.stateStore.load();
+    const group = state.prGroups[prKey];
+    const base = {
+      repo: initialRule.repo,
+      prNumber,
+      ...(group?.chatId ? { chatId: group.chatId } : {}),
+      attempt: group?.dismissAttemptCount ?? 0,
+    };
+    const rule = this.findRuleByRepo(initialRule.repo);
+    if (
+      !rule ||
+      !group?.chatId ||
+      !group.pendingDismissAt ||
+      group.status !== 'closed' ||
+      group.dismissedAt
+    ) {
+      return { ...base, status: 'cancelled', reason: 'pending_dismiss_not_found' };
+    }
+    if (!manual && (!rule.enabled || rule.autoDismissOnClose !== true)) {
+      return { ...base, status: 'cancelled', reason: 'auto_dismiss_disabled' };
+    }
+    if (opts?.guard) this.assertGenerationCurrent(opts.guard);
+
+    const { github, bridge } = this.ensureClients(state.rateLimits);
+    const [owner, repo] = rule.repo.split('/');
+    if (!owner || !repo) return { ...base, status: 'cancelled', reason: 'invalid_repo_slug' };
+    const expectedGeneration = group.lifecycleGeneration ?? 1;
+    let latestPr: PullRequestInfo | undefined;
+    try {
+      const result = await bridge.dismissPrGroup({
+        rule,
+        prNumber,
+        expectedGeneration,
+        expectedPendingAt: group.pendingDismissAt,
+        ...(opts?.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
+        isCurrent: () => {
+          if (opts?.guard && !this.isGuardActive(opts.guard)) return false;
+          const liveRule = this.findRuleByRepo(rule.repo);
+          return Boolean(
+            liveRule &&
+              (manual || (liveRule.enabled && liveRule.autoDismissOnClose === true)),
+          );
+        },
+        revalidatePrState: async () => {
+          latestPr = await github.getPullRequest(owner, repo, prNumber, {
+            priority: 'non_core',
+            ...(manual ? { bypassPauseCheck: true } : {}),
+            ...(opts?.guard?.signal ? { signal: opts.guard.signal } : {}),
+          });
+          return latestPr.state;
+        },
+      });
+      if (
+        result.status === 'cancelled' &&
+        result.reason === 'pr_reopened' &&
+        latestPr &&
+        !manual
+      ) {
+        await this.handlePrReopened(rule, latestPr, false, opts?.guard);
+      }
+      return result;
+    } finally {
+      await this.refreshDismissTimer(prKey);
     }
   }
 
@@ -853,10 +1154,14 @@ export class GitHubWatcher {
       }
 
       const nextGen = (existingGroup.lifecycleGeneration ?? 1) + 1;
-      const needsCompletion = !isPrGroupComplete(
-        { ...existingGroup, status: 'active' },
-        rule,
-      );
+      const wasDismissed = Boolean(existingGroup.dismissedAt);
+      const hadPendingDismiss = Boolean(existingGroup.pendingDismissAt);
+      const needsCompletion =
+        wasDismissed ||
+        !isPrGroupComplete(
+          { ...existingGroup, status: 'active' },
+          rule,
+        );
 
       if (needsCompletion) {
         // Bump generation and set status='creating' BEFORE delegating to bridge even if
@@ -868,9 +1173,29 @@ export class GitHubWatcher {
             g.lifecycleGeneration = nextGen;
             g.status = 'creating';
             g.lastHeadSha = pr.headSha;
+            clearPendingDismissFields(g);
+            if (!wasDismissed) {
+              delete g.dismissOutcome;
+              delete g.dismissAttemptCount;
+              delete g.dismissLastAttemptAt;
+            }
             g.updatedAt = new Date(this.now()).toISOString();
           }
         });
+        const dismissTimer = this.dismissTimers.get(prKey);
+        if (dismissTimer) clearTimeout(dismissTimer);
+        this.dismissTimers.delete(prKey);
+        if (hadPendingDismiss) {
+          await this.stateStore.appendEvent({
+            level: 'info',
+            kind: 'pr_group_dismiss_cancelled',
+            repo: rule.repo,
+            prNumber: pr.number,
+            ...(existingGroup.chatId ? { chatId: existingGroup.chatId } : {}),
+            message: `Cancelled pending PR group dismiss on PR reopen (generation=${nextGen})`,
+            details: { reason: 'pr_reopened', generation: nextGen },
+          });
+        }
         this.assertGenerationCurrent(guard);
         const { github, bridge } = this.ensureClients(state.rateLimits);
         const res = await bridge.ensurePrReviewGroup({ rule, pr, githubClient: github });
@@ -878,7 +1203,7 @@ export class GitHubWatcher {
           repo: rule.repo,
           prNumber: pr.number,
           action: 'resume_group',
-          reason: 'reopened_resumed_incomplete',
+          reason: wasDismissed ? 'reopened_recreating_dismissed_group' : 'reopened_resumed_incomplete',
           chatId: res.record.chatId,
           groupName: res.record.groupName,
         };
@@ -891,9 +1216,27 @@ export class GitHubWatcher {
           g.status = 'active';
           g.lifecycleGeneration = nextGen;
           g.lastHeadSha = pr.headSha;
+          clearPendingDismissFields(g);
+          delete g.dismissOutcome;
+          delete g.dismissAttemptCount;
+          delete g.dismissLastAttemptAt;
           g.updatedAt = new Date(this.now()).toISOString();
         }
       });
+      const dismissTimer = this.dismissTimers.get(prKey);
+      if (dismissTimer) clearTimeout(dismissTimer);
+      this.dismissTimers.delete(prKey);
+      if (hadPendingDismiss) {
+        await this.stateStore.appendEvent({
+          level: 'info',
+          kind: 'pr_group_dismiss_cancelled',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: existingGroup.chatId,
+          message: `Cancelled pending PR group dismiss on PR reopen (generation=${nextGen})`,
+          details: { reason: 'pr_reopened', generation: nextGen },
+        });
+      }
       await this.stateStore.appendEvent({
         level: 'info',
         kind: 'pr_reopened_reactivated',
@@ -1290,40 +1633,141 @@ export class GitHubWatcher {
         reason: 'no_active_group',
       };
     }
-    if (group.status === 'closed') {
+
+    const generation = group.lifecycleGeneration ?? 1;
+    const dedupKey = makeEventDedupKey(rule.repo, pr.number, pr.headSha, 'pr_closed', generation);
+    const closeAlreadyProcessed = Object.hasOwn(state.processedEvents, dedupKey);
+    const alreadyClosed = group.status === 'closed';
+
+    if (dryRun) {
+      if (
+        rule.autoDismissOnClose === true &&
+        !group.dismissedAt &&
+        !group.dismissOutcome
+      ) {
+        return {
+          repo: rule.repo,
+          prNumber: pr.number,
+          action:
+            (rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES) > 0
+              ? 'schedule_dismiss'
+              : 'dismiss_pr_group',
+          reason: group.pendingDismissAt ? 'dismiss_already_scheduled' : 'dry_run',
+          chatId: group.chatId,
+        };
+      }
+      if (alreadyClosed) {
+        return {
+          repo: rule.repo,
+          prNumber: pr.number,
+          action: 'skip_dedup',
+          reason: 'already_closed',
+          chatId: group.chatId,
+        };
+      }
       return {
         repo: rule.repo,
         prNumber: pr.number,
-        action: 'skip_dedup',
-        reason: 'already_closed',
+        action: rule.onPrClosed && !closeAlreadyProcessed ? 'notify_pr_closed' : 'skip_dedup',
+        ...(rule.onPrClosed && !closeAlreadyProcessed
+          ? {}
+          : { reason: closeAlreadyProcessed ? 'close_already_notified' : 'on_pr_closed_disabled' }),
         chatId: group.chatId,
       };
     }
 
-    const generation = group.lifecycleGeneration ?? 1;
-    const dedupKey = makeEventDedupKey(rule.repo, pr.number, pr.headSha, 'pr_closed', generation);
-    if (Object.hasOwn(state.processedEvents, dedupKey)) {
-      if (!dryRun) {
-        await this.markGroupClosedIdempotently(rule.repo, pr.number, pr.headSha, guard);
-        this.schedulePostHooks({
-          rule,
-          event: 'pr_closed',
-          pr,
+    let notified = false;
+    if (!alreadyClosed) {
+      // The close receipt is deliberately completed BEFORE any delay scheduling or
+      // dismiss IPC. A notification failure leaves the group active and retryable.
+      if (rule.onPrClosed && !closeAlreadyProcessed) {
+        this.assertGenerationCurrent(guard);
+        const { bridge } = this.ensureClients(state.rateLimits);
+        await bridge.sendFollowUpUpdate({
+          creatorLarkAppId: group.creatorLarkAppId,
           chatId: group.chatId,
-          previousHeadSha: group.lastHeadSha,
-          guard,
+          dedupSeed: dedupKey,
+          content: buildPrClosedMessage(pr),
         });
+        notified = true;
+      }
+
+      this.assertGenerationCurrent(guard);
+      const landed = await this.stateStore.update(s => {
+        if (guard && !this.isGuardActive(guard)) return false;
+        const g = s.prGroups[prKey];
+        if (g) {
+          g.status = 'closed';
+          g.lastHeadSha = pr.headSha;
+          g.updatedAt = new Date(this.now()).toISOString();
+        }
+        if (notified) {
+          Object.defineProperty(s.processedEvents, dedupKey, {
+            value: new Date(this.now()).toISOString(),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return true;
+      });
+      if (!landed) throw new GenerationAbortedError();
+
+      if (notified) {
+        await this.stateStore.appendEvent({
+          level: 'info',
+          kind: 'pr_closed_notified',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: group.chatId,
+          message: `Notified group ${group.chatId} that PR was ${pr.merged ? 'merged' : 'closed'}`,
+        });
+      }
+      this.schedulePostHooks({
+        rule,
+        event: 'pr_closed',
+        pr,
+        chatId: group.chatId,
+        previousHeadSha: group.lastHeadSha,
+        guard,
+      });
+    }
+
+    if (rule.autoDismissOnClose === true) {
+      const dismissal = await this.scheduleDismissForClosedGroup(rule, pr.number, guard);
+      if (dismissal.kind === 'scheduled') {
+        const delayed = (rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES) > 0;
+        return {
+          repo: rule.repo,
+          prNumber: pr.number,
+          action: delayed ? 'schedule_dismiss' : 'dismiss_pr_group',
+          ...(dismissal.result?.status
+            ? { reason: dismissal.result.status }
+            : { reason: delayed ? 'delayed' : 'completed' }),
+          chatId: group.chatId,
+        };
+      }
+      if (notified) {
+        return {
+          repo: rule.repo,
+          prNumber: pr.number,
+          action: 'notify_pr_closed',
+          chatId: group.chatId,
+        };
       }
       return {
         repo: rule.repo,
         prNumber: pr.number,
         action: 'skip_dedup',
-        reason: 'close_already_notified',
+        reason:
+          dismissal.kind === 'existing'
+            ? 'dismiss_already_scheduled'
+            : dismissal.reason,
         chatId: group.chatId,
       };
     }
 
-    if (dryRun) {
+    if (notified) {
       return {
         repo: rule.repo,
         prNumber: pr.number,
@@ -1331,54 +1775,15 @@ export class GitHubWatcher {
         chatId: group.chatId,
       };
     }
-
-    this.assertGenerationCurrent(guard);
-    const { bridge } = this.ensureClients(state.rateLimits);
-    const content = buildPrClosedMessage(pr);
-    await bridge.sendFollowUpUpdate({
-      creatorLarkAppId: group.creatorLarkAppId,
-      chatId: group.chatId,
-      dedupSeed: dedupKey,
-      content,
-    });
-
-    await this.stateStore.update(s => {
-      const g = s.prGroups[prKey];
-      if (g) {
-        g.status = 'closed';
-        g.lastHeadSha = pr.headSha;
-        g.updatedAt = new Date(this.now()).toISOString();
-      }
-      Object.defineProperty(s.processedEvents, dedupKey, {
-        value: new Date(this.now()).toISOString(),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    });
-
-    await this.stateStore.appendEvent({
-      level: 'info',
-      kind: 'pr_closed_notified',
-      repo: rule.repo,
-      prNumber: pr.number,
-      chatId: group.chatId,
-      message: `Notified group ${group.chatId} that PR was ${pr.merged ? 'merged' : 'closed'}`,
-    });
-
-    this.schedulePostHooks({
-      rule,
-      event: 'pr_closed',
-      pr,
-      chatId: group.chatId,
-      previousHeadSha: group.lastHeadSha,
-      guard,
-    });
-
     return {
       repo: rule.repo,
       prNumber: pr.number,
-      action: 'notify_pr_closed',
+      action: 'skip_dedup',
+      reason: alreadyClosed
+        ? 'already_closed'
+        : closeAlreadyProcessed
+          ? 'close_already_notified'
+          : 'on_pr_closed_disabled',
       chatId: group.chatId,
     };
   }
@@ -1735,7 +2140,11 @@ export class GitHubWatcher {
             });
             if (!this.isGenerationCurrent(pollGen, signal)) return [];
             if (latestPr.state === 'closed') {
-              if (rule.onPrClosed && group.chatId && group.status === 'active') {
+              if (
+                group.chatId &&
+                (rule.autoDismissOnClose === true ||
+                  (rule.onPrClosed && group.status === 'active'))
+              ) {
                 await runQueuedPr(group.prNumber, g =>
                   this.handlePrClosed(rule, latestPr, dryRun, g),
                 );
@@ -1928,6 +2337,186 @@ export class GitHubWatcher {
       actions,
       errors,
     };
+  }
+
+  /**
+   * Preview or explicitly reclaim tracked groups whose GitHub PR is still closed.
+   * Defaults to dry-run. Unlike automatic close handling, this explicit operator
+   * action also works for legacy groups when autoDismissOnClose is currently off.
+   */
+  async dismissClosed(opts?: { repo?: string; dryRun?: boolean }): Promise<DismissClosedResult> {
+    const dryRun = opts?.dryRun !== false;
+    const items: DismissClosedItem[] = [];
+    const errors: string[] = [];
+    let state;
+    try {
+      if (opts?.repo) validateRepoSlug(opts.repo);
+      state = await this.stateStore.load();
+    } catch (err) {
+      const error = formatSafeError(err, this.registry);
+      return {
+        ok: false,
+        dryRun,
+        items: [],
+        summary: { scanned: 0, wouldDismiss: 0, dismissed: 0, skipped: 0, failed: 1 },
+        errors: [error],
+      };
+    }
+    const repoKey = opts?.repo ? normalizeRepoKey(opts.repo) : undefined;
+    const candidates = Object.values(state.prGroups)
+      .filter(
+        group =>
+          group.status === 'closed' &&
+          Boolean(group.chatId) &&
+          !group.dismissedAt &&
+          (!repoKey || normalizeRepoKey(group.repo) === repoKey),
+      )
+      .sort((a, b) => a.repo.localeCompare(b.repo) || a.prNumber - b.prNumber);
+    const { github } = this.ensureClients(state.rateLimits);
+
+    for (const group of candidates) {
+      const rule = this.findRuleByRepo(group.repo);
+      if (!rule) {
+        items.push({
+          repo: group.repo,
+          prNumber: group.prNumber,
+          chatId: group.chatId,
+          action: 'skipped',
+          reason: 'no_repo_rule',
+        });
+        continue;
+      }
+      if (dryRun) {
+        try {
+          const [owner, repo] = rule.repo.split('/');
+          if (!owner || !repo) throw new Error('Invalid repository slug');
+          const pr = await github.getPullRequest(owner, repo, group.prNumber, {
+            priority: 'non_core',
+            bypassPauseCheck: true,
+          });
+          items.push({
+            repo: group.repo,
+            prNumber: group.prNumber,
+            chatId: group.chatId,
+            action: pr.state === 'closed' ? 'would_dismiss' : 'skipped',
+            ...(pr.state === 'closed' ? {} : { reason: 'pr_reopened' }),
+          });
+        } catch (err) {
+          const error = formatSafeError(err, this.registry);
+          items.push({
+            repo: group.repo,
+            prNumber: group.prNumber,
+            chatId: group.chatId,
+            action: 'failed',
+            reason: error,
+          });
+          errors.push(`${group.repo}#${group.prNumber}: ${error}`);
+        }
+        continue;
+      }
+
+      const pendingAt = new Date(this.now()).toISOString();
+      const scheduled = await this.stateStore.update(s => {
+        const cur = s.prGroups[makePrKey(group.repo, group.prNumber)];
+        if (!cur || cur.status !== 'closed' || !cur.chatId || cur.dismissedAt) return null;
+        const generation = cur.lifecycleGeneration ?? 1;
+        cur.pendingDismissAt = pendingAt;
+        cur.pendingDismissGeneration = generation;
+        cur.dismissNextAttemptAt = pendingAt;
+        cur.dismissAttemptCount = 0;
+        delete cur.dismissLastAttemptAt;
+        delete cur.dismissOutcome;
+        cur.updatedAt = pendingAt;
+        return { generation, chatId: cur.chatId };
+      });
+      if (!scheduled) {
+        items.push({
+          repo: group.repo,
+          prNumber: group.prNumber,
+          chatId: group.chatId,
+          action: 'skipped',
+          reason: 'group_changed',
+        });
+        continue;
+      }
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'pr_group_dismiss_scheduled',
+        repo: group.repo,
+        prNumber: group.prNumber,
+        chatId: scheduled.chatId,
+        message: `Scheduled explicit manual dismiss for closed PR group ${scheduled.chatId}`,
+        details: {
+          trigger: 'manual_dismiss_closed',
+          generation: scheduled.generation,
+          delayMinutes: 0,
+          pendingDismissAt: pendingAt,
+          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? 'clean-only',
+        },
+      });
+
+      try {
+        const result = await this.queue.enqueue(
+          makePrKey(group.repo, group.prNumber),
+          async () =>
+            this.executeDismissTask(rule, group.prNumber, {
+              manual: true,
+              maxAttempts: 1,
+            }),
+        );
+        if (result.status === 'dismissed') {
+          items.push({
+            repo: group.repo,
+            prNumber: group.prNumber,
+            chatId: group.chatId,
+            action: 'dismissed',
+            ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
+          });
+        } else if (
+          result.status === 'already_dismissed' ||
+          result.status === 'cancelled'
+        ) {
+          items.push({
+            repo: group.repo,
+            prNumber: group.prNumber,
+            chatId: group.chatId,
+            action: 'skipped',
+            reason: result.reason ?? result.status,
+            ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
+          });
+        } else {
+          const reason = result.outcome?.error ?? result.reason ?? result.status;
+          items.push({
+            repo: group.repo,
+            prNumber: group.prNumber,
+            chatId: group.chatId,
+            action: 'failed',
+            reason,
+            ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
+          });
+          errors.push(`${group.repo}#${group.prNumber}: ${reason}`);
+        }
+      } catch (err) {
+        const error = formatSafeError(err, this.registry);
+        items.push({
+          repo: group.repo,
+          prNumber: group.prNumber,
+          chatId: group.chatId,
+          action: 'failed',
+          reason: error,
+        });
+        errors.push(`${group.repo}#${group.prNumber}: ${error}`);
+      }
+    }
+
+    const summary = {
+      scanned: candidates.length,
+      wouldDismiss: items.filter(item => item.action === 'would_dismiss').length,
+      dismissed: items.filter(item => item.action === 'dismissed').length,
+      skipped: items.filter(item => item.action === 'skipped').length,
+      failed: items.filter(item => item.action === 'failed').length,
+    };
+    return { ok: errors.length === 0, dryRun, items, summary, errors };
   }
 
   /**
