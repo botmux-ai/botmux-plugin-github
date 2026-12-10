@@ -262,13 +262,18 @@ async function createFixture(opts: FixtureOptions = {}) {
 
   const stateStore = new StateStore(pluginHome);
   const watchers: GitHubWatcher[] = [];
-  const makeWatcher = (config: PluginConfig, dismissRetryBaseMs?: number): GitHubWatcher => {
+  const makeWatcher = (
+    config: PluginConfig,
+    dismissRetryBaseMs?: number,
+    maxGlobalPending?: number,
+  ): GitHubWatcher => {
     const watcher = new GitHubWatcher({
       config,
       stateStore,
       discovery: { botmuxHome, dataDir },
       allowInsecureLocalApiForTests: true,
       ...(dismissRetryBaseMs !== undefined ? { dismissRetryBaseMs } : {}),
+      ...(maxGlobalPending !== undefined ? { maxGlobalPending } : {}),
     });
     watchers.push(watcher);
     return watcher;
@@ -369,6 +374,9 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(group.dismissOutcome?.worktreesRemoved, 1);
       assert.equal(group.dismissOutcome?.worktreesSkipped, 2);
       assert.equal(group.pendingDismissAt, undefined);
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(30)).some(event => event.kind === 'pr_group_dismissed'),
+      );
       const events = await fixture.stateStore.readRecentEvents(30);
       assert.ok(events.some(event => event.kind === 'pr_closed_notified'));
       assert.ok(events.some(event => event.kind === 'pr_group_dismissed'));
@@ -386,6 +394,24 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(reopened.lifecycleGeneration, 2);
       assert.equal(reopened.dismissedAt, undefined);
       assert.equal(fixture.createCalls.length, 1, 'a disbanded chat must be recreated, not reactivated');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('sends a missing close receipt before dismissing an already-closed legacy record', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.seedGroup({ status: 'closed' });
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ onPrClosed: true }));
+      fixture.enqueue(watcher, 'close-legacy-receipt', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+      assert.deepEqual(fixture.order.slice(0, 2), ['message', 'dismiss']);
+      assert.equal(fixture.postedMessages.length, 1);
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      const closeDedupKey = `${PR_KEY}@${HEAD_SHA}:pr_closed:g1`;
+      assert.ok((await fixture.stateStore.load()).processedEvents[closeDedupKey]);
     } finally {
       await fixture.close();
     }
@@ -488,6 +514,11 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(group.pendingDismissAt, undefined);
       assert.equal(group.dismissOutcome?.attempts, 1);
       assert.equal(fixture.dismissCalls.length, 1);
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(20)).some(
+          event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn',
+        ),
+      );
       const events = await fixture.stateStore.readRecentEvents(20);
       assert.ok(events.some(event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn'));
       assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
@@ -525,6 +556,52 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(events.filter(event => event.kind === 'pr_group_dismiss_failed').length, 3);
       assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
     } finally {
+      await fixture.close();
+    }
+  });
+
+  it('applies bounded backoff when an overdue task cannot enter a saturated queue', async () => {
+    const fixture = await createFixture();
+    let releaseBlockers!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseBlockers = resolve;
+    });
+    const blockers: Promise<void>[] = [];
+    try {
+      const due = new Date(Date.now() - 1000).toISOString();
+      await fixture.seedGroup({
+        status: 'closed',
+        pendingDismissAt: due,
+        pendingDismissGeneration: 1,
+        dismissNextAttemptAt: due,
+      });
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 5, 1);
+      const queue = (watcher as unknown as {
+        queue: { enqueue(key: string, fn: () => Promise<void>): Promise<void> };
+      }).queue;
+      // Four active tasks exhaust concurrency; the fifth fills maxGlobalPending=1.
+      for (let i = 0; i < 5; i++) {
+        blockers.push(queue.enqueue(`fixture/blocker-${i}`, async () => gate));
+      }
+      await watcher.start();
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.dismissOutcome?.status === 'unavailable' && group.dismissOutcome.attempts === 3;
+      });
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      assert.equal(group.pendingDismissAt, undefined);
+      assert.equal(group.dismissOutcome?.attempts, 3);
+      assert.equal(fixture.dismissCalls.length, 0);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts, 3);
+      const events = await fixture.stateStore.readRecentEvents(30);
+      const failures = events.filter(
+        event => event.kind === 'pr_group_dismiss_failed' && event.details?.stage === 'queue_or_lock',
+      );
+      assert.equal(failures.length, 3);
+    } finally {
+      releaseBlockers();
+      await Promise.all(blockers);
       await fixture.close();
     }
   });

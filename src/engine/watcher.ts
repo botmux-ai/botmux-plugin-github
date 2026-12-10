@@ -35,6 +35,8 @@ import {
 import type { GhCliRunner } from '../github/auth.ts';
 import {
   CHAT_ID_RE,
+  DEFAULT_DISMISS_MAX_ATTEMPTS,
+  DEFAULT_DISMISS_RETRY_BASE_MS,
   HostBridge,
   groupNameMatchesPr,
   isPrGroupComplete,
@@ -930,21 +932,84 @@ export class GitHubWatcher {
         await this.executeDismissTask(rule, group.prNumber, { guard });
       });
     } catch (err) {
-      if (!isAbortError(err)) {
-        await this.stateStore
-          .appendEvent({
-            level: 'warn',
-            kind: 'dismiss_task_failed',
-            repo: group.repo,
-            prNumber: group.prNumber,
-            ...(group.chatId ? { chatId: group.chatId } : {}),
-            message: `Pending PR group dismiss task failed: ${formatSafeError(err, this.registry)}`,
-          })
-          .catch(() => {});
+      const code = (err as { code?: unknown })?.code;
+      if (!isAbortError(err) && code !== 'QUEUE_DRAINING' && this.started) {
+        await this.deferFailedDismissTask(prKey, err);
       }
     } finally {
       await this.refreshDismissTimer(prKey);
     }
+  }
+
+  /** Bounds failures that happen BEFORE HostBridge can apply its own retry policy. */
+  private async deferFailedDismissTask(prKey: string, err: unknown): Promise<void> {
+    const safeErr = formatSafeError(err, this.registry);
+    const retryBaseMs = Math.max(
+      0,
+      Math.min(this.dismissRetryBaseMs ?? DEFAULT_DISMISS_RETRY_BASE_MS, 300_000),
+    );
+    const deferred = await this.stateStore.update(s => {
+      const group = s.prGroups[prKey];
+      if (!group?.pendingDismissAt || group.status !== 'closed' || group.dismissedAt) {
+        return null;
+      }
+      const generation = group.lifecycleGeneration ?? 1;
+      const attempts = (group.dismissAttemptCount ?? 0) + 1;
+      const nextAttemptAt =
+        attempts < DEFAULT_DISMISS_MAX_ATTEMPTS
+          ? new Date(
+              this.now() + Math.min(300_000, retryBaseMs * 2 ** (attempts - 1)),
+            ).toISOString()
+          : undefined;
+      group.dismissAttemptCount = attempts;
+      group.dismissLastAttemptAt = new Date(this.now()).toISOString();
+      group.dismissOutcome = {
+        status: 'unavailable',
+        at: new Date(this.now()).toISOString(),
+        generation,
+        attempts,
+        closedSessionCount: 0,
+        chatDisbanded: false,
+        worktreesRemoved: 0,
+        worktreesSkipped: 0,
+        error: safeErr,
+      };
+      if (nextAttemptAt) group.dismissNextAttemptAt = nextAttemptAt;
+      else clearPendingDismissFields(group);
+      group.updatedAt = new Date(this.now()).toISOString();
+      return {
+        repo: group.repo,
+        prNumber: group.prNumber,
+        ...(group.chatId ? { chatId: group.chatId } : {}),
+        generation,
+        attempts,
+        ...(nextAttemptAt ? { nextAttemptAt } : {}),
+      };
+    });
+    if (!deferred) return;
+    await this.stateStore
+      .appendEvent({
+        level: 'warn',
+        kind: 'pr_group_dismiss_failed',
+        repo: deferred.repo,
+        prNumber: deferred.prNumber,
+        ...(deferred.chatId ? { chatId: deferred.chatId } : {}),
+        message: `PR group dismiss infrastructure failure (attempt ${deferred.attempts}/${DEFAULT_DISMISS_MAX_ATTEMPTS})${deferred.nextAttemptAt ? `; retry at ${deferred.nextAttemptAt}` : '; automatic retries stopped'}: ${safeErr}`,
+        details: {
+          status: 'unavailable',
+          stage: 'queue_or_lock',
+          generation: deferred.generation,
+          attempts: deferred.attempts,
+          maxAttempts: DEFAULT_DISMISS_MAX_ATTEMPTS,
+          closedSessionCount: 0,
+          chatDisbanded: false,
+          worktreesRemoved: 0,
+          worktreesSkipped: 0,
+          ...(deferred.nextAttemptAt ? { nextAttemptAt: deferred.nextAttemptAt } : {}),
+          error: safeErr,
+        },
+      })
+      .catch(() => {});
   }
 
   private async refreshDismissTimer(prKey: string): Promise<void> {
@@ -1677,10 +1742,16 @@ export class GitHubWatcher {
     }
 
     let notified = false;
-    if (!alreadyClosed) {
+    const needsCloseReceipt =
+      rule.onPrClosed &&
+      !closeAlreadyProcessed &&
+      !group.dismissedAt &&
+      (!alreadyClosed || rule.autoDismissOnClose === true);
+    if (!alreadyClosed || needsCloseReceipt) {
       // The close receipt is deliberately completed BEFORE any delay scheduling or
-      // dismiss IPC. A notification failure leaves the group active and retryable.
-      if (rule.onPrClosed && !closeAlreadyProcessed) {
+      // dismiss IPC. Failure leaves dismissal unscheduled and retryable (and a new
+      // closure remains active rather than being marked closed).
+      if (needsCloseReceipt) {
         this.assertGenerationCurrent(guard);
         const { bridge } = this.ensureClients(state.rateLimits);
         await bridge.sendFollowUpUpdate({
