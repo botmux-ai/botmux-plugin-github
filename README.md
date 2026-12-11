@@ -141,6 +141,9 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
       "mentionKickoffOnNewCommit": true,
       "newCommitPromptTemplate": "New commits pushed to {{repo}}#{{prNumber}} ({{shortPreviousHeadSha}} -> {{shortHeadSha}}). Please re-review: {{url}}",
       "onPrClosed": false,
+      "autoDismissOnClose": false,
+      "dismissDelayMinutes": 0,
+      "cleanupWorktreesOnDismiss": "none",
       "postHooks": [
         {
           "id": "external-ledger",
@@ -167,6 +170,13 @@ Secrets are write-only in the Dashboard UI and never echoed back to the browser.
 - `newCommitPromptTemplate` (`string`, default `""`): Custom template for `onNewCommit` updates. Supports `{{repo}}`, `{{prNumber}}`, `{{headSha}}`, `{{shortHeadSha}}`, `{{previousHeadSha}}`, `{{shortPreviousHeadSha}}`, `{{url}}`, `{{author}}`, and `{{title}}`. Untrusted fields neutralize `<at>` / `@all` mentions and angle brackets, never append redundant `<untrusted_pr_metadata>` XML, and strictly stay within `MAX_IPC_TEXT_BYTES` (8192 bytes). When empty, preserves the default `[GitHub Update]` format.
 - `existingGroupPrefixTemplate` (`string`, default `""`): Optional custom prefix template (e.g. `pr {{prNumber}}`) for matching pre-existing review groups during deduplication and batch adoption. Must include `{{prNumber}}` (and optional `{{repo}}`) with a descriptive static prefix; matched strictly from start-of-string with a delimiter boundary (`(?=$|[\s\-:：])`) so e.g. `pr 91` never matches `pr 919` and untrusted PR titles cannot hijack matching. When omitted, a strict boundary prefix is also derived automatically when `groupNameTemplate` starts with a fixed prefix + `{{prNumber}}` + delimiter.
 - `shareLinkCommentTemplate` (`string`, default `""`): Optional custom template for PR comments posted by `postShareLinkToPr`. Supports `{{shareLink}}`, `{{author}}`, `{{prNumber}}`, `{{repo}}`, `{{repoName}}`, `{{title}}`, `{{chatId}}`, `{{url}}`, and `{{prKey}}`. Untrusted PR fields (`{{title}}`, `{{author}}`) are sanitized single-line without angle brackets or mention triggers. When omitted/empty, preserves the existing default English message byte-for-byte. Always preserves the idempotent deduplication marker `<!-- botmux-plugin-github:share-link:<chatId> -->`.
+- `autoDismissOnClose` (`boolean`, default `false`): Opt-in automatic cleanup after a tracked PR is merged or closed. When disabled, close handling is unchanged. When enabled, the plugin calls the trusted local Botmux daemon's `POST /api/groups/:chatId/dismiss`, preferring the creator bot and falling back to another configured online group bot if the creator is offline. A configured `onPrClosed` receipt is always sent and persisted before dismissal.
+- `dismissDelayMinutes` (integer, **0–1440**, default `0`): Optional grace period before dismissal so group members and bots can read the close receipt. The durable `pendingDismissAt` survives plugin restarts. Reopening the PR during the grace period cancels the task and advances the lifecycle generation; disabling auto-dismiss or the repository rule also cancels pending work. Before every attempt the plugin revalidates that GitHub still reports the PR as closed.
+- `cleanupWorktreesOnDismiss` (`"none" | "clean-only"`, default `"none"`): Worktree deletion is **opt-in**, including for explicit manual `dismiss-closed` execution. Merely enabling `autoDismissOnClose` never removes a worktree. Only explicitly selecting `"clean-only"` delegates to Botmux's guarded cleanup, which removes only unoccupied clean linked worktrees without unpushed changes and skips dirty, busy, main-worktree, or publication-unknown paths. Dismissal retains all local SQLite/Dashboard session history and transcripts; only the Feishu/Lark chat is disbanded.
+
+`github:dismiss-closed` defaults to a read-only dry-run and includes a per-group worktree preview: the effective policy, `worktreesToClean`, and `worktreesSkipped` with reasons such as `cleanup_disabled`, `main_worktree`, `busy`, `dirty`, `unpushed`, `unpushed_unknown`, or `preview_incomplete`. Preview uses authenticated read-only daemon session inventory plus non-mutating local git checks; it never calls dismiss or deletes a directory. Incomplete inventory or safety probes fail closed into the skipped list, and Botmux still repeats every authoritative safety check under its target lock before actual deletion.
+
+Successful dismissal persists `dismissedAt` and a structured `dismissOutcome` with closed-session, chat-disband, and cleaned/skipped-worktree counts in `state.json`, and writes `pr_group_dismissed` to `events.jsonl`. Old daemons returning 404/405/501 produce a terminal structured warning without crashing or retrying forever. Transient `peer_offline`, `disband_failed`, and request failures have at most three attempts with persisted exponential backoff. A PR reopened after its old chat was already disbanded gets a fresh review group rather than reactivating the obsolete chat ID.
 - `authorInvite` (`object`, default disabled / omitted): Optional automatic PR author group invitation by roster:
   - `enabled` (`boolean`, default `false`): Enables automatic author lookup & group invite during group setup.
   - `onNewCommit` (`boolean`, default `true` when enabled): Also backfills author invite on `onNewCommit` events (with fresh roster lookup) so authors who add themselves to the roster later are invited automatically.
@@ -259,6 +269,12 @@ botmux github:test-auth [--repo owner/repo] [--json]
 
 # Trigger an immediate poll/sync (or preview actions with --dry-run)
 botmux github:sync [--repo owner/repo] [--dry-run] [--json]
+
+# Preview legacy closed-PR group reclamation (default is read-only dry-run)
+botmux github:dismiss-closed [--repo owner/repo] [--json]
+
+# Explicitly execute the previewed reclamation after reviewing its output
+botmux github:dismiss-closed [--repo owner/repo] --dry-run=false [--json]
 
 # Explicitly create or resume a review group for a specific PR (including baseline PRs)
 botmux github:open-pr owner/repo#42 [--dry-run] [--json]
@@ -355,6 +371,13 @@ curl -fsSLO "${BASE_URL}/botmux-ai-plugin-github-${VERSION}.tgz" \
 - `newCommitPromptTemplate`（字符串，默认空字符串）：自定义新提交提醒模板，留空保持简洁 `[GitHub Update]` 格式；支持变量 `{{repo}}`、`{{prNumber}}`、`{{headSha}}`、`{{shortHeadSha}}`、`{{previousHeadSha}}`、`{{shortPreviousHeadSha}}`、`{{url}}`、`{{author}}`、`{{title}}`，不可信字段自动中和 `<at>`/`@all` 与尖括号且不再附带冗余 `<untrusted_pr_metadata>` XML，总字节严格控制在 `MAX_IPC_TEXT_BYTES`（8192 字节）内。
 - `existingGroupPrefixTemplate`（字符串，默认空字符串，如 `pr {{prNumber}}`）：自定义存量群查重/接管前缀模板（必须包含 `{{prNumber}}` 且静态前缀具区分度，可选 `{{repo}}`），严格按行首锚定 + 边界分隔符 `(?=$|[\s\-:：])` 匹配，防止 `pr 91` 误匹配 `pr 919` 或被 PR 标题正文劫持；若 `groupNameTemplate` 本身以固定前缀 + `{{prNumber}}` + 分隔符开头（如 `pr {{prNumber}} {{title}}`），也会自动推导出同等严格的边界前缀参与查重。
 - `shareLinkCommentTemplate`（字符串，默认空字符串）：自定义 `postShareLinkToPr` 在 PR 下发送的加群链接评论模板，支持 `{{shareLink}}`、`{{author}}`、`{{prNumber}}`、`{{repo}}`、`{{repoName}}`、`{{title}}`、`{{chatId}}`、`{{url}}`、`{{prKey}}` 占位符；不可信 PR 字段自动做单行与防注入清洗；留空时 100% 保留默认英文文案，且无论是否自定义均自动保留防重复评论标记 `<!-- botmux-plugin-github:share-link:<chatId> -->`。
+- `autoDismissOnClose`（布尔值，默认 `false`）：可选在已跟踪 PR 合并/关闭后自动收尾。关闭时完全保持原行为；开启后通过受信任本机 Botmux daemon 的 `POST /api/groups/:chatId/dismiss` 关闭群会话并解散飞书/Lark 群，优先使用建群 Bot，不在线时回退群内其他已配置在线 Bot。若开启 `onPrClosed`，关闭回执必定先发送并落盘，再进入延迟或解散。
+- `dismissDelayMinutes`（整数，**0–1440**，默认 `0`）：解散前宽限分钟数，让群成员与 Bot 能看到合码回执；`0` 表示立即执行。`pendingDismissAt` 持久化到 `state.json`，插件重启不丢任务。宽限期内 reopen 会立即取消任务并推进生命周期代次；关闭自动收尾或停用仓库规则也会安全取消。每次真正执行前都会重新查询 GitHub，确认 PR 仍为 closed。
+- `cleanupWorktreesOnDismiss`（`"none" | "clean-only"`，默认 `"none"`）：worktree 删除全程 **opt-in**，包括显式手动执行 `dismiss-closed`；仅勾选 `autoDismissOnClose` 绝不会删除 worktree。只有明确选择 `clean-only`，Botmux 核心才会执行保护性清理，只移除无其他活跃会话占用、工作区干净且无未推送改动的 linked worktree；脏目录、占用中目录、主 worktree 或未推送状态未知的目录自动跳过。**仅解散飞书/Lark 群，Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。**
+
+`github:dismiss-closed` 默认只读 dry-run，并逐群展示实际策略、`worktreesToClean` 与带原因的 `worktreesSkipped`（如 `cleanup_disabled`、`main_worktree`、`busy`、`dirty`、`unpushed`、`unpushed_unknown`、`preview_incomplete`）。预览通过鉴权只读 sessions IPC 和非变更 git 检查生成，绝不调用 dismiss 或删除目录；清单或安全检查不完整时一律保守列入跳过，实际删除前仍由 Botmux 核心在目标锁内重新执行全部权威检查。
+
+成功收尾会回写 `dismissedAt` 和结构化 `dismissOutcome`（关闭会话数、是否解散成功、清理/跳过 worktree 数），并写入 `pr_group_dismissed` 审计事件。旧 daemon 返回 404/405/501 时记录终止型结构化 warning，不崩溃、不无限重试；临时 `peer_offline`、`disband_failed` 与请求异常最多尝试 3 次，退避时间同样持久化。若 PR 在旧群已解散后 reopen，会创建新评审群，不会复活旧 chat ID。
 - `authorInvite`（对象，默认不启用）：可选按贡献者名单自动拉 PR 作者入评审群，并在 `onNewCommit` 复审时自动补拉：
   - `enabled`（布尔值，默认 `false`）、`onNewCommit`（布尔值，默认跟随启用为 `true`）、`skipShareLinkCommentWhenInGroup`（布尔值，默认 `true`：作者确认已在群 `already` 或刚拉入并回读确认 `invited` 时，自动跳过在 PR 下贴加群链接评论）。
   - 支持三种通用名单源（启用时至少配置其一，按 `staticMap` -> `larkDocxTable` -> `resolverCommand` 顺序解析）：
@@ -424,6 +447,9 @@ postHooks 是 **best-effort、有界、非持久化**机制：不自动重试，
 botmux github:status [--json]
 botmux github:test-auth [--repo owner/repo] [--json]
 botmux github:sync [--repo owner/repo] [--dry-run] [--json]
+# 默认只读预览存量已关闭 PR 群；确认输出后显式 --dry-run=false 执行
+botmux github:dismiss-closed [--repo owner/repo] [--json]
+botmux github:dismiss-closed [--repo owner/repo] --dry-run=false [--json]
 botmux github:open-pr owner/repo#42 [--dry-run] [--json]
 botmux github:adopt-group owner/repo#42 oc_existing_chat_id [--dry-run] [--json]
 botmux github:adopt-groups [--repo owner/repo] [--dry-run] [--json]

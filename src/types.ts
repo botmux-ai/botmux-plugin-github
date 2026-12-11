@@ -6,6 +6,15 @@ export type PrGroupStatus = 'creating' | 'active' | 'closed';
 export type ServiceMode = 'dormant' | 'active' | 'paused';
 export type LarkBrand = 'feishu' | 'lark';
 export type PrMetadataMode = 'none' | 'compact' | 'xml';
+export type WorktreeCleanupMode = 'none' | 'clean-only';
+export type DismissOutcomeStatus =
+  | 'dismissed'
+  | 'unsupported'
+  | 'peer_offline'
+  | 'disband_failed'
+  | 'close_failed'
+  | 'unavailable'
+  | 'request_failed';
 export type AuthorInviteInviterMode = 'lark_cli_user' | 'creator_bot';
 export type AuthorInviteStatus =
   | 'already'
@@ -127,6 +136,9 @@ export interface RepoRule {
   mentionKickoffOnNewCommit?: boolean;
   newCommitPromptTemplate?: string;
   onPrClosed: boolean;
+  autoDismissOnClose?: boolean;
+  dismissDelayMinutes?: number;
+  cleanupWorktreesOnDismiss?: WorktreeCleanupMode;
   postHooks?: PostHookConfig[];
   pollIntervalSec?: number;
 }
@@ -230,6 +242,19 @@ export interface GroupCreateAttempt {
   outcomeUnknown: boolean;
 }
 
+export interface PrGroupDismissOutcome {
+  status: DismissOutcomeStatus;
+  at: string;
+  generation: number;
+  attempts: number;
+  daemonLarkAppId?: string;
+  closedSessionCount: number;
+  chatDisbanded: boolean;
+  worktreesRemoved: number;
+  worktreesSkipped: number;
+  error?: string;
+}
+
 export interface PrGroupRecord {
   status: PrGroupStatus;
   repo: string;
@@ -248,6 +273,13 @@ export interface PrGroupRecord {
   authorInvite?: PrAuthorInviteState;
   adopted?: boolean;
   lifecycleGeneration?: number;
+  pendingDismissAt?: string;
+  pendingDismissGeneration?: number;
+  dismissAttemptCount?: number;
+  dismissLastAttemptAt?: string;
+  dismissNextAttemptAt?: string;
+  dismissedAt?: string;
+  dismissOutcome?: PrGroupDismissOutcome;
   createAttempt?: GroupCreateAttempt;
   lastHeadSha: string;
   createdAt: string;
@@ -346,6 +378,8 @@ export interface SyncActionPreview {
     | 'resume_group'
     | 'notify_new_commit'
     | 'notify_pr_closed'
+    | 'schedule_dismiss'
+    | 'dismiss_pr_group'
     | 'skip_not_modified'
     | 'skip_filtered'
     | 'skip_dedup'
@@ -427,6 +461,56 @@ export interface AdoptGroupsResult {
   errors: string[];
 }
 
+export type DismissWorktreePreviewSkipReason =
+  | 'cleanup_disabled'
+  | 'preview_incomplete'
+  | 'not_found'
+  | 'not_a_worktree'
+  | 'main_worktree'
+  | 'identity_changed'
+  | 'busy'
+  | 'dirty'
+  | 'unpushed'
+  | 'unpushed_unknown'
+  | 'dirty_and_unpushed'
+  | 'failed';
+
+export interface DismissWorktreeCleanupPreview {
+  policy: WorktreeCleanupMode;
+  worktreesToClean: string[];
+  worktreesSkipped: Array<{
+    dir: string;
+    reason: DismissWorktreePreviewSkipReason;
+    activeCount?: number;
+    error?: string;
+  }>;
+  warning?: string;
+}
+
+export interface DismissClosedItem {
+  repo: string;
+  prNumber: number;
+  chatId?: string;
+  action: 'would_dismiss' | 'dismissed' | 'skipped' | 'failed';
+  reason?: string;
+  dismissOutcome?: PrGroupDismissOutcome;
+  worktreePreview?: DismissWorktreeCleanupPreview;
+}
+
+export interface DismissClosedResult {
+  ok: boolean;
+  dryRun: boolean;
+  items: DismissClosedItem[];
+  summary: {
+    scanned: number;
+    wouldDismiss: number;
+    dismissed: number;
+    skipped: number;
+    failed: number;
+  };
+  errors: string[];
+}
+
 export interface BotConfigEntry {
   larkAppId: string;
   larkAppSecret?: string;
@@ -473,6 +557,9 @@ export const DEFAULT_AUTHOR_INVITE_CACHE_TTL_SEC = 300;
 export const DEFAULT_AUTHOR_INVITE_READBACK_DELAY_MS = 1_500;
 export const DEFAULT_AUTHOR_INVITE_RESOLVER_TIMEOUT_MS = 15_000;
 export const DEFAULT_POST_HOOK_TIMEOUT_MS = 30_000;
+export const DEFAULT_DISMISS_DELAY_MINUTES = 0;
+export const MAX_DISMISS_DELAY_MINUTES = 1_440;
+export const DEFAULT_CLEANUP_WORKTREES_ON_DISMISS: WorktreeCleanupMode = 'none';
 export const MAX_POST_HOOKS_PER_REPO = 16;
 export const MAX_POST_HOOK_ARGS = 32;
 export const PLUGIN_ID = 'github';

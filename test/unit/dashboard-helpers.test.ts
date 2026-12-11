@@ -131,6 +131,30 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     assert.deepEqual(roundTripped, existingRule);
   });
 
+  it('round-trips and validates automatic PR-group dismiss settings', () => {
+    const preset = createPresetRuleDraft('cli_creator');
+    assert.equal(preset.autoDismissOnClose, false);
+    assert.equal(preset.dismissDelayMinutesText, '0');
+    assert.equal(preset.cleanupWorktreesOnDismiss, 'none');
+
+    const customized = {
+      ...preset,
+      repo: 'acme/auto-dismiss',
+      autoDismissOnClose: true,
+      dismissDelayMinutesText: '5',
+      cleanupWorktreesOnDismiss: 'clean-only' as const,
+    };
+    assert.equal(validateRuleDraft(customized, [], null), null);
+    const rule = validateRepoRule(draftToRule(customized), 0);
+    assert.equal(rule.autoDismissOnClose, true);
+    assert.equal(rule.dismissDelayMinutes, 5);
+    assert.equal(rule.cleanupWorktreesOnDismiss, 'clean-only');
+    assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(rule)), 0), rule);
+    assert.equal(countCustomizedAdvancedFields(customized), 3);
+    assert.ok(validateRuleDraft({ ...customized, dismissDelayMinutesText: '1.5' }, [], null));
+    assert.ok(validateRuleDraft({ ...customized, dismissDelayMinutesText: '1441' }, [], null));
+  });
+
   it('validates repo slugs, duplicate rules, PR specs, auth states, and global advanced summary', () => {
     assert.equal(validateRepoInput('deepcoldy/botmux').ok, true);
     assert.equal(validateRepoInput('invalid-repo').ok, false);

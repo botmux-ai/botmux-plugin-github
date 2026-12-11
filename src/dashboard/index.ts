@@ -1962,7 +1962,79 @@ export default function GitHubPluginDashboard(props: {
                   }),
                   'PR 关闭/合并通知群内',
                 ),
+                h(
+                  'label',
+                  { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                  h('input', {
+                    type: 'checkbox',
+                    'data-field': 'auto-dismiss-on-close',
+                    checked: ruleDraft.autoDismissOnClose,
+                    onChange: (e: { target: { checked: boolean } }) =>
+                      setRuleDraft({ ...ruleDraft, autoDismissOnClose: e.target.checked }),
+                  }),
+                  'PR 关闭/合并后自动收尾',
+                ),
               ),
+              ruleDraft.autoDismissOnClose
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: '12px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(220,38,38,0.2)',
+                        background: 'rgba(220,38,38,0.025)',
+                      },
+                      'data-section': 'auto-dismiss-options',
+                    },
+                    h(
+                      'div',
+                      { style: STYLES.grid2 },
+                      h(
+                        'label',
+                        { style: STYLES.label },
+                        '收尾延迟（整数分钟，0 = 立即，最长 1440）',
+                        h('input', {
+                          style: { ...STYLES.input, marginTop: '5px' },
+                          type: 'number',
+                          min: '0',
+                          max: '1440',
+                          step: '1',
+                          'data-field': 'dismiss-delay-minutes',
+                          value: ruleDraft.dismissDelayMinutesText,
+                          onChange: (e: { target: { value: string } }) =>
+                            setRuleDraft({ ...ruleDraft, dismissDelayMinutesText: e.target.value }),
+                        }),
+                      ),
+                      h(
+                        'label',
+                        { style: STYLES.label },
+                        'linked worktree 清理',
+                        h(
+                          'select',
+                          {
+                            style: { ...STYLES.input, marginTop: '5px' },
+                            'data-field': 'cleanup-worktrees-on-dismiss',
+                            value: ruleDraft.cleanupWorktreesOnDismiss,
+                            onChange: (e: { target: { value: 'none' | 'clean-only' } }) =>
+                              setRuleDraft({
+                                ...ruleDraft,
+                                cleanupWorktreesOnDismiss: e.target.value,
+                              }),
+                          },
+                          h('option', { value: 'none' }, '不清理 worktree（默认）'),
+                          h('option', { value: 'clean-only' }, '显式开启：仅干净且无其他活跃会话占用'),
+                        ),
+                      ),
+                    ),
+                    h(
+                      'div',
+                      { style: STYLES.hint },
+                      '仅解散飞书/Lark 群，Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。默认不清理 worktree；只有显式选择 clean-only 才会移除无其他活跃会话且工作区干净、无未推送改动的 linked worktree，脏目录、未推送状态未知或仍有占用的目录会自动跳过。延迟窗口内 PR 重新打开会立即取消收尾。',
+                    ),
+                  )
+                : null,
               ruleDraft.postShareLinkToPr
                 ? h(
                     'div',

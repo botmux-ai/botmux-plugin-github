@@ -9,15 +9,19 @@ import type {
   RepoRule,
   SecretPatch,
   TriggerKind,
+  WorktreeCleanupMode,
 } from '../types.ts';
 import {
   DEFAULT_GITHUB_API_BASE_URL,
+  DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+  DEFAULT_DISMISS_DELAY_MINUTES,
   DEFAULT_GROUP_NAME_TEMPLATE,
   DEFAULT_KICKOFF_PROMPT_TEMPLATE,
   DEFAULT_MAX_GROUP_CREATES_PER_HOUR,
   DEFAULT_POLL_INTERVAL_SEC,
   DEFAULT_SERVICE_PORT,
   DEFAULT_WEBHOOK_PATH,
+  MAX_DISMISS_DELAY_MINUTES,
   MIN_POLL_INTERVAL_SEC,
   MIN_WEBHOOK_SECRET_BYTES,
 } from '../types.ts';
@@ -164,6 +168,19 @@ function assertOptionalChatMode(raw: unknown, fieldName: string): ChatMode {
   if (raw === undefined) return 'group';
   if (raw !== 'group' && raw !== 'topic') {
     throw new ConfigValidationError(`Config field "${fieldName}" must be "group" or "topic"`);
+  }
+  return raw;
+}
+
+function assertOptionalWorktreeCleanupMode(
+  raw: unknown,
+  fieldName: string,
+): WorktreeCleanupMode {
+  if (raw === undefined) return DEFAULT_CLEANUP_WORKTREES_ON_DISMISS;
+  if (raw !== 'none' && raw !== 'clean-only') {
+    throw new ConfigValidationError(
+      `Config field "${fieldName}" must be "none" or "clean-only"`,
+    );
   }
   return raw;
 }
@@ -418,6 +435,22 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
     ...(mentionKickoffOnNewCommit ? { mentionKickoffOnNewCommit: true } : {}),
     ...(newCommitPromptTemplate ? { newCommitPromptTemplate } : {}),
     onPrClosed: assertOptionalBoolean(raw.onPrClosed, `${prefix}.onPrClosed`, false),
+    autoDismissOnClose: assertOptionalBoolean(
+      raw.autoDismissOnClose,
+      `${prefix}.autoDismissOnClose`,
+      false,
+    ),
+    dismissDelayMinutes: assertOptionalIntField(
+      raw.dismissDelayMinutes,
+      `${prefix}.dismissDelayMinutes`,
+      0,
+      MAX_DISMISS_DELAY_MINUTES,
+      DEFAULT_DISMISS_DELAY_MINUTES,
+    ),
+    cleanupWorktreesOnDismiss: assertOptionalWorktreeCleanupMode(
+      raw.cleanupWorktreesOnDismiss,
+      `${prefix}.cleanupWorktreesOnDismiss`,
+    ),
     postHooks,
     ...(pollIntervalSec !== undefined ? { pollIntervalSec } : {}),
   };
@@ -943,6 +976,16 @@ export function computeRuleFilterHash(rule: RepoRule): string {
     onNewCommit: rule.onNewCommit,
     ignoreCommitAuthors: [...(rule.ignoreCommitAuthors ?? [])].map(s => s.toLowerCase()).sort(),
     onPrClosed: rule.onPrClosed,
+    // Preserve the legacy hash byte-for-byte unless the new behavior is active;
+    // cleanup/delay settings alone have no effect while auto-dismiss is disabled.
+    ...(rule.autoDismissOnClose === true
+      ? {
+          autoDismissOnClose: true,
+          dismissDelayMinutes: rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES,
+          cleanupWorktreesOnDismiss:
+            rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+        }
+      : {}),
   });
   return createHash('sha256').update(payload).digest('hex').slice(0, 16);
 }

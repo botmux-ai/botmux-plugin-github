@@ -86,11 +86,12 @@ function validateDistLayout() {
 
   const commandsJson = JSON.parse(readFileSync(join(distDir, 'cli', 'commands.json'), 'utf8'));
   assert.equal(commandsJson.schemaVersion, 1);
-  assert.ok(Array.isArray(commandsJson.commands) && commandsJson.commands.length === 6);
+  assert.ok(Array.isArray(commandsJson.commands) && commandsJson.commands.length === 7);
   const commandNames = commandsJson.commands.map(c => c.name);
   for (const expectedName of [
     'github:adopt-group',
     'github:adopt-groups',
+    'github:dismiss-closed',
     'github:open-pr',
     'github:status',
     'github:sync',

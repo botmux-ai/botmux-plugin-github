@@ -1,15 +1,22 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { join, resolve, relative, isAbsolute, sep } from 'node:path';
 import type {
   LarkBrand,
+  DismissWorktreeCleanupPreview,
   PrAuthorInviteState,
+  PrGroupDismissOutcome,
   PrGroupRecord,
   ProxyConfig,
   PullRequestInfo,
   RepoRule,
+  DismissOutcomeStatus,
 } from '../types.ts';
-import { MAX_IPC_TEXT_BYTES } from '../types.ts';
+import {
+  DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+  MAX_IPC_TEXT_BYTES,
+} from '../types.ts';
 import { acquireSecureLock } from '../security/fs.ts';
 import { loopbackRequest } from '../security/net.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
@@ -42,6 +49,7 @@ import {
   type DiscoveryOptions,
 } from './discovery.ts';
 import { LarkOpenApiClient, normalizeTrustedLarkShareLink } from './lark.ts';
+import { previewCleanOnlyWorktrees } from './worktree-preview.ts';
 import {
   AuthorInviteService,
   type AuthorInviteOutcome,
@@ -52,6 +60,9 @@ export const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/;
 export const DEFAULT_UNKNOWN_OUTCOME_SETTLE_MS = 120_000;
+export const DEFAULT_DISMISS_MAX_ATTEMPTS = 3;
+export const DEFAULT_DISMISS_RETRY_BASE_MS = 60_000;
+const MAX_DISMISS_RETRY_DELAY_MS = 300_000;
 
 export interface CliExecFn {
   (
@@ -80,6 +91,7 @@ export interface HostBridgeOptions {
   resolverExec?: SubprocessExecFn;
   sleep?: (ms: number) => Promise<void>;
   unknownOutcomeSettleMs?: number;
+  dismissRetryBaseMs?: number;
   now?: () => number;
 }
 
@@ -96,9 +108,63 @@ export interface DaemonGroupItem {
   chatStatus?: string;
 }
 
+interface DaemonSessionPreviewRow {
+  sessionId?: unknown;
+  chatId?: unknown;
+  status?: unknown;
+  workingDir?: unknown;
+}
+
 export interface GroupNameMatchOptions {
   existingGroupPrefixTemplate?: string;
   groupNameTemplate?: string;
+}
+
+export interface DismissPrGroupResult {
+  status: DismissOutcomeStatus | 'already_dismissed' | 'cancelled' | 'not_due';
+  repo: string;
+  prNumber: number;
+  chatId?: string;
+  reason?: string;
+  attempt: number;
+  nextAttemptAt?: string;
+  outcome?: PrGroupDismissOutcome;
+}
+
+export interface DismissPrGroupOptions {
+  rule: RepoRule;
+  prNumber: number;
+  expectedGeneration: number;
+  expectedPendingAt?: string;
+  maxAttempts?: number;
+  isCurrent?: () => boolean;
+  revalidatePrState?: () => Promise<'open' | 'closed'>;
+}
+
+interface DaemonDismissGroupResponse {
+  ok?: unknown;
+  status?: unknown;
+  error?: unknown;
+  reason?: unknown;
+  closedSessionCount?: unknown;
+  closedSessions?: unknown;
+  sessionsClosed?: unknown;
+  chatDisbanded?: unknown;
+  disbanded?: unknown;
+  dismissed?: unknown;
+  worktreesRemoved?: unknown;
+  worktreesSkipped?: unknown;
+  removedWorktrees?: unknown;
+  skippedWorktrees?: unknown;
+  cleanup?: unknown;
+  worktrees?: unknown;
+}
+
+interface ParsedDismissResponse {
+  closedSessionCount: number;
+  chatDisbanded: boolean;
+  worktreesRemoved: number;
+  worktreesSkipped: number;
 }
 
 export interface SendFollowUpUpdateOptions {
@@ -133,6 +199,125 @@ interface DaemonReadMessageResponse {
   chatId?: string;
   deleted?: boolean;
   text?: string | null;
+}
+
+function asUnknownRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function readNonNegativeCount(...values: unknown[]): number {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+      return value;
+    }
+    if (Array.isArray(value)) return value.length;
+  }
+  return 0;
+}
+
+function parseDismissResponse(body: DaemonDismissGroupResponse): ParsedDismissResponse {
+  const cleanup = asUnknownRecord(body.cleanup);
+  const worktrees = asUnknownRecord(body.worktrees);
+  const cleanupWorktrees = asUnknownRecord(cleanup?.worktrees);
+  const explicitDisbanded = [body.chatDisbanded, body.disbanded, body.dismissed].find(
+    value => typeof value === 'boolean',
+  );
+  return {
+    closedSessionCount: readNonNegativeCount(
+      body.closedSessionCount,
+      body.closedSessions,
+      body.sessionsClosed,
+    ),
+    // A successful `status: "dismissed"` response from older implementations may
+    // omit an explicit flag; an explicit false always wins and is never success.
+    chatDisbanded:
+      explicitDisbanded === false
+        ? false
+        : explicitDisbanded === true ||
+          body.status === 'dismissed' ||
+          body.status === 'success' ||
+          body.status === 'ok' ||
+          body.ok === true,
+    worktreesRemoved: readNonNegativeCount(
+      body.worktreesRemoved,
+      body.removedWorktrees,
+      cleanup?.worktreesRemoved,
+      cleanup?.removedWorktrees,
+      cleanup?.removedCount,
+      cleanup?.removed,
+      cleanupWorktrees?.removedCount,
+      cleanupWorktrees?.removed,
+      worktrees?.removedCount,
+      worktrees?.removed,
+      worktrees?.cleanedCount,
+      worktrees?.cleaned,
+    ),
+    worktreesSkipped: readNonNegativeCount(
+      body.worktreesSkipped,
+      body.skippedWorktrees,
+      cleanup?.worktreesSkipped,
+      cleanup?.skippedWorktrees,
+      cleanup?.skippedCount,
+      cleanup?.skipped,
+      cleanupWorktrees?.skippedCount,
+      cleanupWorktrees?.skipped,
+      worktrees?.skippedCount,
+      worktrees?.skipped,
+    ),
+  };
+}
+
+function clearPendingDismiss(record: PrGroupRecord): void {
+  delete record.pendingDismissAt;
+  delete record.pendingDismissGeneration;
+  delete record.dismissNextAttemptAt;
+}
+
+function resetDismissedChatRecord(record: PrGroupRecord): void {
+  delete record.chatId;
+  delete record.shareLink;
+  record.shareLink = null;
+  delete record.kickoffMessageId;
+  record.kickoffMessageId = null;
+  delete record.kickoffVerified;
+  record.topNoticeSet = false;
+  delete record.shareLinkPosted;
+  delete record.shareLinkCommentId;
+  delete record.shareLinkSkippedReason;
+  delete record.authorInvite;
+  delete record.adopted;
+  delete record.dismissedAt;
+  delete record.dismissOutcome;
+  delete record.dismissAttemptCount;
+  delete record.dismissLastAttemptAt;
+  clearPendingDismiss(record);
+}
+
+function normalizeDismissFailureStatus(raw: unknown): DismissOutcomeStatus | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'peer_offline') return 'peer_offline';
+  if (normalized === 'disband_failed') return 'disband_failed';
+  if (
+    normalized === 'unsupported' ||
+    normalized === 'not_supported' ||
+    normalized === 'not_found'
+  ) {
+    return 'unsupported';
+  }
+  if (
+    normalized === 'close_failed' ||
+    normalized === 'residual' ||
+    normalized === 'changed' ||
+    normalized === 'shared_adopt' ||
+    normalized === 'no_permission'
+  ) {
+    return 'close_failed';
+  }
+  if (normalized === 'unavailable' || normalized === 'outcome_unknown') return 'unavailable';
+  return null;
 }
 
 function defaultCliExec(
@@ -594,6 +779,7 @@ export class HostBridge {
   private readonly cliExec: CliExecFn;
   private readonly authorInviteService: AuthorInviteService;
   private readonly unknownOutcomeSettleMs: number;
+  private readonly dismissRetryBaseMs: number;
   private readonly now: () => number;
 
   constructor(opts: HostBridgeOptions) {
@@ -620,6 +806,10 @@ export class HostBridge {
     this.unknownOutcomeSettleMs = Math.max(
       0,
       opts.unknownOutcomeSettleMs ?? DEFAULT_UNKNOWN_OUTCOME_SETTLE_MS,
+    );
+    this.dismissRetryBaseMs = Math.max(
+      0,
+      Math.min(opts.dismissRetryBaseMs ?? DEFAULT_DISMISS_RETRY_BASE_MS, MAX_DISMISS_RETRY_DELAY_MS),
     );
     this.now = opts.now ?? (() => Date.now());
   }
@@ -1440,11 +1630,19 @@ export class HostBridge {
       if (existing) {
         existing.updatedAt = nowIso;
         existing.lastHeadSha = pr.headSha;
+        const wasDismissed = Boolean(existing.dismissedAt);
         if (existing.status === 'closed') {
           existing.lifecycleGeneration = (existing.lifecycleGeneration ?? 1) + 1;
           existing.status = 'creating';
-        } else if (!isPrGroupComplete(existing, rule)) {
+        } else if (!wasDismissed && !isPrGroupComplete(existing, rule)) {
           existing.status = 'creating';
+        }
+        if (wasDismissed) {
+          // A disbanded chat can never be reactivated. Keep the PR identity and
+          // lifecycle generation, but create a fresh chat and redo all chat-scoped setup.
+          resetDismissedChatRecord(existing);
+          existing.status = 'creating';
+          existing.groupName = groupName;
         }
         return { ...existing };
       }
@@ -2239,6 +2437,460 @@ export class HostBridge {
     }
 
     return outcome;
+  }
+
+  /** Read-only dismiss worktree preview. Never calls the mutating dismiss route. */
+  async previewDismissWorktrees(opts: {
+    rule: RepoRule;
+    group: PrGroupRecord;
+  }): Promise<DismissWorktreeCleanupPreview> {
+    const policy = opts.rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS;
+    const empty = { worktreesToClean: [], worktreesSkipped: [] };
+    const finish = (preview: DismissWorktreeCleanupPreview): DismissWorktreeCleanupPreview =>
+      this.registry.redactUnknown(preview) as DismissWorktreeCleanupPreview;
+    if (!opts.group.chatId) {
+      return finish({ policy, ...empty, warning: 'worktree preview unavailable: chatId is missing' });
+    }
+
+    try {
+      const [daemons, dashboardSecret] = await Promise.all([
+        discoverOnlineDaemons(this.discovery),
+        loadDashboardSecret(this.discovery, this.registry),
+      ]);
+      if (!dashboardSecret || daemons.size === 0) {
+        return finish({
+          policy,
+          ...empty,
+          warning: 'worktree preview unavailable: no authenticated online daemon',
+        });
+      }
+      const requiredAppIds = [
+        opts.group.creatorLarkAppId,
+        opts.rule.creatorBotAppId,
+        ...opts.rule.memberBotAppIds,
+        ...(opts.group.kickoffBotAppId ? [opts.group.kickoffBotAppId] : []),
+        ...(opts.rule.kickoffBotAppId ? [opts.rule.kickoffBotAppId] : []),
+      ].filter((id, index, all) => Boolean(id) && all.indexOf(id) === index);
+      const offline = requiredAppIds.filter(id => !daemons.has(id));
+      const sessions: DaemonSessionPreviewRow[] = [];
+      const errors: string[] = [];
+      await Promise.all(
+        [...daemons.values()].map(async daemon => {
+          try {
+            const resp = await this.daemonRequest({
+              ipcPort: daemon.ipcPort,
+              secret: dashboardSecret,
+              method: 'GET',
+              path: '/api/sessions',
+              timeoutMs: 10_000,
+            });
+            const rows = asUnknownRecord(resp.json)?.sessions;
+            if (resp.status !== 200 || !Array.isArray(rows)) {
+              errors.push(`${daemon.larkAppId}: HTTP ${resp.status}`);
+              return;
+            }
+            sessions.push(...(rows as DaemonSessionPreviewRow[]));
+          } catch (err) {
+            errors.push(`${daemon.larkAppId}: ${formatSafeError(err, this.registry)}`);
+          }
+        }),
+      );
+
+      const activeRows = sessions.filter(
+        row => row.status === 'active' && typeof row.workingDir === 'string' && row.workingDir.trim(),
+      );
+      const targetDirSet = new Set<string>();
+      for (const row of activeRows) {
+        if (row.chatId === opts.group.chatId) {
+          targetDirSet.add(resolve((row.workingDir as string).trim()));
+        }
+      }
+      const targetDirs = [...targetDirSet].sort();
+      const incompleteReason = [
+        ...(offline.length ? [`offline group bots: ${offline.join(',')}`] : []),
+        ...(errors.length ? [`session inventory errors: ${errors.join('; ')}`] : []),
+      ].join('; ');
+      if (policy === 'none') {
+        return finish({
+          policy,
+          worktreesToClean: [],
+          worktreesSkipped: targetDirs.map(dir => ({ dir, reason: 'cleanup_disabled' })),
+          ...(incompleteReason
+            ? { warning: `worktree inventory may be incomplete: ${incompleteReason}` }
+            : {}),
+        });
+      }
+      if (incompleteReason) {
+        return finish({
+          policy,
+          worktreesToClean: [],
+          worktreesSkipped: targetDirs.map(dir => ({ dir, reason: 'preview_incomplete' })),
+          warning: `worktree safety preview incomplete: ${incompleteReason}`,
+        });
+      }
+
+      const outsideDirs = activeRows
+        .filter(row => row.chatId !== opts.group.chatId)
+        .map(row => {
+          const dir = resolve((row.workingDir as string).trim());
+          try {
+            return realpathSync(dir);
+          } catch {
+            return dir;
+          }
+        });
+      const inspected = await previewCleanOnlyWorktrees(targetDirs, {
+        getActiveCount(root) {
+          return outsideDirs.filter(dir => {
+            const rel = relative(root, dir);
+            return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+          }).length;
+        },
+      });
+      return finish({ policy, ...inspected });
+    } catch (err) {
+      return finish({
+        policy,
+        ...empty,
+        warning: `worktree preview failed closed: ${formatSafeError(err, this.registry)}`,
+      });
+    }
+  }
+
+  /**
+   * Closes every local Bot session for a closed PR group, disbands the Feishu/Lark
+   * chat, and optionally cleans eligible linked worktrees through trusted daemon IPC.
+   *
+   * The cross-process per-PR lock, persisted generation/pending timestamp, and optional
+   * live-rule callback are all rechecked before the external mutation. Failures are
+   * audit-logged and bounded; callers never need to spin or catch expected old-daemon,
+   * peer_offline, or disband_failed responses.
+   */
+  async dismissPrGroup(opts: DismissPrGroupOptions): Promise<DismissPrGroupResult> {
+    return this.withPerPrLock(opts.rule.repo, opts.prNumber, prLock =>
+      this.dismissPrGroupLocked(opts, prLock),
+    );
+  }
+
+  private async dismissPrGroupLocked(
+    opts: DismissPrGroupOptions,
+    prLock: { verifyOwned(): Promise<boolean> },
+  ): Promise<DismissPrGroupResult> {
+    const { rule, prNumber, expectedGeneration } = opts;
+    const prKey = makePrKey(rule.repo, prNumber);
+    const initial = await this.stateStore.load();
+    const record = initial.prGroups[prKey];
+    const base = {
+      repo: rule.repo,
+      prNumber,
+      ...(record?.chatId ? { chatId: record.chatId } : {}),
+      attempt: record?.dismissAttemptCount ?? 0,
+    };
+    if (!record) return { ...base, status: 'cancelled', reason: 'group_not_found' };
+    if (record.dismissedAt) {
+      return { ...base, status: 'already_dismissed', outcome: record.dismissOutcome };
+    }
+    if (record.status !== 'closed' || !record.chatId) {
+      return { ...base, status: 'cancelled', reason: 'group_not_closed' };
+    }
+    if (!CHAT_ID_RE.test(record.chatId)) {
+      return { ...base, status: 'cancelled', reason: 'invalid_chat_id' };
+    }
+    if ((record.lifecycleGeneration ?? 1) !== expectedGeneration) {
+      return { ...base, status: 'cancelled', reason: 'generation_changed' };
+    }
+    const pendingAt = record.pendingDismissAt;
+    if (!pendingAt || record.pendingDismissGeneration !== expectedGeneration) {
+      return { ...base, status: 'cancelled', reason: 'pending_dismiss_not_found' };
+    }
+    if (opts.expectedPendingAt !== undefined && opts.expectedPendingAt !== pendingAt) {
+      return { ...base, status: 'cancelled', reason: 'pending_dismiss_changed' };
+    }
+    if (opts.isCurrent && !opts.isCurrent()) {
+      return { ...base, status: 'cancelled', reason: 'watcher_generation_changed' };
+    }
+    const dueRaw = record.dismissNextAttemptAt ?? pendingAt;
+    const dueMs = Date.parse(dueRaw);
+    if (Number.isFinite(dueMs) && dueMs > this.now()) {
+      return {
+        ...base,
+        status: 'not_due',
+        nextAttemptAt: new Date(dueMs).toISOString(),
+      };
+    }
+
+    const chatId = record.chatId;
+    const attempt = (record.dismissAttemptCount ?? 0) + 1;
+    const attemptAt = new Date(this.now()).toISOString();
+    const attemptBase = { repo: rule.repo, prNumber, chatId, attempt };
+    const maxAttempts = Math.max(
+      1,
+      Math.min(opts.maxAttempts ?? DEFAULT_DISMISS_MAX_ATTEMPTS, 10),
+    );
+    const attemptPersisted = await this.stateStore.update(s => {
+      const cur = s.prGroups[prKey];
+      if (
+        !cur ||
+        cur.status !== 'closed' ||
+        cur.chatId !== chatId ||
+        (cur.lifecycleGeneration ?? 1) !== expectedGeneration ||
+        cur.pendingDismissAt !== pendingAt ||
+        cur.pendingDismissGeneration !== expectedGeneration
+      ) {
+        return false;
+      }
+      cur.dismissAttemptCount = attempt;
+      cur.dismissLastAttemptAt = attemptAt;
+      cur.updatedAt = attemptAt;
+      return true;
+    });
+    if (!attemptPersisted) {
+      return { ...attemptBase, status: 'cancelled', reason: 'pending_dismiss_changed' };
+    }
+
+    const finishFailure = async (
+      status: DismissOutcomeStatus,
+      rawError: string,
+      details?: { daemonLarkAppId?: string; parsed?: ParsedDismissResponse },
+    ): Promise<DismissPrGroupResult> => {
+      const error = this.registry.redactString(rawError).slice(0, 300);
+      const retryable = status !== 'unsupported' && attempt < maxAttempts;
+      const delayMs = retryable
+        ? Math.min(MAX_DISMISS_RETRY_DELAY_MS, this.dismissRetryBaseMs * 2 ** (attempt - 1))
+        : 0;
+      const nextAttemptAt = retryable
+        ? new Date(this.now() + delayMs).toISOString()
+        : undefined;
+      const parsed = details?.parsed;
+      const outcome: PrGroupDismissOutcome = {
+        status,
+        at: new Date(this.now()).toISOString(),
+        generation: expectedGeneration,
+        attempts: attempt,
+        ...(details?.daemonLarkAppId ? { daemonLarkAppId: details.daemonLarkAppId } : {}),
+        closedSessionCount: parsed?.closedSessionCount ?? 0,
+        chatDisbanded: parsed?.chatDisbanded ?? false,
+        worktreesRemoved: parsed?.worktreesRemoved ?? 0,
+        worktreesSkipped: parsed?.worktreesSkipped ?? 0,
+        ...(error ? { error } : {}),
+      };
+      await this.stateStore.update(s => {
+        const cur = s.prGroups[prKey];
+        if (
+          !cur ||
+          (cur.lifecycleGeneration ?? 1) !== expectedGeneration ||
+          cur.status !== 'closed' ||
+          cur.pendingDismissAt !== pendingAt
+        ) {
+          return;
+        }
+        cur.dismissOutcome = outcome;
+        if (nextAttemptAt) cur.dismissNextAttemptAt = nextAttemptAt;
+        else clearPendingDismiss(cur);
+        cur.updatedAt = new Date(this.now()).toISOString();
+      });
+      await this.stateStore.appendEvent({
+        level: 'warn',
+        kind: 'pr_group_dismiss_failed',
+        repo: rule.repo,
+        prNumber,
+        chatId,
+        message: `PR group dismiss ${status} (attempt ${attempt}/${maxAttempts})${nextAttemptAt ? `; retry at ${nextAttemptAt}` : '; automatic retries stopped'}: ${error || status}`,
+        details: {
+          status,
+          generation: expectedGeneration,
+          attempts: attempt,
+          maxAttempts,
+          ...(details?.daemonLarkAppId ? { daemonLarkAppId: details.daemonLarkAppId } : {}),
+          closedSessionCount: outcome.closedSessionCount,
+          chatDisbanded: outcome.chatDisbanded,
+          worktreesRemoved: outcome.worktreesRemoved,
+          worktreesSkipped: outcome.worktreesSkipped,
+          ...(nextAttemptAt ? { nextAttemptAt } : {}),
+          ...(error ? { error } : {}),
+        },
+      });
+      return {
+        ...attemptBase,
+        status,
+        ...(nextAttemptAt ? { nextAttemptAt } : {}),
+        outcome,
+      };
+    };
+
+    const cancelForReopen = async (): Promise<DismissPrGroupResult> => {
+      await this.stateStore.update(s => {
+        const cur = s.prGroups[prKey];
+        if (
+          cur &&
+          (cur.lifecycleGeneration ?? 1) === expectedGeneration &&
+          cur.pendingDismissAt === pendingAt
+        ) {
+          clearPendingDismiss(cur);
+          cur.updatedAt = new Date(this.now()).toISOString();
+        }
+      });
+      await this.stateStore.appendEvent({
+        level: 'info',
+        kind: 'pr_group_dismiss_cancelled',
+        repo: rule.repo,
+        prNumber,
+        chatId,
+        message: `Cancelled pending PR group dismiss because ${prKey} is open again`,
+        details: { reason: 'pr_reopened', generation: expectedGeneration },
+      });
+      return { ...attemptBase, status: 'cancelled', reason: 'pr_reopened' };
+    };
+
+    try {
+      if (opts.revalidatePrState && (await opts.revalidatePrState()) === 'open') {
+        return await cancelForReopen();
+      }
+      if (opts.isCurrent && !opts.isCurrent()) {
+        return { ...attemptBase, status: 'cancelled', reason: 'watcher_generation_changed' };
+      }
+      if (!(await prLock.verifyOwned())) {
+        return await finishFailure('unavailable', 'Lost per-PR lock before dismiss IPC');
+      }
+
+      const [daemons, dashboardSecret] = await Promise.all([
+        discoverOnlineDaemons(this.discovery),
+        loadDashboardSecret(this.discovery, this.registry),
+      ]);
+      const candidateAppIds = [
+        record.creatorLarkAppId,
+        rule.creatorBotAppId,
+        ...rule.memberBotAppIds,
+        ...(record.kickoffBotAppId ? [record.kickoffBotAppId] : []),
+        ...(rule.kickoffBotAppId ? [rule.kickoffBotAppId] : []),
+      ].filter((id, index, all) => Boolean(id) && all.indexOf(id) === index);
+      const daemon = candidateAppIds
+        .map(id => daemons.get(id))
+        .find(descriptor => descriptor !== undefined);
+      if (!daemon) {
+        return await finishFailure('peer_offline', 'No online local daemon for any configured group bot');
+      }
+      if (!dashboardSecret) {
+        return await finishFailure('peer_offline', 'Botmux dashboard IPC secret is unavailable', {
+          daemonLarkAppId: daemon.larkAppId,
+        });
+      }
+      if ((opts.isCurrent && !opts.isCurrent()) || !(await prLock.verifyOwned())) {
+        return { ...attemptBase, status: 'cancelled', reason: 'watcher_generation_changed' };
+      }
+
+      const path = `/api/groups/${encodeURIComponent(chatId)}/dismiss`;
+      const resp = await this.daemonRequest({
+        ipcPort: daemon.ipcPort,
+        secret: dashboardSecret,
+        method: 'POST',
+        path,
+        body: {
+          disbandChat: true,
+          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+          cardVisibility: 'private',
+        },
+        timeoutMs: 45_000,
+      });
+      const body = (asUnknownRecord(resp.json) ?? {}) as DaemonDismissGroupResponse;
+      const parsed = parseDismissResponse(body);
+      const failureStatus =
+        normalizeDismissFailureStatus(body.status) ??
+        normalizeDismissFailureStatus(body.error) ??
+        normalizeDismissFailureStatus(body.reason);
+
+      if (
+        resp.status === 404 ||
+        resp.status === 405 ||
+        resp.status === 501 ||
+        failureStatus === 'unsupported'
+      ) {
+        return await finishFailure(
+          'unsupported',
+          `Daemon does not support POST /api/groups/:chatId/dismiss (HTTP ${resp.status})`,
+          { daemonLarkAppId: daemon.larkAppId, parsed },
+        );
+      }
+      if (
+        resp.status === 200 &&
+        resp.json &&
+        typeof resp.json === 'object' &&
+        body.ok !== false &&
+        (body.ok === true ||
+          !body.status ||
+          body.status === 'dismissed' ||
+          body.status === 'success' ||
+          body.status === 'ok') &&
+        !failureStatus
+      ) {
+        if (!parsed.chatDisbanded) {
+          return await finishFailure('disband_failed', 'Daemon did not confirm chat disbandment', {
+            daemonLarkAppId: daemon.larkAppId,
+            parsed,
+          });
+        }
+        const outcome: PrGroupDismissOutcome = {
+          status: 'dismissed',
+          at: new Date(this.now()).toISOString(),
+          generation: expectedGeneration,
+          attempts: attempt,
+          daemonLarkAppId: daemon.larkAppId,
+          ...parsed,
+        };
+        let stateApplied = false;
+        await this.stateStore.update(s => {
+          const cur = s.prGroups[prKey];
+          if (
+            !cur ||
+            cur.status !== 'closed' ||
+            (cur.lifecycleGeneration ?? 1) !== expectedGeneration ||
+            cur.pendingDismissAt !== pendingAt
+          ) {
+            return;
+          }
+          cur.dismissedAt = outcome.at;
+          cur.dismissOutcome = outcome;
+          clearPendingDismiss(cur);
+          delete cur.dismissAttemptCount;
+          delete cur.dismissLastAttemptAt;
+          cur.updatedAt = outcome.at;
+          stateApplied = true;
+        });
+        await this.stateStore.appendEvent({
+          level: stateApplied ? 'info' : 'warn',
+          kind: stateApplied ? 'pr_group_dismissed' : 'pr_group_dismiss_state_race',
+          repo: rule.repo,
+          prNumber,
+          chatId,
+          message: `Dismissed PR group ${chatId} via ${daemon.larkAppId}; closedSessions=${parsed.closedSessionCount}, worktreesRemoved=${parsed.worktreesRemoved}, worktreesSkipped=${parsed.worktreesSkipped}${stateApplied ? '' : '; state changed before success could be persisted'}`,
+          details: {
+            generation: expectedGeneration,
+            attempts: attempt,
+            daemonLarkAppId: daemon.larkAppId,
+            closedSessionCount: parsed.closedSessionCount,
+            chatDisbanded: parsed.chatDisbanded,
+            worktreesRemoved: parsed.worktreesRemoved,
+            worktreesSkipped: parsed.worktreesSkipped,
+            stateApplied,
+          },
+        });
+        return { ...attemptBase, status: 'dismissed', outcome };
+      }
+
+      const safeError = this.registry.redactString(
+        String(body.error ?? body.reason ?? resp.rawText.slice(0, 200) ?? `HTTP ${resp.status}`),
+      );
+      return await finishFailure(
+        failureStatus ?? (resp.status >= 500 ? 'unavailable' : 'request_failed'),
+        safeError || `Dismiss IPC returned HTTP ${resp.status}`,
+        { daemonLarkAppId: daemon.larkAppId, parsed },
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const status: DismissOutcomeStatus =
+        code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' ? 'peer_offline' : 'unavailable';
+      return await finishFailure(status, formatSafeError(err, this.registry));
+    }
   }
 
   async sendFollowUpUpdate(
