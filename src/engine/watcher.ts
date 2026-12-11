@@ -18,7 +18,10 @@ import type {
   SyncResult,
 } from '../types.ts';
 import { MAX_IPC_TEXT_BYTES } from '../types.ts';
-import { DEFAULT_DISMISS_DELAY_MINUTES } from '../types.ts';
+import {
+  DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+  DEFAULT_DISMISS_DELAY_MINUTES,
+} from '../types.ts';
 import {
   computeRuleFilterHash,
   normalizeRepoKey,
@@ -1085,7 +1088,7 @@ export class GitHubWatcher {
         generation: generation.generation,
         delayMinutes,
         pendingDismissAt: pendingAt,
-        cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? 'clean-only',
+        cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
       },
     });
 
@@ -2443,7 +2446,7 @@ export class GitHubWatcher {
           (!repoKey || normalizeRepoKey(group.repo) === repoKey),
       )
       .sort((a, b) => a.repo.localeCompare(b.repo) || a.prNumber - b.prNumber);
-    const { github } = this.ensureClients(state.rateLimits);
+    const { github, bridge } = this.ensureClients(state.rateLimits);
 
     for (const group of candidates) {
       const rule = this.findRuleByRepo(group.repo);
@@ -2465,12 +2468,17 @@ export class GitHubWatcher {
             priority: 'non_core',
             bypassPauseCheck: true,
           });
+          const worktreePreview =
+            pr.state === 'closed'
+              ? await bridge.previewDismissWorktrees({ rule, group })
+              : undefined;
           items.push({
             repo: group.repo,
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: pr.state === 'closed' ? 'would_dismiss' : 'skipped',
             ...(pr.state === 'closed' ? {} : { reason: 'pr_reopened' }),
+            ...(worktreePreview ? { worktreePreview } : {}),
           });
         } catch (err) {
           const error = formatSafeError(err, this.registry);
@@ -2522,7 +2530,7 @@ export class GitHubWatcher {
           generation: scheduled.generation,
           delayMinutes: 0,
           pendingDismissAt: pendingAt,
-          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? 'clean-only',
+          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
         },
       });
 

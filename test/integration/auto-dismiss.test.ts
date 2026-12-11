@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +73,15 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  }).trim();
+}
+
 interface DismissCall {
   body: {
     disbandChat?: boolean;
@@ -123,6 +133,12 @@ async function createFixture(opts: FixtureOptions = {}) {
   const order: string[] = [];
   const dismissCalls: DismissCall[] = [];
   const postedMessages: Array<{ content: string }> = [];
+  const sessionRows: Array<{
+    sessionId: string;
+    chatId: string;
+    status: 'active' | 'closed';
+    workingDir?: string;
+  }> = [];
   const createCalls: Array<{ chatId: string; kickoffPrompt: string }> = [];
   const seenNonces = new Map<string, number>();
   let daemonPort = 0;
@@ -145,6 +161,11 @@ async function createFixture(opts: FixtureOptions = {}) {
     req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     req.on('end', () => {
       const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      if (req.method === 'GET' && req.url === '/api/sessions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ sessions: sessionRows }));
+        return;
+      }
       if (req.method === 'GET' && req.url === '/api/groups') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, chats: [] }));
@@ -325,6 +346,7 @@ async function createFixture(opts: FixtureOptions = {}) {
   };
 
   return {
+    tmp,
     pluginHome,
     botmuxHome,
     dataDir,
@@ -336,6 +358,7 @@ async function createFixture(opts: FixtureOptions = {}) {
     order,
     dismissCalls,
     postedMessages,
+    sessionRows,
     createCalls,
     async close() {
       for (const watcher of watchers) await watcher.stop(100).catch(() => {});
@@ -494,6 +517,7 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(group.status, 'closed');
       assert.equal(group.dismissOutcome?.status, 'dismissed');
       assert.equal(fixture.dismissCalls.length, 1);
+      assert.equal(fixture.dismissCalls[0]?.body.cleanupWorktrees, 'none');
       assert.equal(fixture.postedMessages.length, 0);
     } finally {
       await fixture.close();
@@ -629,6 +653,78 @@ describe('PR group automatic dismiss lifecycle', () => {
     }
   });
 
+  it('clean-only dry-run lists real linked-worktree decisions without deleting or dismissing', async () => {
+    const fixture = await createFixture();
+    try {
+      const origin = join(fixture.tmp, 'origin.git');
+      const main = join(fixture.tmp, 'main-repo');
+      git(fixture.tmp, ['init', '--bare', '--initial-branch=main', origin]);
+      git(fixture.tmp, ['clone', origin, main]);
+      git(main, ['config', 'user.name', 'Fixture']);
+      git(main, ['config', 'user.email', 'fixture@example.invalid']);
+      await fsp.writeFile(join(main, 'README.md'), 'fixture\n');
+      git(main, ['add', 'README.md']);
+      git(main, ['commit', '-m', 'initial']);
+      git(main, ['push', '-u', 'origin', 'main']);
+      const addWorktree = (name: string): string => {
+        const dir = join(fixture.tmp, name);
+        git(main, ['worktree', 'add', '-b', name, dir]);
+        git(dir, ['branch', '--set-upstream-to=origin/main', name]);
+        return dir;
+      };
+      const clean = addWorktree('clean');
+      const dirty = addWorktree('dirty');
+      const busy = addWorktree('busy');
+      const unpushed = addWorktree('unpushed');
+      await fsp.writeFile(join(dirty, 'dirty.txt'), 'keep me\n');
+      await fsp.writeFile(join(unpushed, 'commit.txt'), 'unpushed\n');
+      git(unpushed, ['add', 'commit.txt']);
+      git(unpushed, ['commit', '-m', 'unpushed']);
+      const [realClean, realDirty, realBusy, realUnpushed, realMain] = await Promise.all([
+        fsp.realpath(clean),
+        fsp.realpath(dirty),
+        fsp.realpath(busy),
+        fsp.realpath(unpushed),
+        fsp.realpath(main),
+      ]);
+      fixture.sessionRows.push(
+        { sessionId: 'clean', chatId: 'oc_pr_42', status: 'active', workingDir: clean },
+        { sessionId: 'dirty', chatId: 'oc_pr_42', status: 'active', workingDir: dirty },
+        { sessionId: 'busy', chatId: 'oc_pr_42', status: 'active', workingDir: busy },
+        { sessionId: 'unpushed', chatId: 'oc_pr_42', status: 'active', workingDir: unpushed },
+        { sessionId: 'main', chatId: 'oc_pr_42', status: 'active', workingDir: main },
+        { sessionId: 'other', chatId: 'oc_other', status: 'active', workingDir: busy },
+      );
+      await fixture.seedGroup({ status: 'closed' });
+      const watcher = fixture.makeWatcher(fixture.makeConfig({
+        cleanupWorktreesOnDismiss: 'clean-only',
+        memberBotAppIds: [],
+        kickoffBotAppId: undefined,
+      }));
+      const before = JSON.stringify(await fixture.stateStore.load());
+      const result = await watcher.dismissClosed();
+      assert.equal(result.ok, true);
+      const preview = result.items[0]?.worktreePreview;
+      assert.equal(preview?.policy, 'clean-only');
+      assert.deepEqual(preview?.worktreesToClean, [realClean]);
+      assert.deepEqual(
+        Object.fromEntries(preview?.worktreesSkipped.map(item => [item.dir, item.reason]) ?? []),
+        {
+          [realBusy]: 'busy',
+          [realDirty]: 'dirty',
+          [realMain]: 'main_worktree',
+          [realUnpushed]: 'unpushed',
+        },
+      );
+      assert.equal(preview?.worktreesSkipped.find(item => item.dir === realBusy)?.activeCount, 1);
+      assert.equal(fixture.dismissCalls.length, 0);
+      assert.equal(JSON.stringify(await fixture.stateStore.load()), before);
+      await fsp.access(join(clean, 'README.md'));
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it('github:dismiss-closed defaults to read-only dry-run and explicit execution falls back to an online group member', async () => {
     const fixture = await createFixture({ onlineBot: 'member' });
     try {
@@ -636,6 +732,12 @@ describe('PR group automatic dismiss lifecycle', () => {
       const config = fixture.makeConfig({
         autoDismissOnClose: false,
         cleanupWorktreesOnDismiss: 'none',
+      });
+      fixture.sessionRows.push({
+        sessionId: 'session-disabled',
+        chatId: 'oc_pr_42',
+        status: 'active',
+        workingDir: '/worktree/disabled',
       });
       await savePluginConfig(fixture.pluginHome, config, { allowInsecureLocalApiForTests: true });
       const api = { config: { path: join(fixture.pluginHome, 'config.json') } };
@@ -674,10 +776,25 @@ describe('PR group automatic dismiss lifecycle', () => {
       assert.equal(previewCode, 0, logs.join('\n'));
       assert.equal(executeCode, 0, logs.join('\n'));
       assert.equal(stateAfterPreview, stateBeforePreview, 'dry-run must not mutate state.json');
-      const preview = JSON.parse(logs[0]!) as { dryRun: boolean; summary: { wouldDismiss: number } };
+      const preview = JSON.parse(logs[0]!) as {
+        dryRun: boolean;
+        summary: { wouldDismiss: number };
+        items: Array<{
+          worktreePreview?: {
+            policy: string;
+            worktreesToClean: string[];
+            worktreesSkipped: Array<{ dir: string; reason: string }>;
+          };
+        }>;
+      };
       const executed = JSON.parse(logs[1]!) as { dryRun: boolean; summary: { dismissed: number } };
       assert.equal(preview.dryRun, true);
       assert.equal(preview.summary.wouldDismiss, 1);
+      assert.equal(preview.items[0]?.worktreePreview?.policy, 'none');
+      assert.deepEqual(preview.items[0]?.worktreePreview?.worktreesToClean, []);
+      assert.deepEqual(preview.items[0]?.worktreePreview?.worktreesSkipped, [
+        { dir: '/worktree/disabled', reason: 'cleanup_disabled' },
+      ]);
       assert.equal(executed.dryRun, false);
       assert.equal(executed.summary.dismissed, 1);
       assert.equal(fixture.dismissCalls.length, 1, 'dry-run must not call daemon dismiss IPC');

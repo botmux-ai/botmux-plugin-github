@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { join, resolve, relative, isAbsolute, sep } from 'node:path';
 import type {
   LarkBrand,
+  DismissWorktreeCleanupPreview,
   PrAuthorInviteState,
   PrGroupDismissOutcome,
   PrGroupRecord,
@@ -11,7 +13,10 @@ import type {
   RepoRule,
   DismissOutcomeStatus,
 } from '../types.ts';
-import { MAX_IPC_TEXT_BYTES } from '../types.ts';
+import {
+  DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+  MAX_IPC_TEXT_BYTES,
+} from '../types.ts';
 import { acquireSecureLock } from '../security/fs.ts';
 import { loopbackRequest } from '../security/net.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
@@ -44,6 +49,7 @@ import {
   type DiscoveryOptions,
 } from './discovery.ts';
 import { LarkOpenApiClient, normalizeTrustedLarkShareLink } from './lark.ts';
+import { previewCleanOnlyWorktrees } from './worktree-preview.ts';
 import {
   AuthorInviteService,
   type AuthorInviteOutcome,
@@ -100,6 +106,13 @@ export interface DaemonGroupItem {
   name?: string;
   description?: string;
   chatStatus?: string;
+}
+
+interface DaemonSessionPreviewRow {
+  sessionId?: unknown;
+  chatId?: unknown;
+  status?: unknown;
+  workingDir?: unknown;
 }
 
 export interface GroupNameMatchOptions {
@@ -2426,6 +2439,124 @@ export class HostBridge {
     return outcome;
   }
 
+  /** Read-only dismiss worktree preview. Never calls the mutating dismiss route. */
+  async previewDismissWorktrees(opts: {
+    rule: RepoRule;
+    group: PrGroupRecord;
+  }): Promise<DismissWorktreeCleanupPreview> {
+    const policy = opts.rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS;
+    const empty = { worktreesToClean: [], worktreesSkipped: [] };
+    const finish = (preview: DismissWorktreeCleanupPreview): DismissWorktreeCleanupPreview =>
+      this.registry.redactUnknown(preview) as DismissWorktreeCleanupPreview;
+    if (!opts.group.chatId) {
+      return finish({ policy, ...empty, warning: 'worktree preview unavailable: chatId is missing' });
+    }
+
+    try {
+      const [daemons, dashboardSecret] = await Promise.all([
+        discoverOnlineDaemons(this.discovery),
+        loadDashboardSecret(this.discovery, this.registry),
+      ]);
+      if (!dashboardSecret || daemons.size === 0) {
+        return finish({
+          policy,
+          ...empty,
+          warning: 'worktree preview unavailable: no authenticated online daemon',
+        });
+      }
+      const requiredAppIds = [
+        opts.group.creatorLarkAppId,
+        opts.rule.creatorBotAppId,
+        ...opts.rule.memberBotAppIds,
+        ...(opts.group.kickoffBotAppId ? [opts.group.kickoffBotAppId] : []),
+        ...(opts.rule.kickoffBotAppId ? [opts.rule.kickoffBotAppId] : []),
+      ].filter((id, index, all) => Boolean(id) && all.indexOf(id) === index);
+      const offline = requiredAppIds.filter(id => !daemons.has(id));
+      const sessions: DaemonSessionPreviewRow[] = [];
+      const errors: string[] = [];
+      await Promise.all(
+        [...daemons.values()].map(async daemon => {
+          try {
+            const resp = await this.daemonRequest({
+              ipcPort: daemon.ipcPort,
+              secret: dashboardSecret,
+              method: 'GET',
+              path: '/api/sessions',
+              timeoutMs: 10_000,
+            });
+            const rows = asUnknownRecord(resp.json)?.sessions;
+            if (resp.status !== 200 || !Array.isArray(rows)) {
+              errors.push(`${daemon.larkAppId}: HTTP ${resp.status}`);
+              return;
+            }
+            sessions.push(...(rows as DaemonSessionPreviewRow[]));
+          } catch (err) {
+            errors.push(`${daemon.larkAppId}: ${formatSafeError(err, this.registry)}`);
+          }
+        }),
+      );
+
+      const activeRows = sessions.filter(
+        row => row.status === 'active' && typeof row.workingDir === 'string' && row.workingDir.trim(),
+      );
+      const targetDirSet = new Set<string>();
+      for (const row of activeRows) {
+        if (row.chatId === opts.group.chatId) {
+          targetDirSet.add(resolve((row.workingDir as string).trim()));
+        }
+      }
+      const targetDirs = [...targetDirSet].sort();
+      const incompleteReason = [
+        ...(offline.length ? [`offline group bots: ${offline.join(',')}`] : []),
+        ...(errors.length ? [`session inventory errors: ${errors.join('; ')}`] : []),
+      ].join('; ');
+      if (policy === 'none') {
+        return finish({
+          policy,
+          worktreesToClean: [],
+          worktreesSkipped: targetDirs.map(dir => ({ dir, reason: 'cleanup_disabled' })),
+          ...(incompleteReason
+            ? { warning: `worktree inventory may be incomplete: ${incompleteReason}` }
+            : {}),
+        });
+      }
+      if (incompleteReason) {
+        return finish({
+          policy,
+          worktreesToClean: [],
+          worktreesSkipped: targetDirs.map(dir => ({ dir, reason: 'preview_incomplete' })),
+          warning: `worktree safety preview incomplete: ${incompleteReason}`,
+        });
+      }
+
+      const outsideDirs = activeRows
+        .filter(row => row.chatId !== opts.group.chatId)
+        .map(row => {
+          const dir = resolve((row.workingDir as string).trim());
+          try {
+            return realpathSync(dir);
+          } catch {
+            return dir;
+          }
+        });
+      const inspected = await previewCleanOnlyWorktrees(targetDirs, {
+        getActiveCount(root) {
+          return outsideDirs.filter(dir => {
+            const rel = relative(root, dir);
+            return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+          }).length;
+        },
+      });
+      return finish({ policy, ...inspected });
+    } catch (err) {
+      return finish({
+        policy,
+        ...empty,
+        warning: `worktree preview failed closed: ${formatSafeError(err, this.registry)}`,
+      });
+    }
+  }
+
   /**
    * Closes every local Bot session for a closed PR group, disbands the Feishu/Lark
    * chat, and optionally cleans eligible linked worktrees through trusted daemon IPC.
@@ -2656,7 +2787,7 @@ export class HostBridge {
         path,
         body: {
           disbandChat: true,
-          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? 'clean-only',
+          cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
           cardVisibility: 'private',
         },
         timeoutMs: 45_000,

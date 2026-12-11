@@ -247,20 +247,20 @@ describe('Config validation & write-only secret tri-state merging', () => {
     }).repos[0]!;
     assert.equal(legacy.autoDismissOnClose, false);
     assert.equal(legacy.dismissDelayMinutes, 0);
-    assert.equal(legacy.cleanupWorktreesOnDismiss, 'clean-only');
+    assert.equal(legacy.cleanupWorktreesOnDismiss, 'none');
 
     const configured = applyConfigPatch(createDefaultConfig(), {
       repos: [
         makeRule({
           autoDismissOnClose: true,
           dismissDelayMinutes: 10,
-          cleanupWorktreesOnDismiss: 'none',
+          cleanupWorktreesOnDismiss: 'clean-only',
         }),
       ],
     }).repos[0]!;
     assert.equal(configured.autoDismissOnClose, true);
     assert.equal(configured.dismissDelayMinutes, 10);
-    assert.equal(configured.cleanupWorktreesOnDismiss, 'none');
+    assert.equal(configured.cleanupWorktreesOnDismiss, 'clean-only');
     assert.equal(redactConfig(createDefaultConfig()).repos.length, 0);
 
     for (const delay of [-1, 1.5, 1441, '5', null]) {

@@ -487,7 +487,7 @@ const commands = {
 
   'github:dismiss-closed': {
     description:
-      'Preview or explicitly dismiss tracked closed-PR groups [--repo owner/repo] [--dry-run=false] [--json]. Defaults to --dry-run.',
+      'Preview or explicitly dismiss tracked closed-PR groups with read-only worktree decisions [--repo owner/repo] [--dry-run=false] [--json]. Defaults to --dry-run; worktree cleanup defaults to none.',
     async run(ctx?: CliContext, api?: CliApi): Promise<string | number> {
       const { flags, positional } = parseFlags(ctx?.args ?? []);
       const registry = new SecretRegistry();
@@ -570,6 +570,19 @@ const commands = {
           lines.push(
             `  - ${item.repo}#${item.prNumber}: ${item.action}${item.chatId ? ` (chatId=${item.chatId})` : ''}${item.reason ? ` [${item.reason}]` : ''}`,
           );
+          const preview = item.worktreePreview;
+          if (preview) {
+            lines.push(`    Worktree cleanup policy: ${preview.policy}`);
+            for (const dir of preview.worktreesToClean) {
+              lines.push(`    Would clean linked worktree: ${dir}`);
+            }
+            for (const skipped of preview.worktreesSkipped) {
+              lines.push(
+                `    Would skip worktree: ${skipped.dir} [reason=${skipped.reason}${skipped.activeCount !== undefined ? `, activeCount=${skipped.activeCount}` : ''}]${skipped.error ? ` - ${skipped.error}` : ''}`,
+              );
+            }
+            if (preview.warning) lines.push(`    WARN: ${preview.warning}`);
+          }
         }
         for (const error of result.errors) lines.push(`  ERROR: ${error}`);
         if (!result.ok) {

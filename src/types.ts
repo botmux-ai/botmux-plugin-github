@@ -461,6 +461,32 @@ export interface AdoptGroupsResult {
   errors: string[];
 }
 
+export type DismissWorktreePreviewSkipReason =
+  | 'cleanup_disabled'
+  | 'preview_incomplete'
+  | 'not_found'
+  | 'not_a_worktree'
+  | 'main_worktree'
+  | 'identity_changed'
+  | 'busy'
+  | 'dirty'
+  | 'unpushed'
+  | 'unpushed_unknown'
+  | 'dirty_and_unpushed'
+  | 'failed';
+
+export interface DismissWorktreeCleanupPreview {
+  policy: WorktreeCleanupMode;
+  worktreesToClean: string[];
+  worktreesSkipped: Array<{
+    dir: string;
+    reason: DismissWorktreePreviewSkipReason;
+    activeCount?: number;
+    error?: string;
+  }>;
+  warning?: string;
+}
+
 export interface DismissClosedItem {
   repo: string;
   prNumber: number;
@@ -468,6 +494,7 @@ export interface DismissClosedItem {
   action: 'would_dismiss' | 'dismissed' | 'skipped' | 'failed';
   reason?: string;
   dismissOutcome?: PrGroupDismissOutcome;
+  worktreePreview?: DismissWorktreeCleanupPreview;
 }
 
 export interface DismissClosedResult {
@@ -532,7 +559,7 @@ export const DEFAULT_AUTHOR_INVITE_RESOLVER_TIMEOUT_MS = 15_000;
 export const DEFAULT_POST_HOOK_TIMEOUT_MS = 30_000;
 export const DEFAULT_DISMISS_DELAY_MINUTES = 0;
 export const MAX_DISMISS_DELAY_MINUTES = 1_440;
-export const DEFAULT_CLEANUP_WORKTREES_ON_DISMISS: WorktreeCleanupMode = 'clean-only';
+export const DEFAULT_CLEANUP_WORKTREES_ON_DISMISS: WorktreeCleanupMode = 'none';
 export const MAX_POST_HOOKS_PER_REPO = 16;
 export const MAX_POST_HOOK_ARGS = 32;
 export const PLUGIN_ID = 'github';

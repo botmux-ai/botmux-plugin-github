@@ -135,20 +135,20 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
     const preset = createPresetRuleDraft('cli_creator');
     assert.equal(preset.autoDismissOnClose, false);
     assert.equal(preset.dismissDelayMinutesText, '0');
-    assert.equal(preset.cleanupWorktreesOnDismiss, 'clean-only');
+    assert.equal(preset.cleanupWorktreesOnDismiss, 'none');
 
     const customized = {
       ...preset,
       repo: 'acme/auto-dismiss',
       autoDismissOnClose: true,
       dismissDelayMinutesText: '5',
-      cleanupWorktreesOnDismiss: 'none' as const,
+      cleanupWorktreesOnDismiss: 'clean-only' as const,
     };
     assert.equal(validateRuleDraft(customized, [], null), null);
     const rule = validateRepoRule(draftToRule(customized), 0);
     assert.equal(rule.autoDismissOnClose, true);
     assert.equal(rule.dismissDelayMinutes, 5);
-    assert.equal(rule.cleanupWorktreesOnDismiss, 'none');
+    assert.equal(rule.cleanupWorktreesOnDismiss, 'clean-only');
     assert.deepEqual(validateRepoRule(draftToRule(ruleToDraft(rule)), 0), rule);
     assert.equal(countCustomizedAdvancedFields(customized), 3);
     assert.ok(validateRuleDraft({ ...customized, dismissDelayMinutesText: '1.5' }, [], null));

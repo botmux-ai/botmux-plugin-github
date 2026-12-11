@@ -2023,15 +2023,15 @@ export default function GitHubPluginDashboard(props: {
                                 cleanupWorktreesOnDismiss: e.target.value,
                               }),
                           },
-                          h('option', { value: 'clean-only' }, '仅干净且无其他活跃会话占用（默认）'),
-                          h('option', { value: 'none' }, '不清理 worktree'),
+                          h('option', { value: 'none' }, '不清理 worktree（默认）'),
+                          h('option', { value: 'clean-only' }, '显式开启：仅干净且无其他活跃会话占用'),
                         ),
                       ),
                     ),
                     h(
                       'div',
                       { style: STYLES.hint },
-                      '仅解散飞书/Lark 群，Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。worktree 清理仅移除无其他活跃会话且工作区干净、无未推送改动的 linked worktree；脏目录或仍有占用的目录会自动跳过。延迟窗口内 PR 重新打开会立即取消收尾。',
+                      '仅解散飞书/Lark 群，Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。默认不清理 worktree；只有显式选择 clean-only 才会移除无其他活跃会话且工作区干净、无未推送改动的 linked worktree，脏目录、未推送状态未知或仍有占用的目录会自动跳过。延迟窗口内 PR 重新打开会立即取消收尾。',
                     ),
                   )
                 : null,
