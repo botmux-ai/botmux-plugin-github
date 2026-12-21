@@ -50,7 +50,11 @@ import {
 } from '../host/bridge.ts';
 import type { DiscoveryOptions } from '../host/discovery.ts';
 import type { LarkOpenApiClient } from '../host/lark.ts';
-import type { AuthorInviteService, SubprocessExecFn } from '../host/author-invite.ts';
+import {
+  isAuthorInviteRetryDue,
+  type AuthorInviteService,
+  type SubprocessExecFn,
+} from '../host/author-invite.ts';
 import { SecretRegistry, defaultSecretRegistry, formatSafeError } from '../security/redact.ts';
 import { buildKickoffPrompt, renderSafeGroupName } from '../security/sanitize.ts';
 import { buildNewCommitMessage, buildPrClosedMessage, evaluateRepoRule } from './rules.ts';
@@ -1455,6 +1459,61 @@ export class GitHubWatcher {
     };
   }
 
+  private async handlePeriodicAuthorInviteRetry(
+    rule: RepoRule,
+    pr: PullRequestInfo,
+    group: PrGroupRecord,
+    guard?: GenerationGuard,
+  ): Promise<SyncActionPreview> {
+    this.assertGenerationCurrent(guard);
+    if (!group.chatId) {
+      return {
+        repo: rule.repo,
+        prNumber: pr.number,
+        action: 'skip_filtered',
+        reason: 'author_invite_retry_without_chat',
+      };
+    }
+    const state = await this.stateStore.load();
+    const { github, bridge } = this.ensureClients(state.rateLimits);
+    try {
+      const outcome = await bridge.ensureAuthorInvitedForExistingGroup({
+        rule,
+        pr,
+        chatId: group.chatId,
+        githubClient: github,
+        trigger: 'periodic_retry',
+      });
+      this.assertGenerationCurrent(guard);
+      return {
+        repo: rule.repo,
+        prNumber: pr.number,
+        action: 'retry_author_invite',
+        reason: outcome ? `author_invite_${outcome.status}` : 'author_invite_retry_skipped',
+        chatId: group.chatId,
+      };
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      await this.stateStore
+        .appendEvent({
+          level: 'warn',
+          kind: 'author_invite_periodic_retry_error',
+          repo: rule.repo,
+          prNumber: pr.number,
+          chatId: group.chatId,
+          message: `Automatic author invite retry failed without blocking PR polling: ${formatSafeError(err, this.registry)}`,
+        })
+        .catch(() => {});
+      return {
+        repo: rule.repo,
+        prNumber: pr.number,
+        action: 'retry_author_invite',
+        reason: 'author_invite_retry_error',
+        chatId: group.chatId,
+      };
+    }
+  }
+
   private async handleNewCommit(
     rule: RepoRule,
     pr: PullRequestInfo,
@@ -1930,6 +1989,13 @@ export class GitHubWatcher {
           g.status !== 'closed' &&
           !isPrGroupComplete(g, rule),
       );
+      const hasDueAuthorInviteRetry = Object.values(state.prGroups).some(
+        g =>
+          normalizeRepoKey(g.repo) === repoKey &&
+          g.status === 'active' &&
+          rule.authorInvite?.enabled === true &&
+          isAuthorInviteRetryDue(g.authorInvite, this.now()),
+      );
 
       // Infer previousPageCount from open knownPrs on legacy state.json lacking lastPageCount
       let inferredPageCount = repoState.lastPageCount;
@@ -1947,6 +2013,7 @@ export class GitHubWatcher {
         !opts?.bypassEtag &&
         !filtersChanged &&
         !hasIncompleteGroups &&
+        !hasDueAuthorInviteRetry &&
         Boolean(repoState.baselineCapturedAt);
 
       let listRes;
@@ -2192,10 +2259,24 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handleNewCommit(rule, pr, existingGroup.lastHeadSha, dryRun, g),
           );
+          continue;
+        }
+
+        // Case 5: A transient group-setup invite failure retries on the normal polling cadence,
+        // even for a single-commit PR. The bridge rechecks eligibility under the per-PR lock.
+        if (
+          !dryRun &&
+          existingGroup?.status === 'active' &&
+          rule.authorInvite?.enabled === true &&
+          isAuthorInviteRetryDue(existingGroup.authorInvite, this.now())
+        ) {
+          await runQueuedPr(pr.number, g =>
+            this.handlePeriodicAuthorInviteRetry(rule, pr, existingGroup, g),
+          );
         }
       }
 
-      // Case 5: ALL non-closed groups missing from a non-truncated open PR scan
+      // Case 6: ALL non-closed groups missing from a non-truncated open PR scan
       // (keeps prGroups in sync even when onPrClosed is false or group was stuck in creating!)
       if (!listRes.truncated && this.isGenerationCurrent(pollGen, signal)) {
         for (const group of Object.values(state.prGroups)) {

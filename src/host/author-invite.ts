@@ -3,6 +3,7 @@ import type {
   AuthorInviteConfig,
   AuthorInviteLarkDocxTableConfig,
   AuthorInviteResolverCommandConfig,
+  PrAuthorInviteState,
   PullRequestInfo,
   RepoRule,
 } from '../types.ts';
@@ -28,6 +29,17 @@ import {
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MAX_DOCX_PAGES = 100;
 const MAX_MEMBER_PAGES = 100;
+const LARK_CLI_MAX_ATTEMPTS = 3;
+const LARK_CLI_RETRY_DELAYS_MS = [500, 1500] as const;
+export const AUTHOR_INVITE_MAX_AUTO_RETRIES = 5;
+export const AUTHOR_INVITE_RETRY_BACKOFF_MS = [
+  3 * 60_000,
+  6 * 60_000,
+  12 * 60_000,
+  24 * 60_000,
+  48 * 60_000,
+] as const;
+export const DOCX_ROSTER_MAX_STALE_MS = 24 * 60 * 60_000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const GITHUB_PROFILE_URL_RE =
@@ -156,6 +168,94 @@ interface LarkCliApiResponse {
   code: number | string;
   msg: string;
   data?: Record<string, unknown>;
+  type?: string;
+  subtype?: string;
+}
+
+export interface AuthorInviteErrorDescriptor {
+  code?: string | number;
+  message?: string;
+  error?: string;
+  type?: string;
+  subtype?: string;
+}
+
+const PERMANENT_AUTHOR_INVITE_CODES = new Set([
+  'lark_user_unavailable',
+  'lark_cli_not_found',
+  'invalid_id_list',
+  'invalid_document_id',
+  'roster_table_structure',
+  'roster_table_merged_cells',
+  'pagination_loop',
+  'pagination_cap',
+]);
+const TRANSIENT_LARK_CODES = new Set([429, 500, 502, 503, 504, 99991400, 99991401]);
+
+/**
+ * Conservative transient-error classifier shared by CLI retries, stale roster fallback,
+ * and polling backfill. Unknown and permanent failures stay fail-closed and are not retried.
+ */
+export function isTransientAuthorInviteError(err: AuthorInviteErrorDescriptor): boolean {
+  const codeText = err.code === undefined ? '' : String(err.code).trim().toLowerCase();
+  const text = [err.type, err.subtype, err.message, err.error]
+    .filter((part): part is string => typeof part === 'string' && part.length > 0)
+    .join('\n');
+  const lower = text.toLowerCase();
+
+  if (
+    PERMANENT_AUTHOR_INVITE_CODES.has(codeText) ||
+    /^(?:400|401|403|404|409|422)$/.test(codeText) ||
+    /invalid_id_list|roster_table_(?:structure|merged_cells)|lark_user_unavailable/.test(lower) ||
+    /permission denied|forbidden|invalid (?:argument|parameter|request|member id)/i.test(text) ||
+    /requesting user|needs this user|not logged in|no user token|login required/i.test(text)
+  ) {
+    return false;
+  }
+
+  if (/^\d+$/.test(codeText) && TRANSIENT_LARK_CODES.has(Number(codeText))) {
+    return true;
+  }
+
+  return (
+    /\b(?:unexpected[ -]?)?eof\b/i.test(text) ||
+    /\beconnreset\b|\betimedout\b|\beconnrefused\b|\beai_again\b|\benetunreach\b/i.test(text) ||
+    /socket hang up|\bkilled\b|\bsigterm\b|\btimed? ?out\b|\btimeout\b/i.test(text) ||
+    /\bhttp(?: status)?[ :_-]*429\b|\bhttp(?: status)?[ :_-]*5\d{2}\b/i.test(text) ||
+    /\b(?:429|5\d{2})\s+(?:error|status|service|server|bad|gateway)/i.test(text) ||
+    /rate[ -]?limit|too many requests|frequency limit|system busy|service unavailable|internal server error|bad gateway|gateway timeout/i.test(
+      text,
+    ) ||
+    /rate[ -]?limit|too_many_requests|server_error|service_unavailable|internal_error/i.test(codeText) ||
+    /rate[ -]?limit|too_many_requests|server_error|service_unavailable|internal_error/i.test(lower)
+  );
+}
+
+export function isAuthorInviteRetryDue(
+  invite: PrAuthorInviteState | undefined,
+  nowMs: number,
+): boolean {
+  if (
+    invite?.status !== 'failed' ||
+    !isTransientAuthorInviteError({ code: invite.code, message: invite.error })
+  ) {
+    return false;
+  }
+  const retryCount =
+    typeof invite.retryCount === 'number' && Number.isFinite(invite.retryCount)
+      ? Math.max(0, Math.floor(invite.retryCount))
+      : 0;
+  if (retryCount >= AUTHOR_INVITE_MAX_AUTO_RETRIES) return false;
+  if (!invite.nextRetryAt) return true;
+  const nextRetryMs = Date.parse(invite.nextRetryAt);
+  return !Number.isFinite(nextRetryMs) || nowMs >= nextRetryMs;
+}
+
+export function authorInviteRetryDelayMs(retryCount: number): number | undefined {
+  const index = Math.max(0, Math.floor(retryCount));
+  return index < AUTHOR_INVITE_RETRY_BACKOFF_MS.length
+    ? AUTHOR_INVITE_RETRY_BACKOFF_MS[index]
+    : undefined;
 }
 
 function safeDecodeUri(raw: string): string {
@@ -166,28 +266,43 @@ function safeDecodeUri(raw: string): string {
   }
 }
 
+function isStandaloneUpdateNotice(value: unknown): boolean {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Object.hasOwn(value, '_notice') &&
+      Object.keys(value).every(key => key === '_notice'),
+  );
+}
+
 function parseJsonFromStdout(stdout: string): unknown | undefined {
   const trimmed = stdout.trim();
   if (!trimmed) return undefined;
   try {
-    return JSON.parse(trimmed);
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!isStandaloneUpdateNotice(parsed)) return parsed;
   } catch {
-    // Fallback: scan lines from the end in case a wrapper printed leading info lines
-    const lines = trimmed
-      .split(/\r?\n/)
-      .map(l => l.trim())
-      .filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!;
-      if (!line.startsWith('{') && !line.startsWith('[')) continue;
-      try {
-        return JSON.parse(line);
-      } catch {
-        // Keep scanning
-      }
-    }
-    return undefined;
+    // Fallback below handles wrapper output around the JSON payload.
   }
+
+  // Scan lines from the end in case a wrapper printed leading info lines. A standalone
+  // update notice is noise, not a successful API envelope; keep looking for the real result.
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.startsWith('{') && !line.startsWith('[')) continue;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (!isStandaloneUpdateNotice(parsed)) return parsed;
+    } catch {
+      // Keep scanning
+    }
+  }
+  return undefined;
 }
 
 const HOST_SENSITIVE_ENV_RE = /^BOTMUX_[A-Z0-9_]*(?:TOKEN|SECRET|AUTH|PASSWORD|CREDENTIAL|PRIVATE_KEY)$/;
@@ -201,11 +316,7 @@ export function makeSanitizedChildEnv(): Record<string, string | undefined> {
   return env;
 }
 
-/**
- * Invokes `lark-cli api <METHOD> /open-apis<pathname> --as user` safely with `shell: false`.
- * Supports both lark-cli v1 `{ ok, data, error }` and raw Open API `{ code, msg, data }` JSON envelopes.
- */
-async function callLarkCliUserApi(opts: {
+interface LarkCliCallOptions {
   exec: SubprocessExecFn;
   bin: string;
   profile?: string;
@@ -215,19 +326,25 @@ async function callLarkCliUserApi(opts: {
   body?: unknown;
   timeoutMs?: number;
   registry: SecretRegistry;
-}): Promise<LarkCliApiResponse> {
-  const args: string[] = [];
-  if (opts.profile) {
-    args.push('--profile', opts.profile);
-  }
-  args.push('api', opts.method, `/open-apis${opts.pathname}`, '--as', 'user');
-  if (opts.query && Object.keys(opts.query).length > 0) {
-    args.push('--params', JSON.stringify(opts.query));
-  }
-  if (opts.body !== undefined) {
-    args.push('--data', '-');
-  }
+  sleep?: (ms: number) => Promise<void>;
+  /** For a mutating call, return true only after a readback proves a retry is safe. */
+  beforeRetry?: () => Promise<boolean>;
+}
 
+function isLarkUserUnavailableText(text: string): boolean {
+  return /requesting user|needs this user|not logged in|authorization|no user token|login required/i.test(
+    text,
+  );
+}
+
+/**
+ * Invokes `lark-cli api <METHOD> /open-apis<pathname> --as user` safely with `shell: false`.
+ * Supports both lark-cli v1 `{ ok, data, error }` and raw Open API `{ code, msg, data }` JSON envelopes.
+ */
+async function invokeLarkCliUserApiOnce(
+  opts: LarkCliCallOptions,
+  args: string[],
+): Promise<LarkCliApiResponse> {
   const res = await opts.exec(opts.bin, args, {
     timeoutMs: opts.timeoutMs ?? 60_000,
     maxBufferBytes: 16 * 1024 * 1024,
@@ -242,17 +359,22 @@ async function callLarkCliUserApi(opts: {
     );
   }
 
-  const parsed = parseJsonFromStdout(res.stdout);
+  const stdoutParsed = parseJsonFromStdout(res.stdout);
+  const parsed =
+    stdoutParsed && typeof stdoutParsed === 'object' && !Array.isArray(stdoutParsed)
+      ? stdoutParsed
+      : parseJsonFromStdout(res.stderr);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const diag = opts.registry.redactString(
-      (res.stdout.trim() || res.stderr.trim() || res.errorCode || `exit ${res.exitCode}`).slice(
-        -300,
-      ),
-    );
-    const noUser =
-      /requesting user|needs this user|not logged in|authorization|no user token|login required/i.test(
-        diag,
-      );
+    const diagnosticParts = [
+      res.stderr.trim(),
+      res.stdout.trim(),
+      res.errorCode,
+      res.killed ? 'killed' : '',
+      res.signal ?? '',
+      `exit ${res.exitCode}`,
+    ].filter(Boolean);
+    const diag = opts.registry.redactString(diagnosticParts.join(' | ')).slice(0, 1200);
+    const noUser = isLarkUserUnavailableText(diag);
     throw new RosterError(
       noUser ? 'lark_user_unavailable' : 'lark_cli_no_json',
       noUser
@@ -262,10 +384,14 @@ async function callLarkCliUserApi(opts: {
   }
 
   const obj = parsed as Record<string, unknown>;
+  const objectData = (value: unknown): Record<string, unknown> | undefined =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  let response: LarkCliApiResponse;
   if (obj.ok === false) {
-    const errObj =
-      obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : {};
-    const rawCode = errObj.code;
+    const errObj = objectData(obj.error) ?? {};
+    const rawCode = errObj.code ?? errObj.subtype ?? errObj.type ?? obj.code;
     const code =
       typeof rawCode === 'number' || typeof rawCode === 'string' ? rawCode : 'lark_cli_error';
     const rawMsg =
@@ -273,34 +399,121 @@ async function callLarkCliUserApi(opts: {
         ? errObj.message
         : typeof errObj.msg === 'string'
           ? errObj.msg
-          : 'lark-cli API request failed';
-    const data =
-      errObj.data && typeof errObj.data === 'object'
-        ? (errObj.data as Record<string, unknown>)
-        : undefined;
-    return {
+          : typeof obj.error === 'string'
+            ? obj.error
+            : typeof obj.msg === 'string'
+              ? obj.msg
+              : 'lark-cli API request failed';
+    const safeMsg = opts.registry.redactString(rawMsg);
+    const errorKind = [errObj.type, errObj.subtype]
+      .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+      .join('/');
+    response = {
       ok: false,
       code,
-      msg: opts.registry.redactString(rawMsg),
-      data,
+      msg: errorKind ? `${safeMsg} [${opts.registry.redactString(errorKind)}]` : safeMsg,
+      data: objectData(errObj.data) ?? objectData(obj.data),
+      ...(typeof errObj.type === 'string' ? { type: errObj.type } : {}),
+      ...(typeof errObj.subtype === 'string' ? { subtype: errObj.subtype } : {}),
     };
-  }
-
-  if (typeof obj.code === 'number') {
-    const data =
-      obj.data && typeof obj.data === 'object'
-        ? (obj.data as Record<string, unknown>)
-        : undefined;
-    const msg = typeof obj.msg === 'string' ? opts.registry.redactString(obj.msg) : '';
-    if (obj.code !== 0) {
-      return { ok: false, code: obj.code, msg: msg || 'Lark API error', data };
+  } else {
+    const rawCode = obj.code;
+    if (
+      (typeof rawCode === 'number' || typeof rawCode === 'string') &&
+      String(rawCode).trim() !== ''
+    ) {
+      const msg = typeof obj.msg === 'string' ? opts.registry.redactString(obj.msg) : '';
+      const ok = rawCode === 0 || rawCode === '0';
+      response = {
+        ok,
+        code: rawCode,
+        msg: msg || (ok ? 'success' : 'Lark API error'),
+        data: objectData(obj.data),
+      };
+    } else {
+      response = { ok: true, code: 0, msg: 'success', data: objectData(obj.data) };
     }
-    return { ok: true, code: 0, msg: msg || 'success', data };
   }
 
-  const data =
-    obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined;
-  return { ok: true, code: 0, msg: 'success', data };
+  if (!response.ok) {
+    const authDiagnostic = opts.registry.redactString(
+      [response.msg, response.type, response.subtype]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join('\n'),
+    );
+    if (isLarkUserUnavailableText(authDiagnostic)) {
+      throw new RosterError(
+        'lark_user_unavailable',
+        `lark-cli user identity unavailable (${String(response.code)}): ${response.msg}`,
+      );
+    }
+  }
+  return response;
+}
+
+/**
+ * Supports stdout/stderr envelopes and bounded transient retry. GETs are always safe to retry;
+ * mutating calls retry only after `beforeRetry` proves safety through an authoritative readback.
+ */
+async function callLarkCliUserApi(opts: LarkCliCallOptions): Promise<LarkCliApiResponse> {
+  const args: string[] = [];
+  if (opts.profile) {
+    args.push('--profile', opts.profile);
+  }
+  args.push('api', opts.method, `/open-apis${opts.pathname}`, '--as', 'user');
+  if (opts.query && Object.keys(opts.query).length > 0) {
+    args.push('--params', JSON.stringify(opts.query));
+  }
+  if (opts.body !== undefined) {
+    args.push('--data', '-');
+  }
+
+  const maxAttempts = opts.method === 'GET' || opts.beforeRetry ? LARK_CLI_MAX_ATTEMPTS : 1;
+  const sleep = opts.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const retryReadbackAllows = async (): Promise<boolean> => {
+    if (!opts.beforeRetry) return true;
+    try {
+      return await opts.beforeRetry();
+    } catch {
+      // An inconclusive mutating-call readback must never authorize a blind retry.
+      return false;
+    }
+  };
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await invokeLarkCliUserApiOnce(opts, args);
+      if (
+        response.ok ||
+        attempt >= maxAttempts ||
+        !isTransientAuthorInviteError({
+          code: response.code,
+          message: response.msg,
+          type: response.type,
+          subtype: response.subtype,
+        }) ||
+        !(await retryReadbackAllows())
+      ) {
+        return response;
+      }
+    } catch (err) {
+      const descriptor =
+        err instanceof RosterError
+          ? { code: err.code, message: err.message }
+          : {
+              code: (err as { code?: string | number })?.code,
+              message: formatSafeError(err, opts.registry),
+            };
+      if (
+        attempt >= maxAttempts ||
+        !isTransientAuthorInviteError(descriptor) ||
+        !(await retryReadbackAllows())
+      ) {
+        throw err;
+      }
+    }
+    await sleep(LARK_CLI_RETRY_DELAYS_MS[attempt - 1] ?? 1500);
+  }
 }
 
 /**
@@ -670,6 +883,7 @@ export class AuthorInviteService {
     docxCfg: AuthorInviteLarkDocxTableConfig,
     inviterFallback: { profile?: string; larkCliBin?: string },
     forceRefresh: boolean,
+    targetLoginLower: string,
   ): Promise<RosterMap> {
     if (!DOCX_DOCUMENT_ID_RE.test(docxCfg.documentId)) {
       throw new RosterError(
@@ -682,14 +896,53 @@ export class AuthorInviteService {
     const profile = docxCfg.profile ?? inviterFallback.profile;
     const ttlSec = docxCfg.cacheTtlSec ?? DEFAULT_AUTHOR_INVITE_CACHE_TTL_SEC;
     const cacheKey = `${bin}|${profile ?? ''}|${docxCfg.documentId}`;
+    const cached = ttlSec > 0 ? this.docxCache.get(cacheKey) : undefined;
 
-    if (!forceRefresh && ttlSec > 0) {
-      const cached = this.docxCache.get(cacheKey);
-      if (cached && this.now() - cached.fetchedAtMs < ttlSec * 1000) {
-        return cached.roster;
-      }
+    if (!forceRefresh && cached && this.now() - cached.fetchedAtMs < ttlSec * 1000) {
+      return cached.roster;
     }
 
+    try {
+      return await this.refreshLarkDocxRoster(docxCfg, bin, profile, cacheKey, ttlSec);
+    } catch (err) {
+      const code =
+        err instanceof RosterError
+          ? err.code
+          : (err as { code?: string | number } | null)?.code;
+      const message =
+        err instanceof RosterError ? err.message : formatSafeError(err, this.registry);
+      const cacheAgeMs = cached ? this.now() - cached.fetchedAtMs : Number.POSITIVE_INFINITY;
+      const cachedEntry =
+        cached && Object.hasOwn(cached.roster, targetLoginLower)
+          ? cached.roster[targetLoginLower]
+          : undefined;
+      const forcedRefreshCanUseEntry = Boolean(
+        cachedEntry?.openId &&
+          !cachedEntry.conflict &&
+          LARK_MEMBER_ID_RE.test(cachedEntry.openId),
+      );
+      if (
+        cached &&
+        ttlSec > 0 &&
+        cacheAgeMs >= 0 &&
+        cacheAgeMs <= DOCX_ROSTER_MAX_STALE_MS &&
+        isTransientAuthorInviteError({ code, message }) &&
+        (!forceRefresh || forcedRefreshCanUseEntry)
+      ) {
+        // Deliberately preserve fetchedAtMs: the next call must retry the failed refresh.
+        return cached.roster;
+      }
+      throw err;
+    }
+  }
+
+  private async refreshLarkDocxRoster(
+    docxCfg: AuthorInviteLarkDocxTableConfig,
+    bin: string,
+    profile: string | undefined,
+    cacheKey: string,
+    ttlSec: number,
+  ): Promise<RosterMap> {
     const blocks: unknown[] = [];
     let pageToken = '';
     const seenTokens = new Set<string>();
@@ -706,6 +959,7 @@ export class AuthorInviteService {
         pathname: `/docx/v1/documents/${encodeURIComponent(docxCfg.documentId)}/blocks`,
         query,
         registry: this.registry,
+        sleep: this.sleep,
       });
 
       if (!resp.ok) {
@@ -846,6 +1100,7 @@ export class AuthorInviteService {
             larkCliBin: config.inviter?.larkCliBin,
           },
           opts?.forceRefresh === true,
+          loginLower,
         );
         const entry = Object.hasOwn(roster, loginLower) ? roster[loginLower] : undefined;
         if (entry?.conflict) {
@@ -915,6 +1170,7 @@ export class AuthorInviteService {
         pathname: `/im/v1/chats/${encodeURIComponent(opts.chatId)}/members`,
         query,
         registry: this.registry,
+        sleep: this.sleep,
       });
 
       if (!resp.ok) {
@@ -984,6 +1240,7 @@ export class AuthorInviteService {
         body: { validity_period: opts.validityPeriod ?? 'year' },
         timeoutMs: 15_000,
         registry: this.registry,
+        sleep: this.sleep,
       });
       if (!resp.ok) return null;
       const rawLink = typeof resp.data?.share_link === 'string' ? resp.data.share_link : '';
@@ -1169,6 +1426,16 @@ export class AuthorInviteService {
         query: { member_id_type: memberIdType },
         body: { id_list: [memberId] },
         registry: this.registry,
+        sleep: this.sleep,
+        beforeRetry: async () => {
+          const current = await this.listChatMembersViaLarkCli({
+            bin,
+            profile,
+            chatId: opts.chatId,
+            memberIdType,
+          });
+          return !current.some(member => member.memberId === memberId);
+        },
       });
 
       if (readbackDelayMs > 0) {
