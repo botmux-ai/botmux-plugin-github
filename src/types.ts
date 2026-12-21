@@ -72,6 +72,10 @@ export interface PrAuthorInviteState {
   name?: string;
   code?: string | number;
   error?: string;
+  /** Number of automatic polling retries already attempted (not the initial group-setup attempt). */
+  retryCount?: number;
+  /** ISO timestamp before which the poller must not retry this invitation. */
+  nextRetryAt?: string;
   updatedAt: string;
 }
 
@@ -377,6 +381,7 @@ export interface SyncActionPreview {
     | 'create_group'
     | 'resume_group'
     | 'notify_new_commit'
+    | 'retry_author_invite'
     | 'notify_pr_closed'
     | 'schedule_dismiss'
     | 'dismiss_pr_group'

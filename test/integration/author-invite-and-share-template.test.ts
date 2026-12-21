@@ -509,6 +509,44 @@ describe('PR author auto-invite & custom share-link comment template end-to-end'
       assert.equal(resNoUser.record.authorInvite?.code, 'lark_user_unavailable');
       assert.equal(resNoUser.record.shareLinkPosted, true);
       assert.equal((commentsByPr.get(7) ?? []).length, 1);
+
+      // 8. Real group_setup with transient stderr EOF persists the first 3-minute retry tier,
+      // remains active, and still performs the idempotent share-link fallback.
+      const groupSetupNow = Date.now();
+      const transientSetupBridge = new HostBridge({
+        stateStore,
+        discovery: { botmuxHome, dataDir },
+        now: () => groupSetupNow,
+        larkCliExec: async () => ({
+          exitCode: 1,
+          stdout: '',
+          stderr: JSON.stringify({
+            ok: false,
+            error: {
+              type: 'network',
+              subtype: 'unexpected_eof',
+              code: 'NETWORK_EOF',
+              message: 'unexpected EOF while reading response',
+            },
+          }),
+        }),
+        sleep: async () => {},
+      });
+      const resTransientSetup = await transientSetupBridge.ensurePrReviewGroup({
+        rule: baseRule,
+        pr: makePr({ number: 8, author: 'InviteUser' }),
+        githubClient: ghClient,
+      });
+      assert.equal(resTransientSetup.record.status, 'active');
+      assert.equal(resTransientSetup.record.authorInvite?.status, 'failed');
+      assert.equal(resTransientSetup.record.authorInvite?.code, 'NETWORK_EOF');
+      assert.equal(resTransientSetup.record.authorInvite?.retryCount, 0);
+      assert.equal(
+        resTransientSetup.record.authorInvite?.nextRetryAt,
+        new Date(groupSetupNow + 3 * 60_000).toISOString(),
+      );
+      assert.equal(resTransientSetup.record.shareLinkPosted, true);
+      assert.equal((commentsByPr.get(8) ?? []).length, 1);
     } finally {
       await Promise.all([
         new Promise<void>(r => githubServer.close(() => r())),

@@ -51,7 +51,11 @@ import {
 import { LarkOpenApiClient, normalizeTrustedLarkShareLink } from './lark.ts';
 import { previewCleanOnlyWorktrees } from './worktree-preview.ts';
 import {
+  AUTHOR_INVITE_MAX_AUTO_RETRIES,
   AuthorInviteService,
+  authorInviteRetryDelayMs,
+  isAuthorInviteRetryDue,
+  isTransientAuthorInviteError,
   type AuthorInviteOutcome,
   type SubprocessExecFn,
 } from './author-invite.ts';
@@ -1433,11 +1437,12 @@ export class HostBridge {
     pr: PullRequestInfo;
     chatId: string;
     outcome: AuthorInviteOutcome;
-    trigger: 'group_setup' | 'new_commit';
+    trigger: 'group_setup' | 'new_commit' | 'periodic_retry';
   }): Promise<PrGroupRecord | undefined> {
     const { rule, pr, chatId, outcome, trigger } = opts;
     const prKey = makePrKey(rule.repo, pr.number);
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     const inviteState: PrAuthorInviteState = {
       status: outcome.status,
@@ -1453,6 +1458,27 @@ export class HostBridge {
     const updatedRecord = await this.stateStore.update(state => {
       const cur = state.prGroups[prKey];
       if (!cur) return undefined;
+      const previous = cur.authorInvite;
+      if (
+        outcome.status === 'failed' &&
+        isTransientAuthorInviteError({ code: outcome.code, message: outcome.error })
+      ) {
+        const previousRetryCount =
+          previous?.status === 'failed' &&
+          typeof previous.retryCount === 'number' &&
+          Number.isFinite(previous.retryCount)
+            ? Math.max(0, Math.floor(previous.retryCount))
+            : 0;
+        const retryCount = Math.min(
+          AUTHOR_INVITE_MAX_AUTO_RETRIES,
+          trigger === 'periodic_retry' ? previousRetryCount + 1 : previousRetryCount,
+        );
+        inviteState.retryCount = retryCount;
+        const delayMs = authorInviteRetryDelayMs(retryCount);
+        if (retryCount < AUTHOR_INVITE_MAX_AUTO_RETRIES && delayMs !== undefined) {
+          inviteState.nextRetryAt = new Date(nowMs + delayMs).toISOString();
+        }
+      }
       cur.authorInvite = inviteState;
       if (outcome.status === 'already' || outcome.status === 'invited') {
         if (skipWhenInGroup && !cur.shareLinkPosted) {
@@ -1543,6 +1569,8 @@ export class HostBridge {
           ...(outcome.openId ? { openId: outcome.openId } : {}),
           ...(outcome.code !== undefined ? { code: outcome.code } : {}),
           ...(outcome.invalidIdList?.length ? { invalidIdList: outcome.invalidIdList } : {}),
+          ...(inviteState.retryCount !== undefined ? { retryCount: inviteState.retryCount } : {}),
+          ...(inviteState.nextRetryAt ? { nextRetryAt: inviteState.nextRetryAt } : {}),
         },
       });
     }
@@ -2316,7 +2344,9 @@ export class HostBridge {
     pr: PullRequestInfo;
     chatId: string;
     githubClient: GitHubClient;
-    trigger?: 'new_commit';
+    trigger?: 'new_commit' | 'periodic_retry';
+    /** Rechecked after the per-PR lock/state reload to block stale in-flight invitations. */
+    liveGuard?: () => boolean;
   }): Promise<AuthorInviteOutcome | null> {
     if (opts.rule.authorInvite?.enabled !== true) {
       return null;
@@ -2332,7 +2362,9 @@ export class HostBridge {
       pr: PullRequestInfo;
       chatId: string;
       githubClient: GitHubClient;
-      trigger?: 'new_commit';
+      trigger?: 'new_commit' | 'periodic_retry';
+      /** Rechecked after the per-PR lock/state reload to block stale in-flight invitations. */
+      liveGuard?: () => boolean;
     },
     prLock: { verifyOwned(): Promise<boolean> },
   ): Promise<AuthorInviteOutcome | null> {
@@ -2341,7 +2373,18 @@ export class HostBridge {
 
     // Reload fresh state AFTER acquiring per-PR lock!
     const state = await this.stateStore.load();
+    // The watcher may have hot-reloaded while this call waited for the lock. Never allow a
+    // stale periodic task to cross this final side-effect boundary with a disabled live rule.
+    if (opts.liveGuard && !opts.liveGuard()) return null;
     const existing = state.prGroups[prKey];
+    if (
+      opts.trigger === 'periodic_retry' &&
+      (existing?.status !== 'active' ||
+        existing.chatId !== chatId ||
+        !isAuthorInviteRetryDue(existing.authorInvite, this.now()))
+    ) {
+      return null;
+    }
     if (
       existing?.authorInvite &&
       (existing.authorInvite.status === 'already' || existing.authorInvite.status === 'invited') &&
