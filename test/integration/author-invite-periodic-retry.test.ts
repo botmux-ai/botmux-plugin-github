@@ -1,5 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import type {
   PluginConfig,
   PrAuthorInviteState,
+  PrGroupRecord,
   PullRequestInfo,
   RepoRule,
 } from '../../src/types.ts';
@@ -16,7 +18,9 @@ import type {
   AuthorInviteOutcome,
   AuthorInviteService,
 } from '../../src/host/author-invite.ts';
-import { makeShareLinkCommentMarker } from '../../src/host/bridge.ts';
+import { HostBridge, makeShareLinkCommentMarker } from '../../src/host/bridge.ts';
+import type { GitHubClient } from '../../src/github/client.ts';
+import { acquireSecureLock } from '../../src/security/fs.ts';
 
 const REPO = 'acme/example-repo';
 const PR_NUMBER = 70;
@@ -109,6 +113,7 @@ async function createHarness(opts: {
   const stateStore = new StateStore(pluginHome);
   let now = START_MS;
   let openPrs = [makePr()];
+  let etagVersion = 1;
   let inviteCalls = 0;
   let createCommentCalls = 0;
   const listRequestEtags: Array<string | undefined> = [];
@@ -126,8 +131,9 @@ async function createHarness(opts: {
       if (req.method === 'GET' && req.url?.startsWith(`/repos/${REPO}/pulls?`)) {
         const etag = req.headers['if-none-match'];
         listRequestEtags.push(typeof etag === 'string' ? etag : undefined);
-        res.setHeader('ETag', '"synthetic-open-prs-v1"');
-        if (etag === '"synthetic-open-prs-v1"') {
+        const currentEtag = `"synthetic-open-prs-v${etagVersion}"`;
+        res.setHeader('ETag', currentEtag);
+        if (etag === currentEtag) {
           res.writeHead(304);
           res.end();
           return;
@@ -232,7 +238,10 @@ async function createHarness(opts: {
     getCommentCount: () => comments.length,
     setNow: (value: number) => { now = value; },
     getNow: () => now,
-    setOpenPrs: (prs: PullRequestInfo[]) => { openPrs = prs; },
+    setOpenPrs: (prs: PullRequestInfo[]) => {
+      openPrs = prs;
+      etagVersion++;
+    },
     cleanup: async () => {
       await new Promise<void>(resolve => githubServer.close(() => resolve()));
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -397,6 +406,251 @@ it('never auto-retries permanent invalid_id_list failures or PRs that are no lon
     assert.equal(harness.getCreateCommentCalls(), 0);
     assert.equal(harness.getCommentCount(), 1);
   } finally {
+    await harness.cleanup();
+  }
+});
+
+it('resets an exhausted retry budget on close → reopen and backfills on the next poll', async () => {
+  const harness = await createHarness({
+    initialInvite: {
+      status: 'failed',
+      login: 'AliceDev',
+      code: 'ECONNRESET',
+      error: 'socket hang up after ECONNRESET',
+      retryCount: 5,
+      updatedAt: new Date(START_MS).toISOString(),
+    },
+    invite: async () => ({
+      status: 'invited',
+      login: 'AliceDev',
+      openId: 'ou_test_alice',
+      name: 'Synthetic User',
+    }),
+  });
+  try {
+    harness.setOpenPrs([]);
+    await harness.watcher.sync();
+    const closed = (await harness.stateStore.load()).prGroups[PR_KEY];
+    assert.equal(closed?.status, 'closed');
+    assert.equal(closed?.authorInvite?.retryCount, 5);
+
+    harness.setOpenPrs([makePr()]);
+    await harness.watcher.sync();
+    const reopened = (await harness.stateStore.load()).prGroups[PR_KEY];
+    assert.equal(reopened?.status, 'active');
+    assert.equal(reopened?.lifecycleGeneration, 2);
+    assert.equal(reopened?.authorInvite?.retryCount, 0);
+    assert.equal(reopened?.authorInvite?.nextRetryAt, undefined);
+    assert.equal(harness.getInviteCalls(), 0, 'direct reactivation itself does not invite');
+
+    const retried = await harness.watcher.sync();
+    assert.ok(retried.actions.some(action => action.action === 'retry_author_invite'));
+    assert.equal(harness.getInviteCalls(), 1, 'the new lifecycle must restore automatic retry eligibility');
+    const invited = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
+    assert.equal(invited?.status, 'invited');
+    assert.equal(invited?.retryCount, undefined);
+    assert.equal(invited?.nextRetryAt, undefined);
+    assert.equal(harness.getCreateCommentCalls(), 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+it('blocks an in-flight periodic retry when reload disables authorInvite during the state-read window', async () => {
+  const harness = await createHarness({
+    initialInvite: {
+      status: 'failed',
+      login: 'AliceDev',
+      code: 'NETWORK_EOF',
+      error: 'unexpected EOF',
+      retryCount: 0,
+      nextRetryAt: new Date(START_MS - 1).toISOString(),
+      updatedAt: new Date(START_MS).toISOString(),
+    },
+    invite: async () => {
+      throw new Error('disabled live rule must not reach the invite service');
+    },
+  });
+  const originalLoad = harness.stateStore.load.bind(harness.stateStore);
+  let releaseGate: (() => void) | undefined;
+  const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+  let markPaused: (() => void) | undefined;
+  const paused = new Promise<void>(resolve => { markPaused = resolve; });
+  let shouldPause = true;
+  const current = harness.watcher.getConfig();
+  const currentRule = current.repos[0]!;
+  const group = (await originalLoad()).prGroups[PR_KEY]!;
+  const internal = harness.watcher as unknown as {
+    generation: number;
+    generationAbort: AbortController;
+    handlePeriodicAuthorInviteRetry(
+      rule: RepoRule,
+      pr: PullRequestInfo,
+      group: PrGroupRecord,
+      guard: { gen: number; repoKey: string; signal: AbortSignal },
+    ): Promise<unknown>;
+  };
+  try {
+    harness.stateStore.load = async () => {
+      if (shouldPause) {
+        shouldPause = false;
+        markPaused?.();
+        await gate;
+      }
+      return originalLoad();
+    };
+    const handlerPromise = internal.handlePeriodicAuthorInviteRetry(
+      currentRule,
+      makePr(),
+      group,
+      {
+        gen: internal.generation,
+        repoKey: REPO,
+        signal: internal.generationAbort.signal,
+      },
+    );
+    await paused;
+    await harness.watcher.reloadConfig({
+      ...current,
+      repos: [{
+        ...currentRule,
+        authorInvite: { ...currentRule.authorInvite!, enabled: false },
+      }],
+    });
+    releaseGate?.();
+    await assert.rejects(
+      handlerPromise,
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+    assert.equal(harness.getInviteCalls(), 0);
+  } finally {
+    releaseGate?.();
+    harness.stateStore.load = originalLoad;
+    await harness.cleanup();
+  }
+});
+
+it('rechecks liveGuard after the per-PR lock wait and never invites after disable', async () => {
+  const harness = await createHarness({
+    initialInvite: {
+      status: 'failed',
+      login: 'AliceDev',
+      code: 'NETWORK_EOF',
+      error: 'unexpected EOF',
+      retryCount: 0,
+      nextRetryAt: new Date(START_MS - 1).toISOString(),
+      updatedAt: new Date(START_MS).toISOString(),
+    },
+    invite: async () => transientFailure(),
+  });
+  let liveEnabled = true;
+  let inviteCalls = 0;
+  const service = {
+    inviteAuthorToGroup: async (): Promise<AuthorInviteOutcome> => {
+      inviteCalls++;
+      return {
+        status: 'invited',
+        login: 'AliceDev',
+        openId: 'ou_test_alice',
+      };
+    },
+  } as unknown as AuthorInviteService;
+  const bridge = new HostBridge({
+    stateStore: harness.stateStore,
+    authorInviteService: service,
+    now: () => START_MS,
+  });
+  const lockHash = createHash('sha256').update(PR_KEY).digest('hex').slice(0, 24);
+  const lockPath = join(harness.stateStore.pluginHome, 'locks', `pr-${lockHash}.lock`);
+  const heldLock = await acquireSecureLock(lockPath, {
+    timeoutMs: 1_000,
+    staleMs: 90_000,
+    pollMs: 10,
+    heartbeatIntervalMs: 0,
+    now: () => START_MS,
+  });
+  try {
+    const pending = bridge.ensureAuthorInvitedForExistingGroup({
+      rule: makeRule(),
+      pr: makePr(),
+      chatId: CHAT_ID,
+      githubClient: {} as GitHubClient,
+      trigger: 'periodic_retry',
+      liveGuard: () => liveEnabled,
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    liveEnabled = false;
+    await heldLock.release();
+    const outcome = await pending;
+    assert.equal(outcome, null);
+    assert.equal(inviteCalls, 0, 'the final lock-inner live guard must block the side effect');
+  } finally {
+    await heldLock.release();
+    await harness.cleanup();
+  }
+});
+
+it('rechecks retry eligibility under the per-PR lock across overlapping HostBridge calls', async () => {
+  const harness = await createHarness({
+    initialInvite: {
+      status: 'failed',
+      login: 'AliceDev',
+      code: 'ECONNRESET',
+      error: 'socket hang up after ECONNRESET',
+      retryCount: 0,
+      nextRetryAt: new Date(START_MS - 1).toISOString(),
+      updatedAt: new Date(START_MS).toISOString(),
+    },
+    invite: async () => transientFailure(),
+  });
+  let inviteCalls = 0;
+  let releaseFirst: (() => void) | undefined;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  let markFirstStarted: (() => void) | undefined;
+  const firstStarted = new Promise<void>(resolve => { markFirstStarted = resolve; });
+  const service = {
+    inviteAuthorToGroup: async (): Promise<AuthorInviteOutcome> => {
+      inviteCalls++;
+      if (inviteCalls === 1) {
+        markFirstStarted?.();
+        await firstGate;
+      }
+      return transientFailure();
+    },
+  } as unknown as AuthorInviteService;
+  const bridgeA = new HostBridge({
+    stateStore: harness.stateStore,
+    authorInviteService: service,
+    now: () => START_MS,
+  });
+  const bridgeB = new HostBridge({
+    stateStore: harness.stateStore,
+    authorInviteService: service,
+    now: () => START_MS,
+  });
+  const opts = {
+    rule: makeRule(),
+    pr: makePr(),
+    chatId: CHAT_ID,
+    githubClient: {} as GitHubClient,
+    trigger: 'periodic_retry' as const,
+  };
+  try {
+    const first = bridgeA.ensureAuthorInvitedForExistingGroup(opts);
+    await firstStarted;
+    const second = bridgeB.ensureAuthorInvitedForExistingGroup(opts);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    releaseFirst?.();
+    const [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+    assert.equal(firstOutcome?.status, 'failed');
+    assert.equal(secondOutcome, null, 'the second caller must observe the newly scheduled backoff');
+    assert.equal(inviteCalls, 1);
+    const invite = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
+    assert.equal(invite?.retryCount, 1);
+    assert.equal(invite?.nextRetryAt, new Date(START_MS + 6 * 60_000).toISOString());
+    assert.equal(harness.getCreateCommentCalls(), 0);
+  } finally {
+    releaseFirst?.();
     await harness.cleanup();
   }
 });

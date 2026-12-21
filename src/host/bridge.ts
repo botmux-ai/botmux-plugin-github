@@ -2345,6 +2345,8 @@ export class HostBridge {
     chatId: string;
     githubClient: GitHubClient;
     trigger?: 'new_commit' | 'periodic_retry';
+    /** Rechecked after the per-PR lock/state reload to block stale in-flight invitations. */
+    liveGuard?: () => boolean;
   }): Promise<AuthorInviteOutcome | null> {
     if (opts.rule.authorInvite?.enabled !== true) {
       return null;
@@ -2361,6 +2363,8 @@ export class HostBridge {
       chatId: string;
       githubClient: GitHubClient;
       trigger?: 'new_commit' | 'periodic_retry';
+      /** Rechecked after the per-PR lock/state reload to block stale in-flight invitations. */
+      liveGuard?: () => boolean;
     },
     prLock: { verifyOwned(): Promise<boolean> },
   ): Promise<AuthorInviteOutcome | null> {
@@ -2369,6 +2373,9 @@ export class HostBridge {
 
     // Reload fresh state AFTER acquiring per-PR lock!
     const state = await this.stateStore.load();
+    // The watcher may have hot-reloaded while this call waited for the lock. Never allow a
+    // stale periodic task to cross this final side-effect boundary with a disabled live rule.
+    if (opts.liveGuard && !opts.liveGuard()) return null;
     const existing = state.prGroups[prKey];
     if (
       opts.trigger === 'periodic_retry' &&

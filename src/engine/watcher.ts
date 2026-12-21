@@ -158,6 +158,13 @@ function clearPendingDismissFields(group: PrGroupRecord): void {
   delete group.dismissNextAttemptAt;
 }
 
+function resetAuthorInviteRetryForReopen(group: PrGroupRecord): void {
+  if (group.authorInvite?.status !== 'failed') return;
+  // Reopen starts a new PR lifecycle, so an exhausted retry budget must not leak into it.
+  group.authorInvite.retryCount = 0;
+  delete group.authorInvite.nextRetryAt;
+}
+
 export class GitHubWatcher {
   private config: PluginConfig;
   private readonly stateStore: StateStore;
@@ -1246,6 +1253,7 @@ export class GitHubWatcher {
             g.status = 'creating';
             g.lastHeadSha = pr.headSha;
             clearPendingDismissFields(g);
+            resetAuthorInviteRetryForReopen(g);
             if (!wasDismissed) {
               delete g.dismissOutcome;
               delete g.dismissAttemptCount;
@@ -1289,6 +1297,7 @@ export class GitHubWatcher {
           g.lifecycleGeneration = nextGen;
           g.lastHeadSha = pr.headSha;
           clearPendingDismissFields(g);
+          resetAuthorInviteRetryForReopen(g);
           delete g.dismissOutcome;
           delete g.dismissAttemptCount;
           delete g.dismissLastAttemptAt;
@@ -1475,6 +1484,17 @@ export class GitHubWatcher {
       };
     }
     const state = await this.stateStore.load();
+    this.assertGenerationCurrent(guard);
+    const liveRule = this.findRuleByRepo(rule.repo);
+    if (!liveRule?.enabled || liveRule.authorInvite?.enabled !== true) {
+      return {
+        repo: rule.repo,
+        prNumber: pr.number,
+        action: 'retry_author_invite',
+        reason: 'author_invite_retry_disabled',
+        chatId: group.chatId,
+      };
+    }
     const { github, bridge } = this.ensureClients(state.rateLimits);
     try {
       const outcome = await bridge.ensureAuthorInvitedForExistingGroup({
@@ -1483,6 +1503,11 @@ export class GitHubWatcher {
         chatId: group.chatId,
         githubClient: github,
         trigger: 'periodic_retry',
+        liveGuard: () => {
+          if (!this.isGuardActive(guard)) return false;
+          const currentRule = this.findRuleByRepo(rule.repo);
+          return Boolean(currentRule?.enabled && currentRule.authorInvite?.enabled === true);
+        },
       });
       this.assertGenerationCurrent(guard);
       return {

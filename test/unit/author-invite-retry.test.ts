@@ -4,6 +4,7 @@ import type { AuthorInviteConfig, PullRequestInfo, RepoRule } from '../../src/ty
 import {
   AuthorInviteService,
   DOCX_ROSTER_MAX_STALE_MS,
+  isTransientAuthorInviteError,
   type SubprocessExecFn,
 } from '../../src/host/author-invite.ts';
 import type { LarkOpenApiClient } from '../../src/host/lark.ts';
@@ -56,40 +57,54 @@ function makeRule(config: AuthorInviteConfig): RepoRule {
   };
 }
 
-function makeDocxBlocks(login = 'AliceDev', openId = 'ou_test_alice'): unknown[] {
+function makeDocxBlocks(
+  login = 'AliceDev',
+  openId = 'ou_test_alice',
+  conflictLogin?: string,
+): unknown[] {
+  const rows = [
+    { key: 'primary', login, mentions: [openId] },
+    ...(conflictLogin
+      ? [{ key: 'conflict', login: conflictLogin, mentions: ['ou_test_c1', 'ou_test_c2'] }]
+      : []),
+  ];
   return [
     {
       block_id: 'table_test',
       table: {
-        cells: ['cell_login', 'cell_owner'],
+        cells: rows.flatMap(row => [`cell_${row.key}_login`, `cell_${row.key}_owner`]),
         property: {
           column_size: 2,
-          merge_info: [
+          merge_info: rows.flatMap(() => [
             { row_span: 1, col_span: 1 },
             { row_span: 1, col_span: 1 },
-          ],
+          ]),
         },
       },
     },
-    { block_id: 'cell_login', children: ['paragraph_login'] },
-    {
-      block_id: 'paragraph_login',
-      text: { elements: [{ text_run: { content: `@${login}` } }] },
-    },
-    { block_id: 'cell_owner', children: ['paragraph_owner'] },
-    {
-      block_id: 'paragraph_owner',
-      text: { elements: [{ mention_user: { user_id: openId } }] },
-    },
+    ...rows.flatMap(row => [
+      { block_id: `cell_${row.key}_login`, children: [`paragraph_${row.key}_login`] },
+      {
+        block_id: `paragraph_${row.key}_login`,
+        text: { elements: [{ text_run: { content: `@${row.login}` } }] },
+      },
+      { block_id: `cell_${row.key}_owner`, children: [`paragraph_${row.key}_owner`] },
+      {
+        block_id: `paragraph_${row.key}_owner`,
+        text: {
+          elements: row.mentions.map(memberId => ({ mention_user: { user_id: memberId } })),
+        },
+      },
+    ]),
   ];
 }
 
-function rosterSuccess(login?: string, openId?: string) {
+function rosterSuccess(login?: string, openId?: string, conflictLogin?: string) {
   return {
     exitCode: 0,
     stdout: JSON.stringify({
       ok: true,
-      data: { items: makeDocxBlocks(login, openId), has_more: false },
+      data: { items: makeDocxBlocks(login, openId, conflictLogin), has_more: false },
     }),
     stderr: '',
   };
@@ -195,7 +210,7 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
           stdout: '',
           stderr: JSON.stringify({
             ok: false,
-            error: { type: 'invalid_request', code: 400, message: 'invalid parameter' },
+            error: { type: 'invalid_request', code: 400, message: 'HTTP 503 service unavailable' },
           }),
         };
       },
@@ -205,6 +220,28 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
     assert.equal(permanent.status, 'error');
     if (permanent.status === 'error') assert.equal(permanent.code, '400');
     assert.equal(permanentCalls, 1);
+  });
+
+  it('classifies network tokens from code alone without weakening numeric 4xx precedence', () => {
+    for (const code of [
+      'ECONNRESET',
+      'ETIMEDOUT',
+      'ECONNREFUSED',
+      'EAI_AGAIN',
+      'NETWORK_EOF',
+      'unexpected-eof',
+    ]) {
+      assert.equal(
+        isTransientAuthorInviteError({ code, message: 'request failed' }),
+        true,
+        `${code} must be retryable even without a descriptive network message`,
+      );
+    }
+    assert.equal(
+      isTransientAuthorInviteError({ code: 400, message: 'HTTP 503 service unavailable' }),
+      false,
+      'a permanent numeric code must win over transient-looking message text',
+    );
   });
 
   it('retains lark_user_unavailable semantics for stderr JSON without retrying', async () => {
@@ -304,6 +341,42 @@ describe('Docx roster stale-on-error cache boundaries', () => {
     assert.equal(result.status, 'error');
     if (result.status === 'error') assert.equal(result.code, '403');
     assert.equal(calls, 2);
+  });
+
+  it('does not turn an ordinary transient refresh into cached conflict or not_in_roster', async () => {
+    let now = 2_500_000_000;
+    let calls = 0;
+    let mode: 'success' | 'eof' = 'success';
+    const svc = new AuthorInviteService({
+      now: () => now,
+      larkCliExec: async () => {
+        calls++;
+        return mode === 'eof'
+          ? eofFailure()
+          : rosterSuccess('AliceDev', 'ou_test_alice', 'ConflictUser');
+      },
+      sleep: async () => {},
+    });
+    assert.equal((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status, 'found');
+    assert.equal(
+      (await svc.resolveAuthor(docxConfig, makePr('ConflictUser'), 'oc_test_retry')).status,
+      'conflict',
+      'the seed cache must actually contain a conflict entry for this probe',
+    );
+    now += 300_001;
+    mode = 'eof';
+
+    const absent = await svc.resolveAuthor(docxConfig, makePr('NotCachedUser'), 'oc_test_retry');
+    assert.equal(absent.status, 'error');
+    if (absent.status === 'error') assert.equal(absent.code, 'NETWORK_EOF');
+
+    const conflict = await svc.resolveAuthor(docxConfig, makePr('ConflictUser'), 'oc_test_retry');
+    assert.equal(conflict.status, 'error', 'cached conflict must not hide a transient refresh error');
+    if (conflict.status === 'error') assert.equal(conflict.code, 'NETWORK_EOF');
+
+    const valid = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
+    assert.equal(valid.status, 'found', 'a valid target entry may still use the same stale cache');
+    assert.equal(calls, 10);
   });
 
   it('forceRefresh falls back only for an author already present in cache and never invents not_in_roster', async () => {

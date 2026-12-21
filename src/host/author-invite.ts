@@ -191,6 +191,19 @@ const PERMANENT_AUTHOR_INVITE_CODES = new Set([
   'pagination_cap',
 ]);
 const TRANSIENT_LARK_CODES = new Set([429, 500, 502, 503, 504, 99991400, 99991401]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  'eof',
+  'unexpected_eof',
+  'network_eof',
+  'econnreset',
+  'etimedout',
+  'econnrefused',
+  'eai_again',
+  'enetunreach',
+  'socket_hang_up',
+  'killed',
+  'sigterm',
+]);
 
 /**
  * Conservative transient-error classifier shared by CLI retries, stale roster fallback,
@@ -198,7 +211,7 @@ const TRANSIENT_LARK_CODES = new Set([429, 500, 502, 503, 504, 99991400, 9999140
  */
 export function isTransientAuthorInviteError(err: AuthorInviteErrorDescriptor): boolean {
   const codeText = err.code === undefined ? '' : String(err.code).trim().toLowerCase();
-  const text = [err.type, err.subtype, err.message, err.error]
+  const text = [codeText, err.type, err.subtype, err.message, err.error]
     .filter((part): part is string => typeof part === 'string' && part.length > 0)
     .join('\n');
   const lower = text.toLowerCase();
@@ -214,6 +227,10 @@ export function isTransientAuthorInviteError(err: AuthorInviteErrorDescriptor): 
   }
 
   if (/^\d+$/.test(codeText) && TRANSIENT_LARK_CODES.has(Number(codeText))) {
+    return true;
+  }
+  const normalizedNetworkCode = codeText.replace(/[\s-]+/g, '_');
+  if (TRANSIENT_NETWORK_CODES.has(normalizedNetworkCode)) {
     return true;
   }
 
@@ -916,7 +933,7 @@ export class AuthorInviteService {
         cached && Object.hasOwn(cached.roster, targetLoginLower)
           ? cached.roster[targetLoginLower]
           : undefined;
-      const forcedRefreshCanUseEntry = Boolean(
+      const cachedTargetCanUseEntry = Boolean(
         cachedEntry?.openId &&
           !cachedEntry.conflict &&
           LARK_MEMBER_ID_RE.test(cachedEntry.openId),
@@ -927,7 +944,7 @@ export class AuthorInviteService {
         cacheAgeMs >= 0 &&
         cacheAgeMs <= DOCX_ROSTER_MAX_STALE_MS &&
         isTransientAuthorInviteError({ code, message }) &&
-        (!forceRefresh || forcedRefreshCanUseEntry)
+        cachedTargetCanUseEntry
       ) {
         // Deliberately preserve fetchedAtMs: the next call must retry the failed refresh.
         return cached.roster;
