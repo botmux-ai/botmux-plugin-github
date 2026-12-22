@@ -50,6 +50,7 @@
     "test": "bun run typecheck && bun run build && bun run validate && bun run test:unit && bun run test:integration",
     "prepublishOnly": "bun run test"
   },
+  "dependencies": {},
   "devDependencies": {
     "@types/bun": "^1.5.0",
     "@types/node": "^22.15.0"
