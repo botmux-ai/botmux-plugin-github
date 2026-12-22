@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -142,7 +141,7 @@ describe('postHooks strict schema and v0.1.6 compatibility', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],
     });
-    assert.deepEqual(legacy.repos[0]?.postHooks, []);
+    expect(legacy.repos[0]?.postHooks).toEqual([]);
 
     const cfg = applyConfigPatch(createDefaultConfig(), {
       repos: [
@@ -158,20 +157,20 @@ describe('postHooks strict schema and v0.1.6 compatibility', () => {
       ],
     });
     const hook = cfg.repos[0]?.postHooks?.[0];
-    assert.equal(hook?.id, 'ledger-sync');
-    assert.equal(hook?.enabled, true);
-    assert.deepEqual(hook?.events, ['pr_updated', 'group_created']);
-    assert.deepEqual(hook?.args, ['--format', 'json', '$(not-a-shell)']);
-    assert.equal(hook?.timeoutMs, 1_500);
+    expect(hook?.id).toBe('ledger-sync');
+    expect(hook?.enabled).toBe(true);
+    expect(hook?.events).toEqual(['pr_updated', 'group_created']);
+    expect(hook?.args).toEqual(['--format', 'json', '$(not-a-shell)']);
+    expect(hook?.timeoutMs).toBe(1_500);
 
     const patched = applyConfigPatch(cfg, { service: { pollIntervalSec: 45 } });
-    assert.deepEqual(patched.repos[0]?.postHooks, cfg.repos[0]?.postHooks);
+    expect(patched.repos[0]?.postHooks).toEqual(cfg.repos[0]?.postHooks);
     const redacted = redactConfig(patched);
-    assert.deepEqual(redacted.repos[0]?.postHooks, cfg.repos[0]?.postHooks);
+    expect(redacted.repos[0]?.postHooks).toEqual(cfg.repos[0]?.postHooks);
     redacted.repos[0]?.postHooks?.[0]?.events.push('pr_closed');
     redacted.repos[0]?.postHooks?.[0]?.args?.push('mutated');
-    assert.deepEqual(patched.repos[0]?.postHooks?.[0]?.events, ['pr_updated', 'group_created']);
-    assert.deepEqual(patched.repos[0]?.postHooks?.[0]?.args, [
+    expect(patched.repos[0]?.postHooks?.[0]?.events).toEqual(['pr_updated', 'group_created']);
+    expect(patched.repos[0]?.postHooks?.[0]?.args).toEqual([
       '--format',
       'json',
       '$(not-a-shell)',
@@ -198,8 +197,7 @@ describe('postHooks strict schema and v0.1.6 compatibility', () => {
       new Array(17).fill(null).map(() => validHook()),
     ];
     for (const postHooks of invalid) {
-      assert.throws(
-        () =>
+      expect(() =>
           validateRepoRule(
             {
               repo: 'acme/hooks',
@@ -207,10 +205,7 @@ describe('postHooks strict schema and v0.1.6 compatibility', () => {
               postHooks: postHooks as never,
             },
             0,
-          ),
-        /postHooks|Repo "acme\/hooks"/,
-        `Expected invalid postHooks to be rejected: ${JSON.stringify(postHooks)}`,
-      );
+          ), `Expected invalid postHooks to be rejected: ${JSON.stringify(postHooks)}`).toThrow(/postHooks|Repo "acme\/hooks"/);
     }
   });
 });
@@ -262,36 +257,36 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       }
 
       const records = await readCapture(capture);
-      assert.equal(records.length, 2);
+      expect(records.length).toBe(2);
       const start = records[0]!;
-      assert.equal(start.type, 'start');
-      assert.equal(start.bunBeBun, null);
-      assert.equal(start.serviceToken, null);
-      assert.equal(start.serviceAuth, null);
-      assert.equal(start.webhookToken, null);
-      assert.equal(start.cardActionToken, null);
+      expect(start.type).toBe('start');
+      expect(start.bunBeBun).toBe(null);
+      expect(start.serviceToken).toBe(null);
+      expect(start.serviceAuth).toBe(null);
+      expect(start.webhookToken).toBe(null);
+      expect(start.cardActionToken).toBe(null);
       const payload = start.payload as Record<string, unknown>;
-      assert.equal(payload.schemaVersion, 1);
-      assert.equal(payload.provider, 'github');
-      assert.equal(payload.event, 'pr_updated');
-      assert.equal(payload.repo, 'acme/hooks');
-      assert.equal(payload.prNumber, 42);
-      assert.equal(payload.prKey, 'acme/hooks#42');
-      assert.equal(payload.chatId, 'oc_hooks_42');
-      assert.equal(payload.url, pr.htmlUrl);
-      assert.equal(payload.title, pr.title);
-      assert.equal(payload.headBranch, pr.headBranch);
-      assert.equal(payload.previousHeadSha, 'b'.repeat(40));
-      assert.equal(payload.state, 'open');
-      assert.equal(payload.merged, false);
-      assert.equal(payload.draft, false);
-      assert.deepEqual(payload.author, { login: 'octocat' });
-      assert.match(String(payload.triggeredAt), /^\d{4}-\d{2}-\d{2}T.*Z$/);
-      assert.equal(String(start.rawStdin).includes(pr.title), true);
-      await assert.rejects(fsp.stat(markerTitle), { code: 'ENOENT' });
-      await assert.rejects(fsp.stat(markerBranch), { code: 'ENOENT' });
+      expect(payload.schemaVersion).toBe(1);
+      expect(payload.provider).toBe('github');
+      expect(payload.event).toBe('pr_updated');
+      expect(payload.repo).toBe('acme/hooks');
+      expect(payload.prNumber).toBe(42);
+      expect(payload.prKey).toBe('acme/hooks#42');
+      expect(payload.chatId).toBe('oc_hooks_42');
+      expect(payload.url).toBe(pr.htmlUrl);
+      expect(payload.title).toBe(pr.title);
+      expect(payload.headBranch).toBe(pr.headBranch);
+      expect(payload.previousHeadSha).toBe('b'.repeat(40));
+      expect(payload.state).toBe('open');
+      expect(payload.merged).toBe(false);
+      expect(payload.draft).toBe(false);
+      expect(payload.author).toEqual({ login: 'octocat' });
+      expect(String(payload.triggeredAt)).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+      expect(String(start.rawStdin).includes(pr.title)).toBe(true);
+      await expect(fsp.stat(markerTitle)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fsp.stat(markerBranch)).rejects.toMatchObject({ code: 'ENOENT' });
       const events = await store.readRecentEvents(10);
-      assert.ok(events.some(event => event.kind === 'post_hook_succeeded'));
+      expect(events.some(event => event.kind === 'post_hook_succeeded')).toBeTruthy();
     });
   });
 
@@ -335,28 +330,26 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       ]);
       runner.schedule({ rule, event: 'group_created', pr: makePr(), chatId: 'oc_hooks_42' });
       await runner.drain();
-      assert.deepEqual(await store.load(), before, 'Post hooks must not mutate PR state or ETags');
+      expect(await store.load(), 'Post hooks must not mutate PR state or ETags').toEqual(before);
 
       const events = await store.readRecentEvents(20);
       const failed = events.find(
         event => event.kind === 'post_hook_failed' && event.details?.hookId === 'failure',
       );
-      assert.equal(failed?.level, 'warn');
-      assert.equal(failed?.details?.exitCode, 7);
-      assert.match(String(failed?.details?.stderr), /\[REDACTED\]/);
-      assert.ok(Buffer.byteLength(String(failed?.details?.stderr), 'utf8') <= 512);
+      expect(failed?.level).toBe('warn');
+      expect(failed?.details?.exitCode).toBe(7);
+      expect(String(failed?.details?.stderr)).toMatch(/\[REDACTED\]/);
+      expect(Buffer.byteLength(String(failed?.details?.stderr), 'utf8') <= 512).toBeTruthy();
       const missing = events.find(
         event => event.kind === 'post_hook_failed' && event.details?.hookId === 'missing',
       );
-      assert.equal(missing?.details?.errorCode, 'ENOENT');
-      assert.ok(
-        events.some(
+      expect(missing?.details?.errorCode).toBe('ENOENT');
+      expect(events.some(
           event =>
             event.kind === 'post_hook_succeeded' && event.details?.hookId === 'large-output',
-        ),
-      );
+        )).toBeTruthy();
       const rawEvents = await fsp.readFile(store.eventLogPath, 'utf8');
-      assert.equal(rawEvents.includes(secret), false);
+      expect(rawEvents.includes(secret)).toBe(false);
     });
   });
 
@@ -386,14 +379,14 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       const timedOut = (await store.readRecentEvents(10)).find(
         event => event.kind === 'post_hook_timed_out',
       );
-      assert.equal(timedOut?.level, 'warn');
-      assert.equal(timedOut?.details?.hookId, 'timeout');
-      assert.equal(timedOut?.details?.signal, 'SIGKILL');
-      assert.ok(Number(timedOut?.details?.durationMs) >= 1_000);
-      assert.ok(Buffer.byteLength(String(timedOut?.details?.stderr ?? ''), 'utf8') <= 512);
+      expect(timedOut?.level).toBe('warn');
+      expect(timedOut?.details?.hookId).toBe('timeout');
+      expect(timedOut?.details?.signal).toBe('SIGKILL');
+      expect(Number(timedOut?.details?.durationMs) >= 1_000).toBeTruthy();
+      expect(Buffer.byteLength(String(timedOut?.details?.stderr ?? ''), 'utf8') <= 512).toBeTruthy();
       const pid = Number((await fsp.readFile(pidFile, 'utf8')).trim());
-      assert.equal(processExists(pid), false);
-      assert.equal(runner.stats().childProcesses, 0);
+      expect(processExists(pid)).toBe(false);
+      expect(runner.stats().childProcesses).toBe(0);
     });
   });
 
@@ -436,15 +429,15 @@ describe('PostHookRunner process isolation and stdin contract', () => {
       const parentPid = Number((await fsp.readFile(pidFile, 'utf8')).trim());
       const grandchildPid = Number((await fsp.readFile(grandchildPidFile, 'utf8')).trim());
       await waitFor(() => !processExists(parentPid) && !processExists(grandchildPid));
-      assert.equal(runner.stats().active, 0);
-      assert.equal(runner.stats().childProcesses, 0);
+      expect(runner.stats().active).toBe(0);
+      expect(runner.stats().childProcesses).toBe(0);
       const timedOut = (await store.readRecentEvents(10)).find(
         event =>
           event.kind === 'post_hook_timed_out' && event.details?.hookId === 'tree-timeout',
       );
-      assert.equal(timedOut?.level, 'warn');
-      assert.ok(Number(timedOut?.details?.durationMs) >= 1_000);
-      assert.equal((await readCapture(capture)).filter(record => record.type === 'end').length, 0);
+      expect(timedOut?.level).toBe('warn');
+      expect(Number(timedOut?.details?.durationMs) >= 1_000).toBeTruthy();
+      expect((await readCapture(capture)).filter(record => record.type === 'end').length).toBe(0);
     });
   });
 
@@ -475,8 +468,8 @@ describe('PostHookRunner process isolation and stdin contract', () => {
           return records.filter(record => record.type === 'end').length === 6;
         });
         await runner.drain();
-        assert.equal(maxActive, 2);
-        assert.equal(runner.stats().active, 0);
+        expect(maxActive).toBe(2);
+        expect(runner.stats().active).toBe(0);
 
         const beforeCoalescing = await readCapture(capture);
         runner.schedule({
@@ -497,23 +490,17 @@ describe('PostHookRunner process isolation and stdin contract', () => {
         await runner.drain();
         const after = await readCapture(capture);
         const appended = after.slice(beforeCoalescing.length);
-        assert.equal(appended.filter(record => record.type === 'start').length, 2);
-        assert.deepEqual(
-          appended.map(record => record.type),
-          ['start', 'end', 'start', 'end'],
-          'Same PR/hook must never overlap',
-        );
+        expect(appended.filter(record => record.type === 'start').length).toBe(2);
+        expect(appended.map(record => record.type), 'Same PR/hook must never overlap').toEqual(['start', 'end', 'start', 'end']);
         const executedHeads = appended
           .filter(record => record.type === 'start')
           .map(record => (record.payload as { headSha: string }).headSha);
-        assert.deepEqual(executedHeads, ['a'.repeat(40), 'c'.repeat(40)]);
+        expect(executedHeads).toEqual(['a'.repeat(40), 'c'.repeat(40)]);
         const events = await store.readRecentEvents(30);
-        assert.ok(
-          events.some(
+        expect(events.some(
             event =>
               event.kind === 'post_hook_dropped' && event.details?.reason === 'superseded',
-          ),
-        );
+          )).toBeTruthy();
       },
     );
   });
@@ -537,13 +524,13 @@ describe('PostHookRunner process isolation and stdin contract', () => {
         });
       }
       await runner.drain();
-      assert.equal((await readCapture(capture)).filter(record => record.type === 'start').length, 1);
+      expect((await readCapture(capture)).filter(record => record.type === 'start').length).toBe(1);
       const dropped = (await store.readRecentEvents(10)).find(
         event =>
           event.kind === 'post_hook_dropped' && event.details?.reason === 'global_queue_full',
       );
-      assert.equal(dropped?.level, 'warn');
-      assert.equal(dropped?.details?.hookId, 'global-full');
+      expect(dropped?.level).toBe('warn');
+      expect(dropped?.details?.hookId).toBe('global-full');
     });
   });
 
@@ -591,15 +578,13 @@ describe('PostHookRunner process isolation and stdin contract', () => {
         const pid = Number((await fsp.readFile(pidFile, 'utf8')).trim());
         await runner.shutdown(1_000);
         await waitFor(() => !processExists(pid));
-        assert.equal(runner.stats().childProcesses, 0);
+        expect(runner.stats().childProcesses).toBe(0);
         const records = await readCapture(capture);
-        assert.equal(records.filter(record => record.type === 'start').length, 1);
+        expect(records.filter(record => record.type === 'start').length).toBe(1);
         const events = await store.readRecentEvents(20);
-        assert.ok(
-          events.some(
+        expect(events.some(
             event => event.kind === 'post_hook_dropped' && event.details?.reason === 'shutdown',
-          ),
-        );
+          )).toBeTruthy();
         runner.schedule({
           rule,
           event: 'pr_updated',
@@ -607,7 +592,7 @@ describe('PostHookRunner process isolation and stdin contract', () => {
           chatId: 'oc_hooks_3',
         });
         await runner.drain();
-        assert.equal((await readCapture(capture)).filter(record => record.type === 'start').length, 1);
+        expect((await readCapture(capture)).filter(record => record.type === 'start').length).toBe(1);
       },
     );
   });

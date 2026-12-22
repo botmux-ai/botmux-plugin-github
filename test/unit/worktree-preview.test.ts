@@ -1,10 +1,9 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { previewCleanOnlyWorktrees, type WorktreePreviewGitExec } from '../../src/host/worktree-preview.ts';
 
 function makeGitExec(): WorktreePreviewGitExec {
   return async (rawArgs, cwd) => {
-    assert.equal(rawArgs[0], '--no-optional-locks');
+    expect(rawArgs[0]).toBe('--no-optional-locks');
     const args = rawArgs.slice(1);
     const command = args.join(' ');
     if (args[0] === 'rev-parse' && args.includes('--show-toplevel')) {
@@ -60,10 +59,8 @@ describe('read-only clean-only worktree preview', () => {
       exists: path => path !== '/wt/missing',
       getActiveCount: root => root === '/wt/busy' ? 2 : 0,
     });
-    assert.deepEqual(result.worktreesToClean, ['/wt/clean', '/wt/no-upstream']);
-    assert.deepEqual(
-      Object.fromEntries(result.worktreesSkipped.map(item => [item.dir, item.reason])),
-      {
+    expect(result.worktreesToClean).toEqual(['/wt/clean', '/wt/no-upstream']);
+    expect(Object.fromEntries(result.worktreesSkipped.map(item => [item.dir, item.reason]))).toEqual({
         '/wt/dirty': 'dirty',
         '/wt/busy': 'busy',
         '/repo/main': 'main_worktree',
@@ -74,9 +71,8 @@ describe('read-only clean-only worktree preview', () => {
         '/wt/plain': 'not_a_worktree',
         '/wt/failed': 'failed',
         '/wt/submodule': 'failed',
-      },
-    );
-    assert.equal(result.worktreesSkipped.find(item => item.dir === '/wt/busy')?.activeCount, 2);
+      });
+    expect(result.worktreesSkipped.find(item => item.dir === '/wt/busy')?.activeCount).toBe(2);
   });
 
   it('fails closed when the upstream ahead-count cannot be determined', async () => {
@@ -89,8 +85,8 @@ describe('read-only clean-only worktree preview', () => {
         return gitExec(args, cwd);
       },
     });
-    assert.deepEqual(result.worktreesToClean, []);
-    assert.deepEqual(result.worktreesSkipped, [
+    expect(result.worktreesToClean).toEqual([]);
+    expect(result.worktreesSkipped).toEqual([
       { dir: '/wt/count-error', reason: 'unpushed_unknown' },
     ]);
   });

@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { createHmac } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
@@ -258,12 +257,12 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
         path: '/health',
         headers: { Host: `127.0.0.1:${svc.port}` },
       });
-      assert.equal(health1.status, 200);
-      assert.equal(JSON.parse(health1.body.toString('utf8')).mode, 'dormant');
+      expect(health1.status).toBe(200);
+      expect(JSON.parse(health1.body.toString('utf8')).mode).toBe('dormant');
 
       await new Promise(r => setTimeout(r, 250));
-      assert.equal(githubCalls, 0, 'Dormant mode MUST make zero GitHub API calls');
-      assert.equal(daemonCalls, 0, 'Dormant mode MUST make zero Feishu/daemon calls');
+      expect(githubCalls, 'Dormant mode MUST make zero GitHub API calls').toBe(0);
+      expect(daemonCalls, 'Dormant mode MUST make zero Feishu/daemon calls').toBe(0);
 
       // 2. Enable repo rule atomically => transitions to active & captures baseline of PRs #1, #2, #3 with ZERO groups created!
       const enabledCfg = applyConfigPatch(
@@ -299,11 +298,11 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
 
       const stateStore = new StateStore(pluginHome);
       await waitFor(async () => Boolean((await stateStore.load()).repos['acme/platform']?.baselineCapturedAt));
-      assert.equal(createdGroups.length, 0, 'First-run baseline MUST NOT create groups for historical PRs #1/#2/#3');
+      expect(createdGroups.length, 'First-run baseline MUST NOT create groups for historical PRs #1/#2/#3').toBe(0);
 
       // 3. Subsequent poll with unchanged ETag returns 304 Not Modified
       const sync304 = await svc.watcher.sync();
-      assert.equal(sync304.actions[0]?.action, 'skip_not_modified');
+      expect(sync304.actions[0]?.action).toBe('skip_not_modified');
 
       // 4. Open PR #4 + flip baseline draft PR #3 -> ready_for_review (leaving #1/#2 untouched)
       const pr3Ready = makeRawPr({ repo: 'acme/platform', number: 3, title: 'Old Draft PR 3', headSha: '3'.repeat(40), draft: false });
@@ -314,9 +313,9 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
       githubEtag = '"etag-2"';
 
       const sync2 = await svc.watcher.sync();
-      assert.equal(sync2.ok, true);
-      assert.equal(createdGroups.length, 2, 'Only PR #3 (ready_for_review) and PR #4 (new) should get groups');
-      assert.equal(topNotices.length, 2);
+      expect(sync2.ok).toBe(true);
+      expect(createdGroups.length, 'Only PR #3 (ready_for_review) and PR #4 (new) should get groups').toBe(2);
+      expect(topNotices.length).toBe(2);
 
       // 5. Simultaneous Webhook + Poll for PR #5 shares per-PR serial queue -> strictly ONE group!
       const pr5 = makeRawPr({ repo: 'acme/platform', number: 5, title: 'Concurrent PR 5', headSha: '5'.repeat(40) });
@@ -350,10 +349,10 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
         }),
         svc.watcher.sync(),
       ]);
-      assert.equal(whResp.status, 202);
-      assert.equal(syncResp.ok, true);
+      expect(whResp.status).toBe(202);
+      expect(syncResp.ok).toBe(true);
       await waitFor(async () => (await stateStore.load()).prGroups['acme/platform#5']?.status === 'active');
-      assert.equal(createdGroups.length, 3, 'Simultaneous webhook + poll must create strictly ONE group for PR #5');
+      expect(createdGroups.length, 'Simultaneous webhook + poll must create strictly ONE group for PR #5').toBe(3);
 
       // 6. onNewCommit for PR #4 (new headSha) -> sends 1 update, deduped on repeat
       const pr4Updated = makeRawPr({ repo: 'acme/platform', number: 4, title: 'Brand New PR 4', headSha: 'e'.repeat(40) });
@@ -362,12 +361,12 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
       githubEtag = '"etag-4"';
 
       await svc.watcher.sync();
-      assert.equal(postedMessages.length, 1);
-      assert.ok(postedMessages[0]!.content.includes('New commit pushed'));
+      expect(postedMessages.length).toBe(1);
+      expect(postedMessages[0]!.content.includes('New commit pushed')).toBeTruthy();
       // Repeat sync with same head must NOT send duplicate commit message
       githubEtag = '"etag-4b"';
       await svc.watcher.sync();
-      assert.equal(postedMessages.length, 1);
+      expect(postedMessages.length).toBe(1);
 
       // 7. onPrClosed for PR #4 (disappears from open list, confirmed merged via GET /pulls/4)
       const pr4Closed = makeRawPr({
@@ -383,10 +382,10 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
       githubEtag = '"etag-5"';
 
       await svc.watcher.sync();
-      assert.equal(postedMessages.length, 2);
-      assert.ok(postedMessages[1]!.content.includes('was merged'));
+      expect(postedMessages.length).toBe(2);
+      expect(postedMessages[1]!.content.includes('was merged')).toBeTruthy();
       const finalState = await stateStore.load();
-      assert.equal(finalState.prGroups['acme/platform#4']?.status, 'closed');
+      expect(finalState.prGroups['acme/platform#4']?.status).toBe('closed');
     } finally {
       await svc.close();
       await new Promise<void>(r => githubServer.close(() => r()));

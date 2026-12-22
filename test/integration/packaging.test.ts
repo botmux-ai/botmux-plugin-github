@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
@@ -48,15 +47,16 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
       const packRes = await runCmd('npm', ['pack', '--pack-destination', tmp, '--json'], {
         cwd: rootDir,
       });
-      assert.equal(packRes.exitCode, 0, `npm pack failed: ${packRes.stderr}`);
+      expect(packRes.exitCode, `npm pack failed: ${packRes.stderr}`).toBe(0);
       const packInfo = JSON.parse(packRes.stdout) as Array<{ filename: string }>;
       const tgzName = packInfo[0]?.filename;
-      assert.ok(tgzName, 'npm pack must emit a tarball filename');
+      expect(tgzName, 'npm pack must emit a tarball filename').toBeTruthy();
+      if (!tgzName) throw new Error('npm pack did not emit a tarball filename');
       const tgzPath = join(tmp, tgzName);
 
       // Verify tarball archive contains package/package.json and complete package/dist/ layout
       const tarList = await runCmd('tar', ['-tzf', tgzPath], { cwd: tmp });
-      assert.equal(tarList.exitCode, 0, `tar -tzf failed: ${tarList.stderr}`);
+      expect(tarList.exitCode, `tar -tzf failed: ${tarList.stderr}`).toBe(0);
       const tarEntries = tarList.stdout.split(/\r?\n/).filter(Boolean);
       for (const expectedEntry of [
         'package/package.json',
@@ -69,16 +69,13 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
         'package/dist/cli/commands.json',
         'package/dist/webhooks/index.json',
       ]) {
-        assert.ok(
-          tarEntries.includes(expectedEntry),
-          `Packed tarball must contain ${expectedEntry}`,
-        );
+        expect(tarEntries.includes(expectedEntry), `Packed tarball must contain ${expectedEntry}`).toBeTruthy();
       }
 
       // Verify Node crypto SRI sha512 matches Botmux core GitHub Release integrity contract
       const tgzBytes = await fsp.readFile(tgzPath);
       const sri = `sha512-${createHash('sha512').update(tgzBytes).digest('base64')}`;
-      assert.match(sri, /^sha512-[A-Za-z0-9+/]{86}==$/);
+      expect(sri).toMatch(/^sha512-[A-Za-z0-9+/]{86}==$/);
 
       // Install tarball cleanly with --ignore-scripts and --omit=dev
       const installDir = join(tmp, 'install-target');
@@ -93,7 +90,7 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
         ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', tgzPath],
         { cwd: installDir },
       );
-      assert.equal(instRes.exitCode, 0, `npm install tarball failed: ${instRes.stderr}`);
+      expect(instRes.exitCode, `npm install tarball failed: ${instRes.stderr}`).toBe(0);
 
       // Copy ONLY dist/ to an isolated directory (exact simulation of Botmux ~/.botmux/plugins/github/dist/)
       const installedPkgDir = join(installDir, 'node_modules', '@botmux-ai', 'plugin-github');
@@ -102,28 +99,24 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
 
       // Verify zero transitive dependencies were installed in install-target/node_modules
       const topPkgs = await fsp.readdir(join(installDir, 'node_modules'));
-      assert.deepEqual(
-        topPkgs.filter(p => !p.startsWith('.')),
-        ['@botmux-ai'],
-        'Installed tarball must pull ZERO runtime dependencies',
-      );
+      expect(topPkgs.filter(p => !p.startsWith('.')), 'Installed tarball must pull ZERO runtime dependencies').toEqual(['@botmux-ai']);
 
       // Verify standalone dist imports and runs under Node 22+
       const svcMod = await import(pathToFileURL(join(isolatedDist, 'service', 'index.js')).href);
-      assert.equal(svcMod.default().mode, 'auto');
+      expect(svcMod.default().mode).toBe('auto');
 
       const settingsMod = await import(
         pathToFileURL(join(isolatedDist, 'server', 'settings.js')).href
       );
-      assert.equal(typeof settingsMod.getSettings, 'function');
-      assert.equal(typeof settingsMod.saveSettings, 'function');
+      expect(typeof settingsMod.getSettings).toBe('function');
+      expect(typeof settingsMod.saveSettings).toBe('function');
 
       const cliMod = await import(pathToFileURL(join(isolatedDist, 'cli', 'index.js')).href);
       const statusOut = await cliMod.default['github:status'].run(
         { args: ['--json'], api: { config: { path: join(tmp, 'fake-home', 'config.json') } } },
         { config: { path: join(tmp, 'fake-home', 'config.json') } },
       );
-      assert.equal(JSON.parse(String(statusOut)).mode, 'dormant');
+      expect(JSON.parse(String(statusOut)).mode).toBe('dormant');
 
       // Verify standalone dist ALSO imports & executes cleanly under Bun (when bun is installed)
       const bunCheck = await runCmd('bun', ['--version'], { cwd: tmp });
@@ -143,8 +136,32 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
           ],
           { cwd: tmp },
         );
-        assert.equal(bunProbe.exitCode, 0, `Bun runtime check failed: ${bunProbe.stderr}`);
-        assert.ok(bunProbe.stdout.includes('BUN_OK'));
+        expect(bunProbe.exitCode, `Bun runtime check failed: ${bunProbe.stderr}`).toBe(0);
+        expect(bunProbe.stdout.includes('BUN_OK')).toBeTruthy();
+      }
+
+      // Explicit Node probe: the in-process imports above run under the bun:test
+      // runner, so verify the standalone bundle also executes under Node 22+.
+      const nodeCheck = await runCmd('node', ['--version'], { cwd: tmp });
+      if (nodeCheck.exitCode === 0) {
+        const nodeProbe = await runCmd(
+          'node',
+          [
+            '--input-type=module',
+            '-e',
+            [
+              `const svc = (await import(${JSON.stringify(join(isolatedDist, 'service', 'index.js'))})).default();`,
+              `const settings = await import(${JSON.stringify(join(isolatedDist, 'server', 'settings.js'))});`,
+              `const cli = (await import(${JSON.stringify(join(isolatedDist, 'cli', 'index.js'))})).default;`,
+              `const st = JSON.parse(await cli['github:status'].run({ args: ['--json'] }, { config: { path: ${JSON.stringify(join(tmp, 'node-home', 'config.json'))} } }));`,
+              `if (svc.mode !== 'auto' || typeof settings.getSettings !== 'function' || st.mode !== 'dormant') process.exit(2);`,
+              `console.log('NODE_OK');`,
+            ].join(' '),
+          ],
+          { cwd: tmp },
+        );
+        expect(nodeProbe.exitCode, `Node runtime check failed: ${nodeProbe.stderr}`).toBe(0);
+        expect(nodeProbe.stdout.includes('NODE_OK')).toBeTruthy();
       }
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -156,64 +173,70 @@ describe('Tarball packaging, zero-node_modules self-containment, and Node + Bun 
     const yml = await fsp.readFile(workflowPath, 'utf8');
 
     // Trigger strictly on v* tags with least-privilege top-level permissions
-    assert.match(yml, /tags:\s*\n\s*-\s*['"]v\*['"]/);
-    assert.match(yml, /^permissions:\s*\{\}/m);
+    expect(yml).toMatch(/tags:\s*\n\s*-\s*['"]v\*['"]/);
+    expect(yml).toMatch(/^permissions:\s*\{\}/m);
 
     // Split into two independent top-level jobs
     const releaseStart = yml.indexOf('\n  release-github:');
     const npmStart = yml.indexOf('\n  publish-npm:');
-    assert.ok(releaseStart > 0, 'publish.yml must define release-github job');
-    assert.ok(npmStart > 0, 'publish.yml must define publish-npm job');
-    assert.ok(releaseStart < npmStart);
+    expect(releaseStart > 0, 'publish.yml must define release-github job').toBeTruthy();
+    expect(npmStart > 0, 'publish.yml must define publish-npm job').toBeTruthy();
+    expect(releaseStart < npmStart).toBeTruthy();
 
     const releaseSection = yml.slice(releaseStart, npmStart);
     const npmSection = yml.slice(npmStart);
 
     // Neither job may block the other via needs:
-    assert.ok(!/^\s+needs:/m.test(releaseSection), 'release-github must not depend on publish-npm');
-    assert.ok(!/^\s+needs:/m.test(npmSection), 'publish-npm must not depend on release-github');
+    expect(!/^\s+needs:/m.test(releaseSection), 'release-github must not depend on publish-npm').toBeTruthy();
+    expect(!/^\s+needs:/m.test(npmSection), 'publish-npm must not depend on release-github').toBeTruthy();
 
     // release-github invariants
-    assert.match(releaseSection, /permissions:\s*\n\s+contents:\s*write/);
-    assert.ok(releaseSection.includes('fetch-depth: 0'));
-    assert.ok(releaseSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main'));
-    assert.ok(releaseSection.includes("require('./package.json').version"));
-    assert.ok(releaseSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"'));
-    assert.ok(releaseSection.includes('npm ci --no-audit --no-fund'));
-    assert.ok(releaseSection.includes('npm test'));
-    assert.ok(releaseSection.includes('npm pack'));
-    assert.ok(releaseSection.includes('package/package.json'));
-    assert.ok(releaseSection.includes('package/dist/'));
-    assert.ok(releaseSection.includes('createHash("sha512")'));
-    assert.ok(releaseSection.includes('.sha512'));
-    assert.ok(releaseSection.includes('GH_TOKEN: ${{ github.token }}'));
-    assert.ok(releaseSection.includes('gh release view "${GITHUB_REF_NAME}"'));
-    assert.ok(releaseSection.includes('gh release create "${GITHUB_REF_NAME}"'));
-    assert.ok(releaseSection.includes('--verify-tag'));
-    assert.ok(releaseSection.includes('--generate-notes'));
-    assert.ok(releaseSection.includes('gh release upload "${GITHUB_REF_NAME}"'));
-    assert.ok(releaseSection.includes('--clobber'));
+    expect(releaseSection).toMatch(/permissions:\s*\n\s+contents:\s*write/);
+    expect(releaseSection.includes('fetch-depth: 0')).toBeTruthy();
+    expect(releaseSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main')).toBeTruthy();
+    expect(releaseSection.includes("require('./package.json').version")).toBeTruthy();
+    expect(releaseSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(releaseSection.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(releaseSection.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(releaseSection.includes('bun run test')).toBeTruthy();
+    expect(releaseSection.includes('npm pack')).toBeTruthy();
+    expect(releaseSection.includes('package/package.json')).toBeTruthy();
+    expect(releaseSection.includes('package/dist/')).toBeTruthy();
+    expect(releaseSection.includes('createHash("sha512")')).toBeTruthy();
+    expect(releaseSection.includes('.sha512')).toBeTruthy();
+    expect(releaseSection.includes('GH_TOKEN: ${{ github.token }}')).toBeTruthy();
+    expect(releaseSection.includes('gh release view "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(releaseSection.includes('gh release create "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(releaseSection.includes('--verify-tag')).toBeTruthy();
+    expect(releaseSection.includes('--generate-notes')).toBeTruthy();
+    expect(releaseSection.includes('gh release upload "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(releaseSection.includes('--clobber')).toBeTruthy();
 
     // publish-npm invariants (OIDC Trusted Publishing + npm@^11.5.1 upgrade)
-    assert.match(npmSection, /permissions:\s*\n\s+contents:\s*read\s*\n\s+id-token:\s*write/);
-    assert.ok(npmSection.includes('fetch-depth: 0'));
-    assert.ok(npmSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main'));
-    assert.ok(npmSection.includes("require('./package.json').version"));
-    assert.ok(npmSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"'));
-    assert.ok(npmSection.includes('npm install -g npm@^11.5.1'));
-    assert.ok(npmSection.includes('npm ci --no-audit --no-fund'));
-    assert.ok(npmSection.includes('npm test'));
-    assert.ok(npmSection.includes('npm publish --access public --provenance'));
+    expect(npmSection).toMatch(/permissions:\s*\n\s+contents:\s*read\s*\n\s+id-token:\s*write/);
+    expect(npmSection.includes('fetch-depth: 0')).toBeTruthy();
+    expect(npmSection.includes('git merge-base --is-ancestor "${GITHUB_SHA}" origin/main')).toBeTruthy();
+    expect(npmSection.includes("require('./package.json').version")).toBeTruthy();
+    expect(npmSection.includes('"v${PKG_VERSION}" != "${GITHUB_REF_NAME}"')).toBeTruthy();
+    expect(npmSection.includes('npm install -g npm@^11.5.1')).toBeTruthy();
+    expect(npmSection.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(npmSection.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(npmSection.includes('bun run test')).toBeTruthy();
+    expect(npmSection.includes('npm publish --access public --provenance')).toBeTruthy();
+
+    // ci.yml must use Bun 1.5.0 native install/test while retaining Node for the
+    // npm-pack tarball self-containment probe.
+    const ciYml = await fsp.readFile(join(rootDir, '.github', 'workflows', 'ci.yml'), 'utf8');
+    expect(ciYml.includes('oven-sh/setup-bun@v2')).toBeTruthy();
+    expect(ciYml.includes('bun-version: 1.5.0')).toBeTruthy();
+    expect(ciYml.includes('bun install --frozen-lockfile')).toBeTruthy();
+    expect(ciYml.includes('bun run test')).toBeTruthy();
 
     // README GitHub Release install snippets (EN & ZH) must fail-closed before botmux plugin install
     const readme = await fsp.readFile(join(rootDir, 'README.md'), 'utf8');
     const gatedMatches = readme.match(
       /test -n "\$\{EXPECTED\}" \\\n\s+&& test "\$\{ACTUAL\}" = "\$\{EXPECTED\}" \\\n\s+&& botmux plugin install "\.\/botmux-ai-plugin-github-\$\{VERSION\}\.tgz"/g,
     );
-    assert.equal(
-      gatedMatches?.length,
-      2,
-      'Both English and Chinese README install snippets must fail-closed gate install with && after SRI verification',
-    );
+    expect(gatedMatches?.length, 'Both English and Chinese README install snippets must fail-closed gate install with && after SRI verification').toBe(2);
   });
 });

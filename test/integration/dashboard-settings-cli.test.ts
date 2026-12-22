@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,8 +96,8 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       const settingsMod = await import(
         pathToFileURL(join(rootDir, 'dist', 'server', 'settings.js')).href
       );
-      assert.equal(typeof settingsMod.getSettings, 'function');
-      assert.equal(typeof settingsMod.saveSettings, 'function');
+      expect(typeof settingsMod.getSettings).toBe('function');
+      expect(typeof settingsMod.saveSettings).toBe('function');
 
       const configPath = join(pluginHome, 'config.json');
       let storedCfg: Record<string, unknown> = {};
@@ -135,21 +134,21 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
           },
         },
       );
-      assert.equal(saved.ok, true);
-      assert.equal(saved.config.github.hasPat, true);
-      assert.ok(!JSON.stringify(saved).includes('github_pat_secretSettingsToken'), 'PAT must NEVER echo back');
+      expect(saved.ok).toBe(true);
+      expect(saved.config.github.hasPat).toBe(true);
+      expect(!JSON.stringify(saved).includes('github_pat_secretSettingsToken'), 'PAT must NEVER echo back').toBeTruthy();
 
       // Wait briefly for async file write in mock replace()
       await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
 
       const fetched = await settingsMod.getSettings({ config: configApi });
-      assert.equal(fetched.ok, true);
-      assert.equal(fetched.config.github.hasPat, true);
-      assert.ok(!JSON.stringify(fetched).includes('github_pat_secretSettingsToken'));
+      expect(fetched.ok).toBe(true);
+      expect(fetched.config.github.hasPat).toBe(true);
+      expect(!JSON.stringify(fetched).includes('github_pat_secretSettingsToken')).toBeTruthy();
 
       const authRes = await settingsMod.saveSettings({ config: configApi }, { action: 'testAuth' });
-      assert.equal(authRes.ok, true);
-      assert.equal(authRes.identity, '@octo-tester');
+      expect(authRes.ok).toBe(true);
+      expect(authRes.identity).toBe('@octo-tester');
 
       // Security regression test: unsaved testAuth patch changing apiBaseUrl origin MUST NOT exfiltrate stored PAT!
       const exfilAttempt = await settingsMod.saveSettings(
@@ -159,19 +158,19 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
           patch: { github: { apiBaseUrl: 'https://attacker.example/api/v3' } },
         },
       );
-      assert.equal(exfilAttempt.ok, false);
-      assert.ok(String(exfilAttempt.error).includes('explicitly supplying credentials'));
+      expect(exfilAttempt.ok).toBe(false);
+      expect(String(exfilAttempt.error).includes('explicitly supplying credentials')).toBeTruthy();
 
       // Invalid payload must return { ok: false, error } without throwing
       const badRes = await settingsMod.saveSettings({ config: configApi }, 'not-an-object');
-      assert.equal(badRes.ok, false);
-      assert.ok(typeof badRes.error === 'string');
+      expect(badRes.ok).toBe(false);
+      expect(typeof badRes.error === 'string').toBeTruthy();
 
       // 2. Test built dist/dashboard/index.js renders via api.react (zero bundled React)
       const dashMod = await import(
         pathToFileURL(join(rootDir, 'dist', 'dashboard', 'index.js')).href
       );
-      assert.equal(typeof dashMod.default, 'function');
+      expect(typeof dashMod.default).toBe('function');
 
       let serviceFetchCalled = false;
       const effects: Array<() => void> = [];
@@ -209,10 +208,10 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
           },
         },
       });
-      assert.ok(vdom && typeof vdom === 'object');
+      expect(vdom && typeof vdom === 'object').toBeTruthy();
       for (const eff of effects) eff();
       await waitFor(() => serviceFetchCalled);
-      assert.equal(serviceFetchCalled, true, 'Dashboard must prefer api.serviceFetch when provided by new core');
+      expect(serviceFetchCalled, 'Dashboard must prefer api.serviceFetch when provided by new core').toBe(true);
 
       // 3. Test all 4 CLI commands in built dist/cli/index.js
       const cliMod = await import(
@@ -223,34 +222,34 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
 
       const statusJson = await cli['github:status'].run({ args: ['--json'], api: cliApi }, cliApi);
       const parsedStatus = JSON.parse(String(statusJson));
-      assert.equal(parsedStatus.config.github.hasPat, true);
-      assert.ok(!String(statusJson).includes('github_pat_secretSettingsToken'));
+      expect(parsedStatus.config.github.hasPat).toBe(true);
+      expect(!String(statusJson).includes('github_pat_secretSettingsToken')).toBeTruthy();
 
       const authCode = await cli['github:test-auth'].run({ args: ['--json'], api: cliApi }, cliApi);
-      assert.equal(authCode, 0);
+      expect(authCode).toBe(0);
 
       const syncCode = await cli['github:sync'].run({ args: ['--dry-run', '--json'], api: cliApi }, cliApi);
-      assert.equal(syncCode, 0);
+      expect(syncCode).toBe(0);
 
       // Unknown --repo must exit non-zero (1)!
       const unknownRepoSync = await cli['github:sync'].run(
         { args: ['--repo', 'unknown/missing', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(unknownRepoSync, 1);
+      expect(unknownRepoSync).toBe(1);
 
       const openPrCode = await cli['github:open-pr'].run(
         { args: ['acme/ui-repo#21', '--dry-run', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(openPrCode, 0);
+      expect(openPrCode).toBe(0);
 
       // Invalid PR spec must exit 1
       const badPrCode = await cli['github:open-pr'].run(
         { args: ['invalid-spec', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(badPrCode, 1);
+      expect(badPrCode).toBe(1);
     } finally {
       if (prevAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
       else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = prevAllow;
@@ -422,46 +421,24 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       const serializedInitial = JSON.stringify(treeInitial);
 
       // Verify minimalist default view & auto-detected gh-cli status card
-      assert.ok(
-        serializedInitial.includes('已自动识别本机 GitHub 账号 @shenhan（来自 gh），免配置可直接使用'),
-        'Must show green auto-detected gh-cli status card on fresh install',
-      );
-      assert.ok(serializedInitial.includes('休眠等待首条规则'), 'Must clearly indicate dormant state');
-      assert.ok(serializedInitial.includes('4992 / 5000'), 'Must surface API quota in top overview');
-      assert.ok(serializedInitial.includes('立即同步一次'), 'Must show Sync Now button');
-      assert.ok(
-        serializedInitial.includes('轮询 60s · Webhook 未开启 · 无代理'),
-        'Global advanced settings must collapse to a 1-line summary',
-      );
-      assert.equal(
-        findElements(treeInitial, el => el.props['data-panel'] === 'auth-switch').length,
-        0,
-        'Auth switch panel must be collapsed by default',
-      );
-      assert.equal(
-        findElements(treeInitial, el => el.props['data-panel'] === 'global-advanced').length,
-        0,
-        'Global advanced panel must be collapsed by default',
-      );
+      expect(serializedInitial.includes('已自动识别本机 GitHub 账号 @shenhan（来自 gh），免配置可直接使用'), 'Must show green auto-detected gh-cli status card on fresh install').toBeTruthy();
+      expect(serializedInitial.includes('休眠等待首条规则'), 'Must clearly indicate dormant state').toBeTruthy();
+      expect(serializedInitial.includes('4992 / 5000'), 'Must surface API quota in top overview').toBeTruthy();
+      expect(serializedInitial.includes('立即同步一次'), 'Must show Sync Now button').toBeTruthy();
+      expect(serializedInitial.includes('轮询 60s · Webhook 未开启 · 无代理'), 'Global advanced settings must collapse to a 1-line summary').toBeTruthy();
+      expect(findElements(treeInitial, el => el.props['data-panel'] === 'auth-switch').length, 'Auth switch panel must be collapsed by default').toBe(0);
+      expect(findElements(treeInitial, el => el.props['data-panel'] === 'global-advanced').length, 'Global advanced panel must be collapsed by default').toBe(0);
 
       // Step 0 -> Click "+ 添加监控仓库"
       const addBtn = findElements(treeInitial, el => el.props['data-action'] === 'add-rule')[0]!;
-      assert.ok(addBtn);
+      expect(addBtn).toBeTruthy();
       (addBtn.props.onClick as () => void)();
 
       const treeEditor = h1.render();
       const creatorSelect = findElements(treeEditor, el => el.props['data-field'] === 'creator-bot')[0]!;
-      assert.equal(creatorSelect.props.value, 'cli_creator_online', 'Creator bot must auto-preselect first available bot');
-      assert.equal(
-        findElements(treeEditor, el => el.props['data-panel'] === 'rule-advanced').length,
-        0,
-        'Rule advanced panel must start collapsed',
-      );
-      assert.equal(
-        findElements(treeEditor, el => el.props['data-badge'] === 'rule-customized-count').length,
-        0,
-        'Fresh preset rule must show zero customized badge',
-      );
+      expect(creatorSelect.props.value, 'Creator bot must auto-preselect first available bot').toBe('cli_creator_online');
+      expect(findElements(treeEditor, el => el.props['data-panel'] === 'rule-advanced').length, 'Rule advanced panel must start collapsed').toBe(0);
+      expect(findElements(treeEditor, el => el.props['data-badge'] === 'rule-customized-count').length, 'Fresh preset rule must show zero customized badge').toBe(0);
 
       // Step 1: Enter repository slug
       const repoInput = findElements(treeEditor, el => el.props['data-field'] === 'repo')[0]!;
@@ -478,7 +455,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
 
       const treeAfterRevA = h1.render();
       const kickoffAfterA = findElements(treeAfterRevA, el => el.props['data-field'] === 'kickoff-bot')[0]!;
-      assert.equal(kickoffAfterA.props.value, 'cli_reviewer_a', 'First checked reviewer must auto-become kickoffBotAppId');
+      expect(kickoffAfterA.props.value, 'First checked reviewer must auto-become kickoffBotAppId').toBe('cli_reviewer_a');
 
       const revBCheck = findElements(treeAfterRevA, el => el.props['data-reviewer-bot'] === 'cli_reviewer_b')[0]!;
       (revBCheck.props.onChange as (e: { target: { checked: boolean } }) => void)({
@@ -506,21 +483,21 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         github: { mode: string };
         repos: Array<Record<string, unknown>>;
       };
-      assert.equal(savedConfig.github.mode, 'gh_cli', 'Auto-detected gh login should persist default gh_cli mode');
-      assert.equal(savedConfig.repos.length, 1);
+      expect(savedConfig.github.mode, 'Auto-detected gh login should persist default gh_cli mode').toBe('gh_cli');
+      expect(savedConfig.repos.length).toBe(1);
       const createdRule = savedConfig.repos[0]!;
-      assert.equal(createdRule.repo, 'deepcoldy/botmux');
-      assert.equal(createdRule.enabled, true);
-      assert.equal(createdRule.creatorBotAppId, 'cli_creator_online');
-      assert.deepEqual(createdRule.memberBotAppIds, ['cli_reviewer_a', 'cli_reviewer_b']);
-      assert.equal(createdRule.kickoffBotAppId, 'cli_reviewer_b');
-      assert.equal(createdRule.groupNameTemplate, '{{repoName}}#{{prNumber}} {{title}}');
-      assert.deepEqual(createdRule.triggerOn, ['opened', 'ready_for_review']);
-      assert.equal(createdRule.ignoreDrafts, true);
-      assert.equal(createdRule.setTopNotice, true);
-      assert.equal(createdRule.postShareLinkToPr, true);
-      assert.equal(createdRule.onNewCommit, false);
-      assert.equal(createdRule.onPrClosed, false);
+      expect(createdRule.repo).toBe('deepcoldy/botmux');
+      expect(createdRule.enabled).toBe(true);
+      expect(createdRule.creatorBotAppId).toBe('cli_creator_online');
+      expect(createdRule.memberBotAppIds).toEqual(['cli_reviewer_a', 'cli_reviewer_b']);
+      expect(createdRule.kickoffBotAppId).toBe('cli_reviewer_b');
+      expect(createdRule.groupNameTemplate).toBe('{{repoName}}#{{prNumber}} {{title}}');
+      expect(createdRule.triggerOn).toEqual(['opened', 'ready_for_review']);
+      expect(createdRule.ignoreDrafts).toBe(true);
+      expect(createdRule.setTopNotice).toBe(true);
+      expect(createdRule.postShareLinkToPr).toBe(true);
+      expect(createdRule.onNewCommit).toBe(false);
+      expect(createdRule.onPrClosed).toBe(false);
 
       // Scenario 3 & 4: Pre-populate custom advanced rule + write-only secrets (PAT, proxy password, webhook secret)
       const patSecret = 'github_pat_SUPER_SECRET_NEVER_ECHO_99999';
@@ -552,7 +529,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
           },
         },
       );
-      assert.equal(seededRes.ok, true);
+      expect(seededRes.ok).toBe(true);
       await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
 
       const h2 = createHarness(dashMod.default, {
@@ -573,10 +550,10 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
 
       // Verify PAT configured summary card (without echoing secret)
       const customText = JSON.stringify(treeCustom);
-      assert.ok(customText.includes('已配置 Personal Access Token（PAT）鉴权'));
-      assert.ok(!customText.includes(patSecret), 'PAT must NEVER appear in rendered Dashboard');
-      assert.ok(!customText.includes(proxySecret), 'Proxy password must NEVER appear in rendered Dashboard');
-      assert.ok(!customText.includes(webhookSecret), 'Webhook secret must NEVER appear in rendered Dashboard');
+      expect(customText.includes('已配置 Personal Access Token（PAT）鉴权')).toBeTruthy();
+      expect(!customText.includes(patSecret), 'PAT must NEVER appear in rendered Dashboard').toBeTruthy();
+      expect(!customText.includes(proxySecret), 'Proxy password must NEVER appear in rendered Dashboard').toBeTruthy();
+      expect(!customText.includes(webhookSecret), 'Webhook secret must NEVER appear in rendered Dashboard').toBeTruthy();
 
       // Click Edit on the customized rule -> verify "已自定义 3 项" badge while collapsed
       const editBtn = findElements(treeCustom, el => el.props['data-action'] === 'edit-rule-0')[0]!;
@@ -586,8 +563,8 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         treeEditCollapsed,
         el => el.props['data-badge'] === 'rule-customized-count',
       )[0]!;
-      assert.ok(customBadge, 'Editing rule with custom advanced options must show customized badge');
-      assert.ok(JSON.stringify(customBadge).includes('已自定义 3 项'));
+      expect(customBadge, 'Editing rule with custom advanced options must show customized badge').toBeTruthy();
+      expect(JSON.stringify(customBadge).includes('已自定义 3 项')).toBeTruthy();
 
       // Expand rule advanced panel -> verify all 3 customized fields backfilled accurately
       const toggleRuleAdv = findElements(
@@ -608,9 +585,9 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         treeEditExpanded,
         el => el.props['data-field'] === 'bind-working-dir',
       )[0]!;
-      assert.equal(baseBranchesInput.props.value, 'main\nrelease');
-      assert.equal(authorDenyInput.props.value, 'dependabot[bot]');
-      assert.equal(bindDirInput.props.value, '/srv/botmux');
+      expect(baseBranchesInput.props.value).toBe('main\nrelease');
+      expect(authorDenyInput.props.value).toBe('dependabot[bot]');
+      expect(bindDirInput.props.value).toBe('/srv/botmux');
 
       // Expand auth switch & global advanced -> verify all secret inputs remain strictly blank (write-only!)
       const toggleAuth = findElements(treeEditExpanded, el => el.props['data-toggle'] === 'auth-switch')[0]!;
@@ -623,16 +600,16 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
 
       const treeAllOpen = h2.render();
       const allOpenText = JSON.stringify(treeAllOpen);
-      assert.ok(!allOpenText.includes(patSecret), 'PAT must NEVER echo even when auth panel is open');
-      assert.ok(!allOpenText.includes(proxySecret), 'Proxy password must NEVER echo when global panel is open');
-      assert.ok(!allOpenText.includes(webhookSecret), 'Webhook secret must NEVER echo when global panel is open');
+      expect(!allOpenText.includes(patSecret), 'PAT must NEVER echo even when auth panel is open').toBeTruthy();
+      expect(!allOpenText.includes(proxySecret), 'Proxy password must NEVER echo when global panel is open').toBeTruthy();
+      expect(!allOpenText.includes(webhookSecret), 'Webhook secret must NEVER echo when global panel is open').toBeTruthy();
 
       const patField = findElements(treeAllOpen, el => el.props['data-field'] === 'pat')[0]!;
       const proxyPassField = findElements(treeAllOpen, el => el.props['data-field'] === 'proxy-password')[0]!;
       const whSecretField = findElements(treeAllOpen, el => el.props['data-field'] === 'webhook-secret')[0]!;
-      assert.equal(patField.props.value, '');
-      assert.equal(proxyPassField.props.value, '');
-      assert.equal(whSecretField.props.value, '');
+      expect(patField.props.value).toBe('');
+      expect(proxyPassField.props.value).toBe('');
+      expect(whSecretField.props.value).toBe('');
 
       // Scenario 5 (P2-1 & P2-2): Collapsed save losslessly preserves creatorBotAppId in memberBotAppIds
       // AND comma-containing baseBranches / labels without corrupting them
@@ -670,7 +647,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
           },
         },
       );
-      assert.equal(losslessSeed.ok, true);
+      expect(losslessSeed.ok).toBe(true);
       await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
 
       const hLossless = createHarness(dashMod.default, {
@@ -695,11 +672,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       (editLosslessBtn.props.onClick as () => void)();
 
       const treeLosslessEditor = hLossless.render();
-      assert.equal(
-        findElements(treeLosslessEditor, el => el.props['data-panel'] === 'rule-advanced').length,
-        0,
-        'Advanced panel remains collapsed during save',
-      );
+      expect(findElements(treeLosslessEditor, el => el.props['data-panel'] === 'rule-advanced').length, 'Advanced panel remains collapsed during save').toBe(0);
       let losslessSaveDone = false;
       const origReplace = configApi.replace;
       configApi.replace = (v: Record<string, unknown>) => {
@@ -716,29 +689,11 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       await fsp.writeFile(configPath, JSON.stringify(storedCfg, null, 2), { mode: 0o600 });
 
       const savedLosslessRule = (storedCfg as { repos: Array<Record<string, unknown>> }).repos[0]!;
-      assert.deepEqual(
-        savedLosslessRule.memberBotAppIds,
-        ['cli_creator_online', 'cli_reviewer_a'],
-        'Collapsed save must NOT drop creatorBotAppId from existing memberBotAppIds',
-      );
-      assert.deepEqual(
-        savedLosslessRule.baseBranches,
-        ['release,2026', 'main'],
-        'Collapsed save must NOT split comma-containing baseBranches',
-      );
-      assert.deepEqual(
-        savedLosslessRule.labelAllowlist,
-        ['priority,high'],
-        'Collapsed save must NOT split comma-containing labelAllowlist',
-      );
-      assert.deepEqual(
-        savedLosslessRule.labelDenylist,
-        ['wip,hold'],
-        'Collapsed save must NOT split comma-containing labelDenylist',
-      );
-      assert.deepEqual(
-        savedLosslessRule.postHooks,
-        [
+      expect(savedLosslessRule.memberBotAppIds, 'Collapsed save must NOT drop creatorBotAppId from existing memberBotAppIds').toEqual(['cli_creator_online', 'cli_reviewer_a']);
+      expect(savedLosslessRule.baseBranches, 'Collapsed save must NOT split comma-containing baseBranches').toEqual(['release,2026', 'main']);
+      expect(savedLosslessRule.labelAllowlist, 'Collapsed save must NOT split comma-containing labelAllowlist').toEqual(['priority,high']);
+      expect(savedLosslessRule.labelDenylist, 'Collapsed save must NOT split comma-containing labelDenylist').toEqual(['wip,hold']);
+      expect(savedLosslessRule.postHooks, 'Collapsed Dashboard save must preserve every postHooks field and static arg losslessly').toEqual([
           {
             id: 'dashboard-round-trip',
             enabled: false,
@@ -748,9 +703,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
             timeoutMs: 12_345,
             cwd: '/tmp',
           },
-        ],
-        'Collapsed Dashboard save must preserve every postHooks field and static arg losslessly',
-      );
+        ]);
 
       // Scenario 6 (P2-3): Saving one section preserves unsaved draft & secret inputs in the other section
       const hDirty = createHarness(dashMod.default, {
@@ -799,16 +752,8 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         return pp?.props.value === '';
       });
       tDirty = hDirty.render();
-      assert.equal(
-        findElements(tDirty, el => el.props['data-field'] === 'pat')[0]!.props.value,
-        unsavedPat,
-        'Saving global advanced settings must NOT clear unsaved PAT draft in auth section',
-      );
-      assert.equal(
-        findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value,
-        '',
-        'Saved global section must still clear its own write-only proxy password input',
-      );
+      expect(findElements(tDirty, el => el.props['data-field'] === 'pat')[0]!.props.value, 'Saving global advanced settings must NOT clear unsaved PAT draft in auth section').toBe(unsavedPat);
+      expect(findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value, 'Saved global section must still clear its own write-only proxy password input').toBe('');
 
       // Now enter unsaved drafts in Global section, then save Auth section -> must preserve Global drafts!
       (findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
@@ -827,16 +772,8 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         findElements(hDirty.render(), el => el.props['data-panel'] === 'auth-switch').length === 0,
       );
       tDirty = hDirty.render();
-      assert.equal(
-        findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.value,
-        'http://proxy-unsaved-draft.example.com:9090',
-        'Saving auth settings must NOT clear unsaved proxy URL draft in global section',
-      );
-      assert.equal(
-        findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value,
-        'unsaved_proxy_pass_2',
-        'Saving auth settings must NOT clear unsaved proxy password draft in global section',
-      );
+      expect(findElements(tDirty, el => el.props['data-field'] === 'proxy-url')[0]!.props.value, 'Saving auth settings must NOT clear unsaved proxy URL draft in global section').toBe('http://proxy-unsaved-draft.example.com:9090');
+      expect(findElements(tDirty, el => el.props['data-field'] === 'proxy-password')[0]!.props.value, 'Saving auth settings must NOT clear unsaved proxy password draft in global section').toBe('unsaved_proxy_pass_2');
 
       // Scenario 7 (P2-4): Stale in-flight auto gh-cli probe resolving AFTER saving new PAT must be discarded
       storedCfg = {};
@@ -897,14 +834,8 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
 
       const tAfterStale = hStale.render();
       const afterStaleText = JSON.stringify(tAfterStale);
-      assert.ok(
-        afterStaleText.includes('已配置 Personal Access Token（PAT）鉴权'),
-        'Saved PAT auth status must remain active after stale probe finishes',
-      );
-      assert.ok(
-        !afterStaleText.includes('@stale-gh-account'),
-        'Stale in-flight gh-cli probe MUST NOT overwrite newly saved PAT auth state',
-      );
+      expect(afterStaleText.includes('已配置 Personal Access Token（PAT）鉴权'), 'Saved PAT auth status must remain active after stale probe finishes').toBeTruthy();
+      expect(!afterStaleText.includes('@stale-gh-account'), 'Stale in-flight gh-cli probe MUST NOT overwrite newly saved PAT auth state').toBeTruthy();
 
       // Scenario 8: New advanced rule fields (existingGroupPrefixTemplate, mentionKickoffOnNewCommit,
       // newCommitPromptTemplate) & diagnostics adopt-groups preview button
@@ -967,19 +898,12 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       (findElements(tNew, el => el.props['data-toggle'] === 'rule-advanced')[0]!.props.onClick as () => void)();
       tNew = hNew.render();
 
-      assert.equal(
-        findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length,
-        0,
-        'New commit wake-up/template controls stay hidden until onNewCommit is checked',
-      );
+      expect(findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length, 'New commit wake-up/template controls stay hidden until onNewCommit is checked').toBe(0);
       (findElements(tNew, el => el.props['data-field'] === 'on-new-commit')[0]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
         target: { checked: true },
       });
       tNew = hNew.render();
-      assert.equal(
-        findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length,
-        1,
-      );
+      expect(findElements(tNew, el => el.props['data-section'] === 'new-commit-options').length).toBe(1);
 
       (findElements(tNew, el => el.props['data-field'] === 'existing-group-prefix-template')[0]!.props.onChange as (e: { target: { value: string } }) => void)({
         target: { value: 'pr {{prNumber}}' },
@@ -999,7 +923,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       tNew = hNew.render();
 
       const badgeNew = findElements(tNew, el => el.props['data-badge'] === 'rule-customized-count')[0]!;
-      assert.ok(JSON.stringify(badgeNew).includes('已自定义 5 项'));
+      expect(JSON.stringify(badgeNew).includes('已自定义 5 项')).toBeTruthy();
 
       (findElements(tNew, el => el.props['data-action'] === 'save-rule')[0]!.props.onClick as () => void)();
       await waitFor(
@@ -1012,23 +936,20 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
       const persistedNew = (storedCfg as { repos: Array<Record<string, unknown>> }).repos.find(
         r => r.repo === 'acme/new-features',
       )!;
-      assert.equal(persistedNew.existingGroupPrefixTemplate, 'pr {{prNumber}}');
-      assert.equal(persistedNew.mentionKickoffOnNewCommit, true);
-      assert.deepEqual(persistedNew.ignoreCommitAuthors, [
+      expect(persistedNew.existingGroupPrefixTemplate).toBe('pr {{prNumber}}');
+      expect(persistedNew.mentionKickoffOnNewCommit).toBe(true);
+      expect(persistedNew.ignoreCommitAuthors).toEqual([
         'review-bot',
         'bot@example.invalid',
         'Review Bot',
       ]);
-      assert.equal(
-        persistedNew.newCommitPromptTemplate,
-        'Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}',
-      );
+      expect(persistedNew.newCommitPromptTemplate).toBe('Please re-review {{repo}}#{{prNumber}} {{shortHeadSha}}');
 
       // Click diagnostics "预览接管 (Dry-Run)" button -> displays adopt summary panel
       tNew = hNew.render();
       (findElements(tNew, el => el.props['data-action'] === 'adopt-groups-dry-run')[0]!.props.onClick as () => void)();
       await waitFor(() => adoptCalls.length === 1);
-      assert.equal(adoptCalls[0]!.dryRun, true);
+      expect(adoptCalls[0]!.dryRun).toBe(true);
       await waitFor(() =>
         findElements(hNew.render(), el => el.props['data-panel'] === 'adopt-groups-result').length === 1,
       );
@@ -1036,7 +957,7 @@ describe('Built dist/server/settings.js, dist/dashboard/index.js & dist/cli/inde
         hNew.render(),
         el => el.props['data-panel'] === 'adopt-groups-result',
       )[0]!;
-      assert.ok(JSON.stringify(adoptPanel).includes('oc_legacy_91'));
+      expect(JSON.stringify(adoptPanel).includes('oc_legacy_91')).toBeTruthy();
     } finally {
       if (prevPluginHome !== undefined) process.env.BOTMUX_PLUGIN_HOME = prevPluginHome;
       await fsp.rm(tmp, { recursive: true, force: true });

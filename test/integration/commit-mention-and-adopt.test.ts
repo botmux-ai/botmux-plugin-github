@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -152,8 +151,8 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         }
         const msgMatch = /^\/api\/groups\/(oc_[^/]+)\/messages$/.exec(req.url ?? '');
         if (req.method === 'POST' && msgMatch) {
-          assert.deepEqual(Object.keys(body).sort(), ['content', 'requestId']);
-          assert.ok(Buffer.byteLength(body.content, 'utf8') <= 8192);
+          expect(Object.keys(body).sort()).toEqual(['content', 'requestId']);
+          expect(Buffer.byteLength(body.content, 'utf8') <= 8192).toBeTruthy();
           sentMessages.push({
             chatId: msgMatch[1]!,
             requestId: String(body.requestId),
@@ -272,18 +271,16 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
 
       // 1. Creator-scoped open_id resolved -> prepends <at user_id="ou_CREATOR_SCOPED_KICKOFF_99"></at>
       const sync1 = await watcher.sync();
-      assert.equal(sync1.ok, true);
-      assert.equal(sentMessages.length, 1);
+      expect(sync1.ok).toBe(true);
+      expect(sentMessages.length).toBe(1);
       const m1 = sentMessages[0]!;
-      assert.ok(
-        m1.content.startsWith('<at user_id="ou_CREATOR_SCOPED_KICKOFF_99"></at> Please re-review acme/commit-repo#10'),
-      );
-      assert.ok(m1.content.includes(`${'1'.repeat(12)} -> ${'2'.repeat(12)}`));
-      assert.ok(m1.content.includes('https://github.com/acme/commit-repo/pull/10'));
-      assert.ok(!m1.content.includes('ou_FOREIGN_SELF_DO_NOT_USE'));
-      assert.ok(!m1.content.includes('<at user_id="all">'));
-      assert.ok(!m1.content.includes('@all'));
-      assert.ok(!m1.content.includes('<untrusted_pr_metadata'));
+      expect(m1.content.startsWith('<at user_id="ou_CREATOR_SCOPED_KICKOFF_99"></at> Please re-review acme/commit-repo#10')).toBeTruthy();
+      expect(m1.content.includes(`${'1'.repeat(12)} -> ${'2'.repeat(12)}`)).toBeTruthy();
+      expect(m1.content.includes('https://github.com/acme/commit-repo/pull/10')).toBeTruthy();
+      expect(!m1.content.includes('ou_FOREIGN_SELF_DO_NOT_USE')).toBeTruthy();
+      expect(!m1.content.includes('<at user_id="all">')).toBeTruthy();
+      expect(!m1.content.includes('@all')).toBeTruthy();
+      expect(!m1.content.includes('<untrusted_pr_metadata')).toBeTruthy();
 
       // 2. Remove creator-scoped open_id file -> members-display only has foreign self-view -> MUST NOT send wrong @ and MUST log clear warn event!
       await fsp.rm(scopedOpenIdFile);
@@ -295,24 +292,21 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         author: 'alice',
       });
       const sync2 = await watcher.sync();
-      assert.equal(sync2.ok, true);
-      assert.equal(sentMessages.length, 2);
+      expect(sync2.ok).toBe(true);
+      expect(sentMessages.length).toBe(2);
       const m2 = sentMessages[1]!;
-      assert.ok(!m2.content.includes('<at user_id='), 'Must NEVER send wrong/cross-app @mention when creator-scoped open_id is unresolved');
-      assert.ok(!m2.content.includes('ou_FOREIGN_SELF_DO_NOT_USE'));
-      assert.ok(!m2.content.includes('ou_NOT_MENTIONABLE'));
-      assert.ok(m2.content.startsWith('Please re-review acme/commit-repo#10'));
+      expect(!m2.content.includes('<at user_id='), 'Must NEVER send wrong/cross-app @mention when creator-scoped open_id is unresolved').toBeTruthy();
+      expect(!m2.content.includes('ou_FOREIGN_SELF_DO_NOT_USE')).toBeTruthy();
+      expect(!m2.content.includes('ou_NOT_MENTIONABLE')).toBeTruthy();
+      expect(m2.content.startsWith('Please re-review acme/commit-repo#10')).toBeTruthy();
 
       const events = await stateStore.readRecentEvents(20);
-      assert.ok(
-        events.some(
+      expect(events.some(
           ev =>
             ev.level === 'warn' &&
             ev.kind === 'followup_mention_unresolved' &&
             ev.chatId === 'oc_pr_10',
-        ),
-        'Must record explicit warning event when creator-scoped open_id resolution fails',
-      );
+        ), 'Must record explicit warning event when creator-scoped open_id resolution fails').toBeTruthy();
 
       // 3. When mentionKickoffOnNewCommit is false (default) & newCommitPromptTemplate empty -> default format without @mention
       await fsp.writeFile(
@@ -337,11 +331,11 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         headSha: '4'.repeat(40),
       });
       const sync3 = await watcher.sync();
-      assert.equal(sync3.ok, true);
-      assert.equal(sentMessages.length, 3);
+      expect(sync3.ok).toBe(true);
+      expect(sentMessages.length).toBe(3);
       const m3 = sentMessages[2]!;
-      assert.ok(m3.content.startsWith('[GitHub Update] New commit pushed to acme/commit-repo#10\n'));
-      assert.ok(!m3.content.includes('<at user_id='));
+      expect(m3.content.startsWith('[GitHub Update] New commit pushed to acme/commit-repo#10\n')).toBeTruthy();
+      expect(!m3.content.includes('<at user_id=')).toBeTruthy();
     } finally {
       await Promise.all([
         new Promise<void>(r => daemonServer.close(() => r())),
@@ -513,16 +507,16 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
       };
 
       const res4042 = await bridge.ensurePrReviewGroup({ rule, pr: pr4042, githubClient: ghClient });
-      assert.equal(res4042.reusedExisting, true);
-      assert.equal(res4042.record.chatId, 'oc_legacy_4042');
-      assert.equal(createCalls, 0, 'Must reuse oc_legacy_4042 and NEVER create a duplicate group');
+      expect(res4042.reusedExisting).toBe(true);
+      expect(res4042.record.chatId).toBe('oc_legacy_4042');
+      expect(createCalls, 'Must reuse oc_legacy_4042 and NEVER create a duplicate group').toBe(0);
 
       // PR #404 MUST NOT collide with `pr 4042` or `pr 40420`!
       const pr404: PullRequestInfo = { ...pr4042, number: 404, title: 'Different PR 404' };
       const res404 = await bridge.ensurePrReviewGroup({ rule, pr: pr404, githubClient: ghClient });
-      assert.equal(res404.reusedExisting, false);
-      assert.equal(res404.record.chatId, 'oc_new_1');
-      assert.equal(createCalls, 1, 'PR #404 must NOT match pr 4042 / pr 40420');
+      expect(res404.reusedExisting).toBe(false);
+      expect(res404.record.chatId).toBe('oc_new_1');
+      expect(createCalls, 'PR #404 must NOT match pr 4042 / pr 40420').toBe(1);
     } finally {
       await new Promise<void>(r => daemonServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -783,25 +777,25 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         prNumber: 95,
         chatId: 'not_a_chat_id',
       });
-      assert.equal(badFormat.status, 400);
-      assert.equal(badFormat.json.ok, false);
+      expect(badFormat.status).toBe(400);
+      expect(badFormat.json.ok).toBe(false);
 
       const forgedChat = await postControl('/api/adopt-group', {
         repo: 'acme/adopt-repo',
         prNumber: 95,
         chatId: 'oc_forged_not_in_creator_list',
       });
-      assert.equal(forgedChat.status, 400);
-      assert.equal(forgedChat.json.ok, false);
-      assert.ok(String(forgedChat.json.error).includes('not found in creator bot'));
+      expect(forgedChat.status).toBe(400);
+      expect(forgedChat.json.ok).toBe(false);
+      expect(String(forgedChat.json.error).includes('not found in creator bot')).toBeTruthy();
 
       const unknownRepo = await postControl('/api/adopt-group', {
         repo: 'acme/missing-repo',
         prNumber: 1,
         chatId: 'oc_grp_95',
       });
-      assert.equal(unknownRepo.status, 400);
-      assert.equal(unknownRepo.json.ok, false);
+      expect(unknownRepo.status).toBe(400);
+      expect(unknownRepo.json.ok).toBe(false);
 
       // 2. Single adopt-group --dry-run MUST have zero side effects on state.json & events.jsonl & Feishu!
       const stateBeforeDryRun = await fsp.readFile(stateStore.statePath, 'utf8');
@@ -813,37 +807,34 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         chatId: 'oc_grp_95',
         dryRun: true,
       });
-      assert.equal(drySingle.status, 200);
-      assert.equal(drySingle.json.ok, true);
-      assert.equal(drySingle.json.dryRun, true);
-      assert.equal(drySingle.json.action, 'would_adopt');
-      assert.equal(drySingle.json.headSha, 'e'.repeat(40));
-      assert.equal(await fsp.readFile(stateStore.statePath, 'utf8'), stateBeforeDryRun, 'adopt-group --dry-run MUST NOT mutate state.json');
-      assert.equal(
-        await fsp.readFile(stateStore.eventLogPath, 'utf8').catch(() => ''),
-        eventsBeforeDryRun,
-        'adopt-group --dry-run MUST NOT append events.jsonl',
-      );
-      assert.equal(sentMessages.length, 0);
+      expect(drySingle.status).toBe(200);
+      expect(drySingle.json.ok).toBe(true);
+      expect(drySingle.json.dryRun).toBe(true);
+      expect(drySingle.json.action).toBe('would_adopt');
+      expect(drySingle.json.headSha).toBe('e'.repeat(40));
+      expect(await fsp.readFile(stateStore.statePath, 'utf8'), 'adopt-group --dry-run MUST NOT mutate state.json').toBe(stateBeforeDryRun);
+      expect(await fsp.readFile(stateStore.eventLogPath, 'utf8').catch(() => ''), 'adopt-group --dry-run MUST NOT append events.jsonl').toBe(eventsBeforeDryRun);
+      expect(sentMessages.length).toBe(0);
 
       // 3. Single adopt-group via built CLI (talks to live service over control API!)
       const adopt95Code = await cli['github:adopt-group'].run(
         { args: ['acme/adopt-repo#95', 'oc_grp_95', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(adopt95Code, 0);
+      expect(adopt95Code).toBe(0);
 
       const stateAfter95 = await stateStore.load();
       const rec95 = stateAfter95.prGroups['acme/adopt-repo#95'];
-      assert.ok(rec95);
-      assert.equal(rec95.status, 'active');
-      assert.equal(rec95.adopted, true);
-      assert.equal(rec95.chatId, 'oc_grp_95');
-      assert.equal(rec95.lastHeadSha, 'e'.repeat(40));
-      assert.equal(rec95.kickoffVerified, true);
-      assert.equal(rec95.topNoticeSet, true);
-      assert.equal(rec95.shareLinkPosted, true);
-      assert.equal(isPrGroupComplete(rec95, rule), true, 'Adopted group MUST satisfy isPrGroupComplete');
+      expect(rec95).toBeTruthy();
+      if (!rec95) throw new Error('expected adopted group acme/adopt-repo#95');
+      expect(rec95.status).toBe('active');
+      expect(rec95.adopted).toBe(true);
+      expect(rec95.chatId).toBe('oc_grp_95');
+      expect(rec95.lastHeadSha).toBe('e'.repeat(40));
+      expect(rec95.kickoffVerified).toBe(true);
+      expect(rec95.topNoticeSet).toBe(true);
+      expect(rec95.shareLinkPosted).toBe(true);
+      expect(isPrGroupComplete(rec95, rule), 'Adopted group MUST satisfy isPrGroupComplete').toBe(true);
 
       // 4. Idempotent repeat adopt-group returns already_adopted; conflicting chatId returns 409
       const repeat95 = await postControl('/api/adopt-group', {
@@ -851,91 +842,84 @@ describe('onNewCommit @kickoffBot wake-up, custom prefix dedup, and pre-existing
         prNumber: 95,
         chatId: 'oc_grp_95',
       });
-      assert.equal(repeat95.status, 200);
-      assert.equal(repeat95.json.action, 'already_adopted');
+      expect(repeat95.status).toBe(200);
+      expect(repeat95.json.action).toBe('already_adopted');
 
       const stealChatConflict = await postControl('/api/adopt-group', {
         repo: 'acme/adopt-repo',
         prNumber: 94,
         chatId: 'oc_grp_95',
       });
-      assert.equal(stealChatConflict.status, 409);
-      assert.equal(stealChatConflict.json.action, 'conflict');
+      expect(stealChatConflict.status).toBe(409);
+      expect(stealChatConflict.json.action).toBe('conflict');
 
       const diffChatConflict = await postControl('/api/adopt-group', {
         repo: 'acme/adopt-repo',
         prNumber: 95,
         chatId: 'oc_grp_94',
       });
-      assert.equal(diffChatConflict.status, 409);
-      assert.equal(diffChatConflict.json.action, 'conflict');
+      expect(diffChatConflict.status).toBe(409);
+      expect(diffChatConflict.json.action).toBe('conflict');
 
       // 5. Batch adopt-groups --dry-run: zero side effects, exact boundary (pr 91 vs pr 919 & title hijack), multi-group conflict skipped!
       const stateBeforeBatchDry = await fsp.readFile(stateStore.statePath, 'utf8');
       const eventsBeforeBatchDry = await fsp.readFile(stateStore.eventLogPath, 'utf8').catch(() => '');
 
       const batchDry = await postControl('/api/adopt-groups', { dryRun: true });
-      assert.equal(batchDry.status, 200);
-      assert.equal(batchDry.json.ok, true);
-      assert.equal(batchDry.json.dryRun, true);
-      assert.equal(batchDry.json.summary.wouldAdopt, 2, 'Should preview adopting #91 and #94');
-      assert.equal(batchDry.json.summary.skipped, 2, 'Should skip already-tracked #92 and #95');
-      assert.equal(batchDry.json.summary.conflicts, 1, 'Should flag #93 multi-group conflict');
+      expect(batchDry.status).toBe(200);
+      expect(batchDry.json.ok).toBe(true);
+      expect(batchDry.json.dryRun).toBe(true);
+      expect(batchDry.json.summary.wouldAdopt, 'Should preview adopting #91 and #94').toBe(2);
+      expect(batchDry.json.summary.skipped, 'Should skip already-tracked #92 and #95').toBe(2);
+      expect(batchDry.json.summary.conflicts, 'Should flag #93 multi-group conflict').toBe(1);
       const itemsDry = batchDry.json.items as Array<Record<string, unknown>>;
       const item91 = itemsDry.find(i => i.prNumber === 91);
       const item93 = itemsDry.find(i => i.prNumber === 93);
       const item94 = itemsDry.find(i => i.prNumber === 94);
-      assert.equal(item91?.action, 'would_adopt');
-      assert.equal(item91?.chatId, 'oc_grp_91', 'PR #91 must match oc_grp_91 and ignore oc_grp_919 & oc_grp_94');
-      assert.equal(item93?.action, 'conflict');
-      assert.equal(item93?.reason, 'multiple_matching_groups');
-      assert.deepEqual(item93?.candidateChatIds, ['oc_grp_93_a', 'oc_grp_93_b']);
-      assert.equal(item94?.action, 'would_adopt');
-      assert.equal(item94?.chatId, 'oc_grp_94');
-      assert.equal(await fsp.readFile(stateStore.statePath, 'utf8'), stateBeforeBatchDry, 'adopt-groups --dry-run MUST NOT mutate state.json');
-      assert.equal(
-        await fsp.readFile(stateStore.eventLogPath, 'utf8').catch(() => ''),
-        eventsBeforeBatchDry,
-        'adopt-groups --dry-run MUST NOT append events.jsonl',
-      );
-      assert.equal(sentMessages.length, 0);
+      expect(item91?.action).toBe('would_adopt');
+      expect(item91?.chatId, 'PR #91 must match oc_grp_91 and ignore oc_grp_919 & oc_grp_94').toBe('oc_grp_91');
+      expect(item93?.action).toBe('conflict');
+      expect(item93?.reason).toBe('multiple_matching_groups');
+      expect(item93?.candidateChatIds).toEqual(['oc_grp_93_a', 'oc_grp_93_b']);
+      expect(item94?.action).toBe('would_adopt');
+      expect(item94?.chatId).toBe('oc_grp_94');
+      expect(await fsp.readFile(stateStore.statePath, 'utf8'), 'adopt-groups --dry-run MUST NOT mutate state.json').toBe(stateBeforeBatchDry);
+      expect(await fsp.readFile(stateStore.eventLogPath, 'utf8').catch(() => ''), 'adopt-groups --dry-run MUST NOT append events.jsonl').toBe(eventsBeforeBatchDry);
+      expect(sentMessages.length).toBe(0);
 
       // 6. Execute batch adopt-groups via built CLI
       const batchCliCode = await cli['github:adopt-groups'].run(
         { args: ['--repo', 'acme/adopt-repo', '--json'], api: cliApi },
         cliApi,
       );
-      assert.equal(batchCliCode, 0);
+      expect(batchCliCode).toBe(0);
 
       const stateAfterBatch = await stateStore.load();
-      assert.equal(stateAfterBatch.prGroups['acme/adopt-repo#91']?.chatId, 'oc_grp_91');
-      assert.equal(stateAfterBatch.prGroups['acme/adopt-repo#91']?.adopted, true);
-      assert.equal(stateAfterBatch.prGroups['acme/adopt-repo#94']?.chatId, 'oc_grp_94');
-      assert.equal(stateAfterBatch.prGroups['acme/adopt-repo#93'], undefined, 'Conflicting PR #93 must NOT be guessed/adopted');
+      expect(stateAfterBatch.prGroups['acme/adopt-repo#91']?.chatId).toBe('oc_grp_91');
+      expect(stateAfterBatch.prGroups['acme/adopt-repo#91']?.adopted).toBe(true);
+      expect(stateAfterBatch.prGroups['acme/adopt-repo#94']?.chatId).toBe('oc_grp_94');
+      expect(stateAfterBatch.prGroups['acme/adopt-repo#93'], 'Conflicting PR #93 must NOT be guessed/adopted').toBe(undefined);
 
       // 7. Immediate sync with unchanged headShas -> ZERO group creates, ZERO kickoffs, ZERO top-notices, ZERO PR comments, ZERO spurious new-commit alerts!
       const syncUnchanged = await postControl('/api/sync', { dryRun: false, async: false });
-      assert.equal(syncUnchanged.status, 200);
-      assert.equal(groupCreateCalls, 0);
-      assert.equal(topNoticeCalls, 0);
-      assert.equal(prCommentCalls, 0);
-      assert.equal(sentMessages.length, 0, 'Adopted PRs with unchanged headSha must NOT trigger spurious notifications');
+      expect(syncUnchanged.status).toBe(200);
+      expect(groupCreateCalls).toBe(0);
+      expect(topNoticeCalls).toBe(0);
+      expect(prCommentCalls).toBe(0);
+      expect(sentMessages.length, 'Adopted PRs with unchanged headSha must NOT trigger spurious notifications').toBe(0);
 
       // 8. Push a new commit to adopted PR #91 -> sync immediately triggers onNewCommit + @kickoffBot wake-up!
       pullsMap.set(91, makeGhPull({ number: 91, title: 'Feat auth', headSha: 'f'.repeat(40) }));
       const syncAfterPush = await postControl('/api/sync', { dryRun: false, async: false });
-      assert.equal(syncAfterPush.status, 200);
-      assert.equal(groupCreateCalls, 0);
-      assert.equal(topNoticeCalls, 0);
-      assert.equal(prCommentCalls, 0);
-      assert.equal(sentMessages.length, 1);
-      assert.equal(sentMessages[0]!.chatId, 'oc_grp_91');
-      assert.ok(
-        sentMessages[0]!.content.startsWith('<at user_id="ou_SCOPED_KICKOFF_ADOPT"></at> Please re-review acme/adopt-repo#91'),
-        `Expected @kickoffBot wake-up with custom template, got: ${sentMessages[0]!.content}`,
-      );
-      assert.ok(sentMessages[0]!.content.includes(`${'a'.repeat(12)} -> ${'f'.repeat(12)}`));
-      assert.ok(!sentMessages[0]!.content.includes('<untrusted_pr_metadata'));
+      expect(syncAfterPush.status).toBe(200);
+      expect(groupCreateCalls).toBe(0);
+      expect(topNoticeCalls).toBe(0);
+      expect(prCommentCalls).toBe(0);
+      expect(sentMessages.length).toBe(1);
+      expect(sentMessages[0]!.chatId).toBe('oc_grp_91');
+      expect(sentMessages[0]!.content.startsWith('<at user_id="ou_SCOPED_KICKOFF_ADOPT"></at> Please re-review acme/adopt-repo#91'), `Expected @kickoffBot wake-up with custom template, got: ${sentMessages[0]!.content}`).toBeTruthy();
+      expect(sentMessages[0]!.content.includes(`${'a'.repeat(12)} -> ${'f'.repeat(12)}`)).toBeTruthy();
+      expect(!sentMessages[0]!.content.includes('<untrusted_pr_metadata')).toBeTruthy();
     } finally {
       if (service) await service.close();
       if (prevAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;

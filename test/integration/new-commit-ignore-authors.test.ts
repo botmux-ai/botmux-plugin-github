@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { createHmac } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
@@ -298,13 +297,12 @@ async function withHarness(
 }
 
 describe('onNewCommit ignoreCommitAuthors', () => {
-  it('matches every GitHub/git identity field case-insensitively on polling and deduplicates skipped heads', async t => {
-    const cases: Array<{
-      name: string;
-      configured: string;
-      field: string;
-      payload: unknown;
-    }> = [
+  const identityCases: Array<{
+    name: string;
+    configured: string;
+    field: string;
+    payload: unknown;
+  }> = [
       {
         name: 'author.login',
         configured: '  REVIEW-BOT  ',
@@ -375,44 +373,37 @@ describe('onNewCommit ignoreCommitAuthors', () => {
           },
         },
       },
-    ];
+  ];
 
-    for (const testCase of cases) {
-      await t.test(testCase.name, async () => {
-        await withHarness([testCase.configured], async harness => {
+  it.each(identityCases)('$name — case-insensitive identity match and skipped-head dedup', async testCase => {
+    await withHarness([testCase.configured], async harness => {
           harness.setCommitPayload(testCase.payload);
           const result = await harness.watcher.sync();
-          assert.equal(result.ok, true);
-          assert.equal(result.actions[0]?.action, 'skip_filtered');
-          assert.equal(result.actions[0]?.reason, 'ignored_commit_author');
-          assert.deepEqual(harness.commitRequests, [
+          expect(result.ok).toBe(true);
+          expect(result.actions[0]?.action).toBe('skip_filtered');
+          expect(result.actions[0]?.reason).toBe('ignored_commit_author');
+          expect(harness.commitRequests).toEqual([
             `/repos/${REPO}/commits/${NEW_HEAD}`,
           ]);
-          assert.equal(harness.postedMessages.length, 0);
+          expect(harness.postedMessages.length).toBe(0);
 
           const state = await harness.stateStore.load();
-          assert.equal(state.prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+          expect(state.prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
           const dedupKey = makeEventDedupKey(REPO, PR_NUMBER, NEW_HEAD, 'new_commit', 1);
-          assert.ok(Object.hasOwn(state.processedEvents, dedupKey));
+          expect(Object.hasOwn(state.processedEvents, dedupKey)).toBeTruthy();
 
           const events = await harness.stateStore.readRecentEvents(20);
           const audit = events.find(event => event.kind === 'pr_new_commit_ignored_author');
-          assert.equal(audit?.level, 'info');
-          assert.equal(audit?.prNumber, PR_NUMBER);
-          assert.equal(audit?.details?.headSha, NEW_HEAD);
-          assert.equal(audit?.details?.matchedRuleItem, testCase.configured.trim());
-          assert.equal(audit?.details?.matchedField, testCase.field);
+          expect(audit?.level).toBe('info');
+          expect(audit?.prNumber).toBe(PR_NUMBER);
+          expect(audit?.details?.headSha).toBe(NEW_HEAD);
+          expect(audit?.details?.matchedRuleItem).toBe(testCase.configured.trim());
+          expect(audit?.details?.matchedField).toBe(testCase.field);
 
           await harness.watcher.sync();
-          assert.equal(
-            harness.commitRequests.length,
-            1,
-            'An ignored head must not be fetched again on the next poll',
-          );
-          assert.equal(harness.postedMessages.length, 0);
+          expect(harness.commitRequests.length, 'An ignored head must not be fetched again on the next poll').toBe(1);
+          expect(harness.postedMessages.length).toBe(0);
         });
-      });
-    }
   });
 
   it('applies the same skip and state progression to webhook synchronize events', async () => {
@@ -446,44 +437,43 @@ describe('onNewCommit ignoreCommitAuthors', () => {
         allowedRepoKeys: harness.watcher.getAllowedRepoKeys(),
         dedupCache: harness.watcher.deliveryDedup,
       });
-      assert.equal(parsed.status, 202);
-      assert.ok(parsed.parsed?.pr);
+      expect(parsed.status).toBe(202);
+      expect(parsed.parsed?.pr).toBeTruthy();
+      if (!parsed.parsed?.pr) throw new Error('expected parsed webhook PR payload');
       const verdict = harness.watcher.enqueueWebhookPrEvent({
         deliveryId: parsed.parsed.deliveryId,
         action: parsed.parsed.action!,
         pr: parsed.parsed.pr,
       });
-      assert.deepEqual(verdict, { accepted: true });
+      expect(verdict).toEqual({ accepted: true });
 
       await waitFor(async () => {
         const state = await harness.stateStore.load();
         return Boolean(state.processedDeliveries['delivery-ignore-author-1']);
       });
       const state = await harness.stateStore.load();
-      assert.equal(state.prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
-      assert.equal(state.repos[REPO]?.knownPrs[String(PR_NUMBER)]?.headSha, NEW_HEAD);
-      assert.ok(
-        Object.hasOwn(
+      expect(state.prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
+      expect(state.repos[REPO]?.knownPrs[String(PR_NUMBER)]?.headSha).toBe(NEW_HEAD);
+      expect(Object.hasOwn(
           state.processedEvents,
           makeEventDedupKey(REPO, PR_NUMBER, NEW_HEAD, 'new_commit', 1),
-        ),
-      );
-      assert.equal(harness.commitRequests.length, 1);
-      assert.equal(harness.postedMessages.length, 0);
+        )).toBeTruthy();
+      expect(harness.commitRequests.length).toBe(1);
+      expect(harness.postedMessages.length).toBe(0);
 
       await harness.watcher.sync();
-      assert.equal(harness.commitRequests.length, 1);
-      assert.equal(harness.postedMessages.length, 0);
+      expect(harness.commitRequests.length).toBe(1);
+      expect(harness.postedMessages.length).toBe(0);
     });
   });
 
   it('preserves normal notifications with zero lookup for an empty list and exact non-matches', async () => {
     await withHarness([], async harness => {
       const emptyResult = await harness.watcher.sync();
-      assert.equal(emptyResult.ok, true);
-      assert.equal(emptyResult.actions[0]?.action, 'notify_new_commit');
-      assert.equal(harness.commitRequests.length, 0);
-      assert.equal(harness.postedMessages.length, 1);
+      expect(emptyResult.ok).toBe(true);
+      expect(emptyResult.actions[0]?.action).toBe('notify_new_commit');
+      expect(harness.commitRequests.length).toBe(0);
+      expect(harness.postedMessages.length).toBe(1);
 
       await harness.reloadIgnoreCommitAuthors(['review-bot']);
       harness.setHeadSha('c'.repeat(40));
@@ -496,10 +486,10 @@ describe('onNewCommit ignoreCommitAuthors', () => {
         },
       });
       const nonMatchResult = await harness.watcher.sync();
-      assert.equal(nonMatchResult.ok, true);
-      assert.equal(nonMatchResult.actions[0]?.action, 'notify_new_commit');
-      assert.equal(harness.commitRequests.length, 1);
-      assert.equal(harness.postedMessages.length, 2);
+      expect(nonMatchResult.ok).toBe(true);
+      expect(nonMatchResult.actions[0]?.action).toBe('notify_new_commit');
+      expect(harness.commitRequests.length).toBe(1);
+      expect(harness.postedMessages.length).toBe(2);
     });
   });
 
@@ -507,35 +497,31 @@ describe('onNewCommit ignoreCommitAuthors', () => {
     await withHarness(['review-bot'], async harness => {
       harness.setCommitStatus(500);
       const failed = await harness.watcher.sync();
-      assert.equal(failed.ok, false);
-      assert.equal(failed.actions[0]?.action, 'error');
-      assert.equal(harness.commitRequests.length, 1);
-      assert.equal(harness.postedMessages.length, 0);
+      expect(failed.ok).toBe(false);
+      expect(failed.actions[0]?.action).toBe('error');
+      expect(harness.commitRequests.length).toBe(1);
+      expect(harness.postedMessages.length).toBe(0);
 
       const failedState = await harness.stateStore.load();
-      assert.equal(failedState.prGroups[PR_KEY]?.lastHeadSha, OLD_HEAD);
-      assert.equal(failedState.repos[REPO]?.knownPrs[String(PR_NUMBER)]?.headSha, OLD_HEAD);
-      assert.equal(failedState.repos[REPO]?.etag, undefined);
-      assert.ok(
-        !Object.hasOwn(
+      expect(failedState.prGroups[PR_KEY]?.lastHeadSha).toBe(OLD_HEAD);
+      expect(failedState.repos[REPO]?.knownPrs[String(PR_NUMBER)]?.headSha).toBe(OLD_HEAD);
+      expect(failedState.repos[REPO]?.etag).toBe(undefined);
+      expect(!Object.hasOwn(
           failedState.processedEvents,
           makeEventDedupKey(REPO, PR_NUMBER, NEW_HEAD, 'new_commit', 1),
-        ),
-      );
+        )).toBeTruthy();
       const failedEvents = await harness.stateStore.readRecentEvents(20);
-      assert.ok(
-        failedEvents.some(
+      expect(failedEvents.some(
           event => event.level === 'warn' && event.kind === 'pr_new_commit_author_lookup_failed',
-        ),
-      );
+        )).toBeTruthy();
 
       harness.setCommitStatus(200);
       const retried = await harness.watcher.sync();
-      assert.equal(retried.ok, true);
-      assert.equal(retried.actions[0]?.action, 'notify_new_commit');
-      assert.equal(harness.commitRequests.length, 2);
-      assert.equal(harness.postedMessages.length, 1);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+      expect(retried.ok).toBe(true);
+      expect(retried.actions[0]?.action).toBe('notify_new_commit');
+      expect(harness.commitRequests.length).toBe(2);
+      expect(harness.postedMessages.length).toBe(1);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
     });
   });
 
@@ -545,30 +531,28 @@ describe('onNewCommit ignoreCommitAuthors', () => {
       // identity lookup is paused by the <10% core quota guard.
       harness.setCoreRemaining(400);
       const paused = await harness.watcher.sync();
-      assert.equal(paused.ok, true);
-      assert.equal(paused.actions[0]?.action, 'skip_rate_limited');
-      assert.equal(harness.commitRequests.length, 0);
-      assert.equal(harness.postedMessages.length, 0);
+      expect(paused.ok).toBe(true);
+      expect(paused.actions[0]?.action).toBe('skip_rate_limited');
+      expect(harness.commitRequests.length).toBe(0);
+      expect(harness.postedMessages.length).toBe(0);
 
       const pausedState = await harness.stateStore.load();
-      assert.equal(pausedState.prGroups[PR_KEY]?.lastHeadSha, OLD_HEAD);
-      assert.equal(pausedState.repos[REPO]?.lastPollStatus, 'rate_limited');
-      assert.ok(
-        !Object.hasOwn(
+      expect(pausedState.prGroups[PR_KEY]?.lastHeadSha).toBe(OLD_HEAD);
+      expect(pausedState.repos[REPO]?.lastPollStatus).toBe('rate_limited');
+      expect(!Object.hasOwn(
           pausedState.processedEvents,
           makeEventDedupKey(REPO, PR_NUMBER, NEW_HEAD, 'new_commit', 1),
-        ),
-      );
+        )).toBeTruthy();
       const pausedEvents = await harness.stateStore.readRecentEvents(20);
-      assert.ok(!pausedEvents.some(event => event.kind === 'pr_new_commit_author_lookup_failed'));
+      expect(!pausedEvents.some(event => event.kind === 'pr_new_commit_author_lookup_failed')).toBeTruthy();
 
       harness.setCoreRemaining(4990);
       const retried = await harness.watcher.sync();
-      assert.equal(retried.ok, true);
-      assert.equal(retried.actions[0]?.action, 'notify_new_commit');
-      assert.equal(harness.commitRequests.length, 1);
-      assert.equal(harness.postedMessages.length, 1);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+      expect(retried.ok).toBe(true);
+      expect(retried.actions[0]?.action).toBe('notify_new_commit');
+      expect(harness.commitRequests.length).toBe(1);
+      expect(harness.postedMessages.length).toBe(1);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
     });
   });
 });
