@@ -1,5 +1,5 @@
-import { it } from 'node:test';
-import assert from 'node:assert/strict';
+import { it, expect } from 'bun:test';
+import { expectRejectsError } from '../helpers/expect-error.ts';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
@@ -279,43 +279,39 @@ it('retries a due transient failure on an unchanged open PR, bypasses ETag, and 
     }),
   });
   try {
-    assert.equal((await harness.watcher.sync()).ok, true);
-    assert.equal(harness.getInviteCalls(), 0, 'retry must wait until nextRetryAt');
+    expect((await harness.watcher.sync()).ok).toBe(true);
+    expect(harness.getInviteCalls(), 'retry must wait until nextRetryAt').toBe(0);
 
     harness.setNow(START_MS + 60_000);
     const notModified = await harness.watcher.sync();
-    assert.equal(notModified.actions[0]?.action, 'skip_not_modified');
-    assert.equal(harness.getInviteCalls(), 0);
+    expect(notModified.actions[0]?.action).toBe('skip_not_modified');
+    expect(harness.getInviteCalls()).toBe(0);
 
     harness.setNow(Date.parse(nextRetryAt));
     const due = await harness.watcher.sync();
-    assert.equal(due.ok, true);
-    assert.ok(due.actions.some(action => action.action === 'retry_author_invite'));
-    assert.equal(harness.getInviteCalls(), 1);
-    assert.equal(harness.listRequestEtags.length, 3);
-    assert.equal(
-      harness.listRequestEtags[2],
-      undefined,
-      'a due retry must bypass ETag instead of trusting a 304',
-    );
+    expect(due.ok).toBe(true);
+    expect(due.actions.some(action => action.action === 'retry_author_invite')).toBeTruthy();
+    expect(harness.getInviteCalls()).toBe(1);
+    expect(harness.listRequestEtags.length).toBe(3);
+    expect(harness.listRequestEtags[2], 'a due retry must bypass ETag instead of trusting a 304').toBe(undefined);
 
     const state = await harness.stateStore.load();
     const invite = state.prGroups[PR_KEY]?.authorInvite;
-    assert.equal(invite?.status, 'invited');
-    assert.equal(invite?.retryCount, undefined);
-    assert.equal(invite?.nextRetryAt, undefined);
-    assert.equal(state.prGroups[PR_KEY]?.status, 'active');
-    assert.equal(harness.getCreateCommentCalls(), 0);
-    assert.equal(harness.getCommentCount(), 1, 'successful backfill must not repeat the old PR comment');
+    expect(invite?.status).toBe('invited');
+    expect(invite?.retryCount).toBe(undefined);
+    expect(invite?.nextRetryAt).toBe(undefined);
+    expect(state.prGroups[PR_KEY]?.status).toBe('active');
+    expect(harness.getCreateCommentCalls()).toBe(0);
+    expect(harness.getCommentCount(), 'successful backfill must not repeat the old PR comment').toBe(1);
 
     const eventsText = await fsp.readFile(join(harness.stateStore.pluginHome, 'events.jsonl'), 'utf8');
     const events = eventsText.trim().split('\n').map(line => JSON.parse(line) as {
       kind: string;
       details?: { trigger?: string };
     });
-    assert.ok(events.some(event =>
+    expect(events.some(event =>
       event.kind === 'author_invite_succeeded' && event.details?.trigger === 'periodic_retry'
-    ));
+    )).toBeTruthy();
   } finally {
     await harness.cleanup();
   }
@@ -338,29 +334,32 @@ it('uses bounded 3/6/12/24/48-minute backoff and stops permanently after five au
     const followingDelaysMinutes = [6, 12, 24, 48];
     for (let attempt = 1; attempt <= 5; attempt++) {
       const before = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
-      assert.ok(before?.nextRetryAt, `attempt ${attempt} must have a scheduled retry`);
+      expect(before?.nextRetryAt, `attempt ${attempt} must have a scheduled retry`).toBeTruthy();
+      if (!before?.nextRetryAt) throw new Error(`attempt ${attempt}: missing scheduled nextRetryAt`);
       harness.setNow(Date.parse(before.nextRetryAt));
       const result = await harness.watcher.sync();
-      assert.equal(result.ok, true, 'invite retry failure must not fail repository polling');
-      assert.equal(harness.getInviteCalls(), attempt);
+      expect(result.ok, 'invite retry failure must not fail repository polling').toBe(true);
+      expect(harness.getInviteCalls()).toBe(attempt);
 
       const after = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
-      assert.equal(after?.status, 'failed');
-      assert.equal(after?.retryCount, attempt);
+      expect(after?.status).toBe('failed');
+      expect(after?.retryCount).toBe(attempt);
+      if (!after) throw new Error(`attempt ${attempt}: missing authorInvite state`);
       if (attempt <= 5 - 1) {
-        assert.ok(after?.nextRetryAt);
+        expect(after.nextRetryAt).toBeTruthy();
+        const expectedDelayMinutes = followingDelaysMinutes[attempt - 1]!;
         const actualDelayMinutes = (Date.parse(after.nextRetryAt!) - harness.getNow()) / 60_000;
-        assert.equal(actualDelayMinutes, followingDelaysMinutes[attempt - 1]);
+        expect(actualDelayMinutes).toBe(expectedDelayMinutes);
       } else {
-        assert.equal(after?.nextRetryAt, undefined, 'retry cap must clear future scheduling');
+        expect(after.nextRetryAt, 'retry cap must clear future scheduling').toBeUndefined();
       }
-      assert.equal(harness.getCreateCommentCalls(), 0);
-      assert.equal(harness.getCommentCount(), 1, 'failed retries must not spam duplicate comments');
+      expect(harness.getCreateCommentCalls()).toBe(0);
+      expect(harness.getCommentCount(), 'failed retries must not spam duplicate comments').toBe(1);
     }
 
     harness.setNow(harness.getNow() + 30 * 24 * 60 * 60_000);
     await harness.watcher.sync();
-    assert.equal(harness.getInviteCalls(), 5, 'no further calls are allowed after the retry cap');
+    expect(harness.getInviteCalls(), 'no further calls are allowed after the retry cap').toBe(5);
   } finally {
     await harness.cleanup();
   }
@@ -383,8 +382,8 @@ it('never auto-retries permanent invalid_id_list failures or PRs that are no lon
   });
   try {
     const permanent = await harness.watcher.sync();
-    assert.equal(permanent.ok, true);
-    assert.equal(harness.getInviteCalls(), 0);
+    expect(permanent.ok).toBe(true);
+    expect(harness.getInviteCalls()).toBe(0);
 
     await harness.stateStore.update(state => {
       const group = state.prGroups[PR_KEY]!;
@@ -400,11 +399,11 @@ it('never auto-retries permanent invalid_id_list failures or PRs that are no lon
     });
     harness.setOpenPrs([]);
     const closed = await harness.watcher.sync();
-    assert.equal(closed.ok, true);
-    assert.equal(harness.getInviteCalls(), 0, 'closed PR must not be retried');
-    assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.status, 'closed');
-    assert.equal(harness.getCreateCommentCalls(), 0);
-    assert.equal(harness.getCommentCount(), 1);
+    expect(closed.ok).toBe(true);
+    expect(harness.getInviteCalls(), 'closed PR must not be retried').toBe(0);
+    expect((await harness.stateStore.load()).prGroups[PR_KEY]?.status).toBe('closed');
+    expect(harness.getCreateCommentCalls()).toBe(0);
+    expect(harness.getCommentCount()).toBe(1);
   } finally {
     await harness.cleanup();
   }
@@ -431,26 +430,26 @@ it('resets an exhausted retry budget on close → reopen and backfills on the ne
     harness.setOpenPrs([]);
     await harness.watcher.sync();
     const closed = (await harness.stateStore.load()).prGroups[PR_KEY];
-    assert.equal(closed?.status, 'closed');
-    assert.equal(closed?.authorInvite?.retryCount, 5);
+    expect(closed?.status).toBe('closed');
+    expect(closed?.authorInvite?.retryCount).toBe(5);
 
     harness.setOpenPrs([makePr()]);
     await harness.watcher.sync();
     const reopened = (await harness.stateStore.load()).prGroups[PR_KEY];
-    assert.equal(reopened?.status, 'active');
-    assert.equal(reopened?.lifecycleGeneration, 2);
-    assert.equal(reopened?.authorInvite?.retryCount, 0);
-    assert.equal(reopened?.authorInvite?.nextRetryAt, undefined);
-    assert.equal(harness.getInviteCalls(), 0, 'direct reactivation itself does not invite');
+    expect(reopened?.status).toBe('active');
+    expect(reopened?.lifecycleGeneration).toBe(2);
+    expect(reopened?.authorInvite?.retryCount).toBe(0);
+    expect(reopened?.authorInvite?.nextRetryAt).toBe(undefined);
+    expect(harness.getInviteCalls(), 'direct reactivation itself does not invite').toBe(0);
 
     const retried = await harness.watcher.sync();
-    assert.ok(retried.actions.some(action => action.action === 'retry_author_invite'));
-    assert.equal(harness.getInviteCalls(), 1, 'the new lifecycle must restore automatic retry eligibility');
+    expect(retried.actions.some(action => action.action === 'retry_author_invite')).toBeTruthy();
+    expect(harness.getInviteCalls(), 'the new lifecycle must restore automatic retry eligibility').toBe(1);
     const invited = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
-    assert.equal(invited?.status, 'invited');
-    assert.equal(invited?.retryCount, undefined);
-    assert.equal(invited?.nextRetryAt, undefined);
-    assert.equal(harness.getCreateCommentCalls(), 0);
+    expect(invited?.status).toBe('invited');
+    expect(invited?.retryCount).toBe(undefined);
+    expect(invited?.nextRetryAt).toBe(undefined);
+    expect(harness.getCreateCommentCalls()).toBe(0);
   } finally {
     await harness.cleanup();
   }
@@ -518,11 +517,9 @@ it('blocks an in-flight periodic retry when reload disables authorInvite during 
       }],
     });
     releaseGate?.();
-    await assert.rejects(
-      handlerPromise,
-      (err: unknown) => err instanceof Error && err.name === 'AbortError',
-    );
-    assert.equal(harness.getInviteCalls(), 0);
+    const abortErr = await expectRejectsError(() => handlerPromise);
+    expect(abortErr instanceof Error && abortErr.name === 'AbortError').toBe(true);
+    expect(harness.getInviteCalls()).toBe(0);
   } finally {
     releaseGate?.();
     harness.stateStore.load = originalLoad;
@@ -582,8 +579,8 @@ it('rechecks liveGuard after the per-PR lock wait and never invites after disabl
     liveEnabled = false;
     await heldLock.release();
     const outcome = await pending;
-    assert.equal(outcome, null);
-    assert.equal(inviteCalls, 0, 'the final lock-inner live guard must block the side effect');
+    expect(outcome).toBe(null);
+    expect(inviteCalls, 'the final lock-inner live guard must block the side effect').toBe(0);
   } finally {
     await heldLock.release();
     await harness.cleanup();
@@ -642,13 +639,13 @@ it('rechecks retry eligibility under the per-PR lock across overlapping HostBrid
     await new Promise(resolve => setTimeout(resolve, 30));
     releaseFirst?.();
     const [firstOutcome, secondOutcome] = await Promise.all([first, second]);
-    assert.equal(firstOutcome?.status, 'failed');
-    assert.equal(secondOutcome, null, 'the second caller must observe the newly scheduled backoff');
-    assert.equal(inviteCalls, 1);
+    expect(firstOutcome?.status).toBe('failed');
+    expect(secondOutcome, 'the second caller must observe the newly scheduled backoff').toBe(null);
+    expect(inviteCalls).toBe(1);
     const invite = (await harness.stateStore.load()).prGroups[PR_KEY]?.authorInvite;
-    assert.equal(invite?.retryCount, 1);
-    assert.equal(invite?.nextRetryAt, new Date(START_MS + 6 * 60_000).toISOString());
-    assert.equal(harness.getCreateCommentCalls(), 0);
+    expect(invite?.retryCount).toBe(1);
+    expect(invite?.nextRetryAt).toBe(new Date(START_MS + 6 * 60_000).toISOString());
+    expect(harness.getCreateCommentCalls()).toBe(0);
   } finally {
     releaseFirst?.();
     await harness.cleanup();

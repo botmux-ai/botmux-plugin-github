@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
@@ -342,7 +341,7 @@ async function createFixture(opts: FixtureOptions = {}) {
       action,
       pr: makePrInfo(state),
     });
-    assert.equal(admission.accepted, true);
+    expect(admission.accepted).toBe(true);
   };
 
   return {
@@ -384,29 +383,29 @@ describe('PR group automatic dismiss lifecycle', () => {
 
       const state = await fixture.stateStore.load();
       const group = state.prGroups[PR_KEY]!;
-      assert.deepEqual(fixture.order.slice(0, 2), ['message', 'dismiss']);
-      assert.equal(fixture.dismissCalls.length, 1);
-      assert.deepEqual(fixture.dismissCalls[0]?.body, {
+      expect(fixture.order.slice(0, 2)).toEqual(['message', 'dismiss']);
+      expect(fixture.dismissCalls.length).toBe(1);
+      expect(fixture.dismissCalls[0]?.body).toEqual({
         disbandChat: true,
         cleanupWorktrees: 'clean-only',
         cardVisibility: 'private',
       });
-      assert.equal(group.dismissOutcome?.status, 'dismissed');
-      assert.equal(group.dismissOutcome?.closedSessionCount, 3);
-      assert.equal(group.dismissOutcome?.chatDisbanded, true);
-      assert.equal(group.dismissOutcome?.worktreesRemoved, 1);
-      assert.equal(group.dismissOutcome?.worktreesSkipped, 2);
-      assert.equal(group.pendingDismissAt, undefined);
+      expect(group.dismissOutcome?.status).toBe('dismissed');
+      expect(group.dismissOutcome?.closedSessionCount).toBe(3);
+      expect(group.dismissOutcome?.chatDisbanded).toBe(true);
+      expect(group.dismissOutcome?.worktreesRemoved).toBe(1);
+      expect(group.dismissOutcome?.worktreesSkipped).toBe(2);
+      expect(group.pendingDismissAt).toBe(undefined);
       await waitFor(async () =>
         (await fixture.stateStore.readRecentEvents(30)).some(event => event.kind === 'pr_group_dismissed'),
       );
       const events = await fixture.stateStore.readRecentEvents(30);
-      assert.ok(events.some(event => event.kind === 'pr_closed_notified'));
-      assert.ok(events.some(event => event.kind === 'pr_group_dismissed'));
+      expect(events.some(event => event.kind === 'pr_closed_notified')).toBeTruthy();
+      expect(events.some(event => event.kind === 'pr_group_dismissed')).toBeTruthy();
 
       fixture.enqueue(watcher, 'close-duplicate', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).processedDeliveries['close-duplicate']));
-      assert.equal(fixture.dismissCalls.length, 1, 'same generation must never dismiss twice');
+      expect(fixture.dismissCalls.length, 'same generation must never dismiss twice').toBe(1);
 
       fixture.enqueue(watcher, 'reopen-after-dismiss', 'reopened', 'open');
       await waitFor(async () => {
@@ -414,9 +413,9 @@ describe('PR group automatic dismiss lifecycle', () => {
         return current?.status === 'active' && current.chatId === 'oc_new_1';
       });
       const reopened = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(reopened.lifecycleGeneration, 2);
-      assert.equal(reopened.dismissedAt, undefined);
-      assert.equal(fixture.createCalls.length, 1, 'a disbanded chat must be recreated, not reactivated');
+      expect(reopened.lifecycleGeneration).toBe(2);
+      expect(reopened.dismissedAt).toBe(undefined);
+      expect(fixture.createCalls.length, 'a disbanded chat must be recreated, not reactivated').toBe(1);
     } finally {
       await fixture.close();
     }
@@ -429,12 +428,12 @@ describe('PR group automatic dismiss lifecycle', () => {
       const watcher = fixture.makeWatcher(fixture.makeConfig({ onPrClosed: true }));
       fixture.enqueue(watcher, 'close-legacy-receipt', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
-      assert.deepEqual(fixture.order.slice(0, 2), ['message', 'dismiss']);
-      assert.equal(fixture.postedMessages.length, 1);
+      expect(fixture.order.slice(0, 2)).toEqual(['message', 'dismiss']);
+      expect(fixture.postedMessages.length).toBe(1);
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.dismissOutcome?.status, 'dismissed');
+      expect(group.dismissOutcome?.status).toBe('dismissed');
       const closeDedupKey = `${PR_KEY}@${HEAD_SHA}:pr_closed:g1`;
-      assert.ok((await fixture.stateStore.load()).processedEvents[closeDedupKey]);
+      expect((await fixture.stateStore.load()).processedEvents[closeDedupKey]).toBeTruthy();
     } finally {
       await fixture.close();
     }
@@ -448,24 +447,24 @@ describe('PR group automatic dismiss lifecycle', () => {
       fixture.enqueue(watcher, 'close-delayed', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt));
       let group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.status, 'closed');
-      assert.equal(group.pendingDismissGeneration, 1);
-      assert.ok(Date.parse(group.pendingDismissAt!) > Date.now() + 4 * 60_000);
-      assert.equal(fixture.dismissCalls.length, 0);
-      assert.equal(fixture.postedMessages.length, 0, 'auto-dismiss does not depend on onPrClosed');
+      expect(group.status).toBe('closed');
+      expect(group.pendingDismissGeneration).toBe(1);
+      expect(Date.parse(group.pendingDismissAt!) > Date.now() + 4 * 60_000).toBeTruthy();
+      expect(fixture.dismissCalls.length).toBe(0);
+      expect(fixture.postedMessages.length, 'auto-dismiss does not depend on onPrClosed').toBe(0);
 
       fixture.enqueue(watcher, 'reopen-cancel', 'reopened', 'open');
       await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.status === 'active');
       group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.lifecycleGeneration, 2);
-      assert.equal(group.pendingDismissAt, undefined);
-      assert.equal(fixture.dismissCalls.length, 0);
+      expect(group.lifecycleGeneration).toBe(2);
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(fixture.dismissCalls.length).toBe(0);
 
       fixture.enqueue(watcher, 'close-generation-2', 'closed', 'closed');
       await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissGeneration === 2);
       await watcher.reloadConfig(fixture.makeConfig({ dismissDelayMinutes: 5, autoDismissOnClose: false }));
-      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt, undefined);
-      assert.equal(fixture.dismissCalls.length, 0);
+      expect((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt).toBe(undefined);
+      expect(fixture.dismissCalls.length).toBe(0);
 
       await watcher.reloadConfig(fixture.makeConfig({ dismissDelayMinutes: 5 }));
       fixture.enqueue(watcher, 'close-after-reenable', 'closed', 'closed');
@@ -473,11 +472,11 @@ describe('PR group automatic dismiss lifecycle', () => {
       await watcher.reloadConfig(
         fixture.makeConfig({ dismissDelayMinutes: 5, enabled: false }),
       );
-      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt, undefined);
-      assert.equal(fixture.dismissCalls.length, 0);
+      expect((await fixture.stateStore.load()).prGroups[PR_KEY]?.pendingDismissAt).toBe(undefined);
+      expect(fixture.dismissCalls.length).toBe(0);
       const events = await fixture.stateStore.readRecentEvents(30);
-      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'pr_reopened'));
-      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'rule_disabled'));
+      expect(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'pr_reopened')).toBeTruthy();
+      expect(events.some(event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'rule_disabled')).toBeTruthy();
     } finally {
       await fixture.close();
     }
@@ -497,9 +496,9 @@ describe('PR group automatic dismiss lifecycle', () => {
       await watcher.start();
       await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.dismissOutcome?.status, 'dismissed');
-      assert.equal(group.pendingDismissAt, undefined);
-      assert.equal(fixture.dismissCalls.length, 1);
+      expect(group.dismissOutcome?.status).toBe('dismissed');
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(fixture.dismissCalls.length).toBe(1);
     } finally {
       await fixture.close();
     }
@@ -511,14 +510,14 @@ describe('PR group automatic dismiss lifecycle', () => {
       await fixture.seedGroup({ status: 'creating' });
       const watcher = fixture.makeWatcher(fixture.makeConfig());
       const result = await watcher.sync();
-      assert.equal(result.ok, true);
-      assert.ok(result.actions.some(action => action.action === 'dismiss_pr_group'));
+      expect(result.ok).toBe(true);
+      expect(result.actions.some(action => action.action === 'dismiss_pr_group')).toBeTruthy();
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.status, 'closed');
-      assert.equal(group.dismissOutcome?.status, 'dismissed');
-      assert.equal(fixture.dismissCalls.length, 1);
-      assert.equal(fixture.dismissCalls[0]?.body.cleanupWorktrees, 'none');
-      assert.equal(fixture.postedMessages.length, 0);
+      expect(group.status).toBe('closed');
+      expect(group.dismissOutcome?.status).toBe('dismissed');
+      expect(fixture.dismissCalls.length).toBe(1);
+      expect(fixture.dismissCalls[0]?.body.cleanupWorktrees).toBe('none');
+      expect(fixture.postedMessages.length).toBe(0);
     } finally {
       await fixture.close();
     }
@@ -534,22 +533,22 @@ describe('PR group automatic dismiss lifecycle', () => {
       fixture.enqueue(watcher, 'close-old-daemon', 'closed', 'closed');
       await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'unsupported');
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.dismissedAt, undefined);
-      assert.equal(group.pendingDismissAt, undefined);
-      assert.equal(group.dismissOutcome?.attempts, 1);
-      assert.equal(fixture.dismissCalls.length, 1);
+      expect(group.dismissedAt).toBe(undefined);
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(group.dismissOutcome?.attempts).toBe(1);
+      expect(fixture.dismissCalls.length).toBe(1);
       await waitFor(async () =>
         (await fixture.stateStore.readRecentEvents(20)).some(
           event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn',
         ),
       );
       const events = await fixture.stateStore.readRecentEvents(20);
-      assert.ok(events.some(event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn'));
-      assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
+      expect(events.some(event => event.kind === 'pr_group_dismiss_failed' && event.level === 'warn')).toBeTruthy();
+      expect(!events.some(event => event.kind === 'webhook_process_error')).toBeTruthy();
 
       fixture.enqueue(watcher, 'close-old-daemon-duplicate', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).processedDeliveries['close-old-daemon-duplicate']));
-      assert.equal(fixture.dismissCalls.length, 1);
+      expect(fixture.dismissCalls.length).toBe(1);
     } finally {
       await fixture.close();
     }
@@ -572,13 +571,13 @@ describe('PR group automatic dismiss lifecycle', () => {
         return group?.dismissOutcome?.status === 'peer_offline' && group.dismissOutcome.attempts === 3;
       });
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.pendingDismissAt, undefined);
-      assert.equal(group.dismissOutcome?.attempts, 3);
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(group.dismissOutcome?.attempts).toBe(3);
       await new Promise(resolve => setTimeout(resolve, 80));
-      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts, 3);
+      expect((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts).toBe(3);
       const events = await fixture.stateStore.readRecentEvents(30);
-      assert.equal(events.filter(event => event.kind === 'pr_group_dismiss_failed').length, 3);
-      assert.ok(!events.some(event => event.kind === 'webhook_process_error'));
+      expect(events.filter(event => event.kind === 'pr_group_dismiss_failed').length).toBe(3);
+      expect(!events.some(event => event.kind === 'webhook_process_error')).toBeTruthy();
     } finally {
       await fixture.close();
     }
@@ -613,16 +612,16 @@ describe('PR group automatic dismiss lifecycle', () => {
         return group?.dismissOutcome?.status === 'unavailable' && group.dismissOutcome.attempts === 3;
       });
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.pendingDismissAt, undefined);
-      assert.equal(group.dismissOutcome?.attempts, 3);
-      assert.equal(fixture.dismissCalls.length, 0);
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(group.dismissOutcome?.attempts).toBe(3);
+      expect(fixture.dismissCalls.length).toBe(0);
       await new Promise(resolve => setTimeout(resolve, 60));
-      assert.equal((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts, 3);
+      expect((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.attempts).toBe(3);
       const events = await fixture.stateStore.readRecentEvents(30);
       const failures = events.filter(
         event => event.kind === 'pr_group_dismiss_failed' && event.details?.stage === 'queue_or_lock',
       );
-      assert.equal(failures.length, 3);
+      expect(failures.length).toBe(3);
     } finally {
       releaseBlockers();
       await Promise.all(blockers);
@@ -643,11 +642,11 @@ describe('PR group automatic dismiss lifecycle', () => {
       fixture.enqueue(watcher, 'close-disband-failed', 'closed', 'closed');
       await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'disband_failed');
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.dismissOutcome?.closedSessionCount, 2);
-      assert.equal(group.dismissedAt, undefined);
-      assert.ok(group.pendingDismissAt);
-      assert.ok(group.dismissNextAttemptAt && Date.parse(group.dismissNextAttemptAt) > Date.now());
-      assert.equal(fixture.dismissCalls.length, 1);
+      expect(group.dismissOutcome?.closedSessionCount).toBe(2);
+      expect(group.dismissedAt).toBe(undefined);
+      expect(group.pendingDismissAt).toBeTruthy();
+      expect(group.dismissNextAttemptAt && Date.parse(group.dismissNextAttemptAt) > Date.now()).toBeTruthy();
+      expect(fixture.dismissCalls.length).toBe(1);
     } finally {
       await fixture.close();
     }
@@ -703,22 +702,19 @@ describe('PR group automatic dismiss lifecycle', () => {
       }));
       const before = JSON.stringify(await fixture.stateStore.load());
       const result = await watcher.dismissClosed();
-      assert.equal(result.ok, true);
+      expect(result.ok).toBe(true);
       const preview = result.items[0]?.worktreePreview;
-      assert.equal(preview?.policy, 'clean-only');
-      assert.deepEqual(preview?.worktreesToClean, [realClean]);
-      assert.deepEqual(
-        Object.fromEntries(preview?.worktreesSkipped.map(item => [item.dir, item.reason]) ?? []),
-        {
+      expect(preview?.policy).toBe('clean-only');
+      expect(preview?.worktreesToClean).toEqual([realClean]);
+      expect(Object.fromEntries(preview?.worktreesSkipped.map(item => [item.dir, item.reason]) ?? [])).toEqual({
           [realBusy]: 'busy',
           [realDirty]: 'dirty',
           [realMain]: 'main_worktree',
           [realUnpushed]: 'unpushed',
-        },
-      );
-      assert.equal(preview?.worktreesSkipped.find(item => item.dir === realBusy)?.activeCount, 1);
-      assert.equal(fixture.dismissCalls.length, 0);
-      assert.equal(JSON.stringify(await fixture.stateStore.load()), before);
+        });
+      expect(preview?.worktreesSkipped.find(item => item.dir === realBusy)?.activeCount).toBe(1);
+      expect(fixture.dismissCalls.length).toBe(0);
+      expect(JSON.stringify(await fixture.stateStore.load())).toBe(before);
       await fsp.access(join(clean, 'README.md'));
     } finally {
       await fixture.close();
@@ -773,9 +769,9 @@ describe('PR group automatic dismiss lifecycle', () => {
         if (previousDataDir === undefined) delete process.env.BOTMUX_DATA_DIR;
         else process.env.BOTMUX_DATA_DIR = previousDataDir;
       }
-      assert.equal(previewCode, 0, logs.join('\n'));
-      assert.equal(executeCode, 0, logs.join('\n'));
-      assert.equal(stateAfterPreview, stateBeforePreview, 'dry-run must not mutate state.json');
+      expect(previewCode, logs.join('\n')).toBe(0);
+      expect(executeCode, logs.join('\n')).toBe(0);
+      expect(stateAfterPreview, 'dry-run must not mutate state.json').toBe(stateBeforePreview);
       const preview = JSON.parse(logs[0]!) as {
         dryRun: boolean;
         summary: { wouldDismiss: number };
@@ -788,20 +784,20 @@ describe('PR group automatic dismiss lifecycle', () => {
         }>;
       };
       const executed = JSON.parse(logs[1]!) as { dryRun: boolean; summary: { dismissed: number } };
-      assert.equal(preview.dryRun, true);
-      assert.equal(preview.summary.wouldDismiss, 1);
-      assert.equal(preview.items[0]?.worktreePreview?.policy, 'none');
-      assert.deepEqual(preview.items[0]?.worktreePreview?.worktreesToClean, []);
-      assert.deepEqual(preview.items[0]?.worktreePreview?.worktreesSkipped, [
+      expect(preview.dryRun).toBe(true);
+      expect(preview.summary.wouldDismiss).toBe(1);
+      expect(preview.items[0]?.worktreePreview?.policy).toBe('none');
+      expect(preview.items[0]?.worktreePreview?.worktreesToClean).toEqual([]);
+      expect(preview.items[0]?.worktreePreview?.worktreesSkipped).toEqual([
         { dir: '/worktree/disabled', reason: 'cleanup_disabled' },
       ]);
-      assert.equal(executed.dryRun, false);
-      assert.equal(executed.summary.dismissed, 1);
-      assert.equal(fixture.dismissCalls.length, 1, 'dry-run must not call daemon dismiss IPC');
-      assert.equal(fixture.dismissCalls[0]?.body.cleanupWorktrees, 'none');
+      expect(executed.dryRun).toBe(false);
+      expect(executed.summary.dismissed).toBe(1);
+      expect(fixture.dismissCalls.length, 'dry-run must not call daemon dismiss IPC').toBe(1);
+      expect(fixture.dismissCalls[0]?.body.cleanupWorktrees).toBe('none');
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
-      assert.equal(group.dismissOutcome?.status, 'dismissed');
-      assert.equal(group.dismissOutcome?.daemonLarkAppId, 'cli_member');
+      expect(group.dismissOutcome?.status).toBe('dismissed');
+      expect(group.dismissOutcome?.daemonLarkAppId).toBe('cli_member');
     } finally {
       await fixture.close();
     }

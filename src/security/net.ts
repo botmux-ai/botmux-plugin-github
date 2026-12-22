@@ -639,7 +639,7 @@ async function performSingleOutboundRequest(opts: {
           }
         };
 
-        tlsSocket.on('error', err => finish(err));
+        tlsSocket.on('error', (err: Error) => finish(err));
 
         // Attach tlsSocket via a dedicated single-use Agent whose createConnection returns tlsSocket.
         // Passing `agent: false` with `createConnection` in Node.js ignores options.createConnection!

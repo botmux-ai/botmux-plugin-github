@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -403,40 +402,34 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
     });
     try {
       const dry = await harness.watcher.openPr({ repo: REPO, prNumber: PR_NUMBER, dryRun: true });
-      assert.equal(dry.action, 'would_create');
+      expect(dry.action).toBe('would_create');
       await harness.watcher.getPostHookRunner().drain();
-      assert.deepEqual(await readCapture(capture), []);
+      expect(await readCapture(capture)).toEqual([]);
 
       const startedAt = Date.now();
       const created = await expectMainPathNotBlocked(
         harness.watcher.openPr({ repo: REPO, prNumber: PR_NUMBER, dryRun: false }),
         gateFile,
       );
-      assert.equal(created.ok, true);
-      assert.equal(created.action, 'created');
-      assert.equal(created.kickoffVerified, true);
-      assert.equal(created.chatId, CHAT_ID);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.status, 'active');
-      assert.equal(
-        (await readCapture(capture)).filter(record => record.type === 'end').length,
-        0,
-        'Group creation returned only while the external script was still blocked',
-      );
-      assert.ok(Date.now() - startedAt < 2_000);
+      expect(created.ok).toBe(true);
+      expect(created.action).toBe('created');
+      expect(created.kickoffVerified).toBe(true);
+      expect(created.chatId).toBe(CHAT_ID);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.status).toBe('active');
+      expect((await readCapture(capture)).filter(record => record.type === 'end').length, 'Group creation returned only while the external script was still blocked').toBe(0);
+      expect(Date.now() - startedAt < 2_000).toBeTruthy();
       await fsp.writeFile(gateFile, 'released\n', { mode: 0o600 });
       await harness.watcher.getPostHookRunner().drain();
       const records = await readCapture(capture);
-      assert.equal(records.length, 2);
+      expect(records.length).toBe(2);
       const payload = records[0]?.payload as Record<string, unknown>;
-      assert.equal(payload.event, 'group_created');
-      assert.equal(payload.chatId, CHAT_ID);
-      assert.equal(payload.headSha, NEW_HEAD);
-      assert.ok(
-        (await harness.stateStore.readRecentEvents(20)).some(
+      expect(payload.event).toBe('group_created');
+      expect(payload.chatId).toBe(CHAT_ID);
+      expect(payload.headSha).toBe(NEW_HEAD);
+      expect((await harness.stateStore.readRecentEvents(20)).some(
           event =>
             event.kind === 'post_hook_succeeded' && event.details?.hookId === 'created-gate',
-        ),
-      );
+        )).toBeTruthy();
     } finally {
       await fsp.writeFile(gateFile, 'released\n', { mode: 0o600 }).catch(() => {});
       await harness.close();
@@ -463,24 +456,21 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
     });
     try {
       const result = await expectMainPathNotBlocked(harness.watcher.sync(), gateFile);
-      assert.equal(result.ok, true);
-      assert.equal(result.actions[0]?.action, 'notify_new_commit');
-      assert.equal(harness.postedMessages.length, 1);
+      expect(result.ok).toBe(true);
+      expect(result.actions[0]?.action).toBe('notify_new_commit');
+      expect(harness.postedMessages.length).toBe(1);
       const beforeHook = await harness.stateStore.load();
-      assert.equal(beforeHook.prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
-      assert.equal(
-        (await readCapture(capture)).filter(record => record.type === 'end').length,
-        0,
-      );
+      expect(beforeHook.prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
+      expect((await readCapture(capture)).filter(record => record.type === 'end').length).toBe(0);
       await fsp.writeFile(gateFile, 'released\n', { mode: 0o600 });
       await harness.watcher.getPostHookRunner().drain();
-      assert.deepEqual(await harness.stateStore.load(), beforeHook);
+      expect(await harness.stateStore.load()).toEqual(beforeHook);
       const records = await readCapture(capture);
       const payload = records[0]?.payload as Record<string, unknown>;
-      assert.equal(payload.event, 'pr_updated');
-      assert.equal(payload.previousHeadSha, OLD_HEAD);
-      assert.equal(payload.headSha, NEW_HEAD);
-      assert.ok(Number(records[0]?.at) >= harness.postedMessages[0]!.at);
+      expect(payload.event).toBe('pr_updated');
+      expect(payload.previousHeadSha).toBe(OLD_HEAD);
+      expect(payload.headSha).toBe(NEW_HEAD);
+      expect(Number(records[0]?.at) >= harness.postedMessages[0]!.at).toBeTruthy();
     } finally {
       await fsp.writeFile(gateFile, 'released\n', { mode: 0o600 }).catch(() => {});
       await harness.close();
@@ -507,9 +497,9 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
         throw new Error('injected schedule fault');
       };
       const result = await harness.watcher.sync();
-      assert.equal(result.ok, true);
-      assert.equal(harness.postedMessages.length, 1);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+      expect(result.ok).toBe(true);
+      expect(harness.postedMessages.length).toBe(1);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
       await waitFor(async () =>
         (await harness.stateStore.readRecentEvents(20)).some(
           event =>
@@ -539,29 +529,25 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
     try {
       await harness.watcher.reloadConfig(harness.makeConfig({ postHooks: [hook] }));
       const result = await harness.watcher.sync();
-      assert.equal(result.ok, true);
-      assert.equal(result.actions[0]?.action, 'skip_filtered');
-      assert.equal(result.actions[0]?.reason, 'on_new_commit_disabled');
-      assert.equal(harness.postedMessages.length, 0);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, NEW_HEAD);
+      expect(result.ok).toBe(true);
+      expect(result.actions[0]?.action).toBe('skip_filtered');
+      expect(result.actions[0]?.reason).toBe('on_new_commit_disabled');
+      expect(harness.postedMessages.length).toBe(0);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha).toBe(NEW_HEAD);
       await harness.watcher.getPostHookRunner().drain();
-      assert.equal((await readCapture(capture)).filter(record => record.type === 'start').length, 1);
+      expect((await readCapture(capture)).filter(record => record.type === 'start').length).toBe(1);
 
       await harness.watcher.reloadConfig(
         harness.makeConfig({ postHooks: [hook], ignoreCommitAuthors: ['review-bot'] }),
       );
       harness.setCurrentPr(makeRawPr('c'.repeat(40)));
       const ignored = await harness.watcher.sync();
-      assert.equal(ignored.ok, true);
-      assert.equal(ignored.actions[0]?.reason, 'ignored_commit_author');
+      expect(ignored.ok).toBe(true);
+      expect(ignored.actions[0]?.reason).toBe('ignored_commit_author');
       await harness.watcher.getPostHookRunner().drain();
-      assert.equal(harness.postedMessages.length, 0);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha, 'c'.repeat(40));
-      assert.equal(
-        (await readCapture(capture)).filter(record => record.type === 'start').length,
-        1,
-        'Ignored commit authors must suppress both model notification and pr_updated hook',
-      );
+      expect(harness.postedMessages.length).toBe(0);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.lastHeadSha).toBe('c'.repeat(40));
+      expect((await readCapture(capture)).filter(record => record.type === 'start').length, 'Ignored commit authors must suppress both model notification and pr_updated hook').toBe(1);
     } finally {
       await harness.close();
     }
@@ -590,16 +576,16 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
       );
       harness.setCurrentPr(makeRawPr(NEW_HEAD, 'closed', true));
       const result = await harness.watcher.sync();
-      assert.equal(result.ok, true);
-      assert.equal(harness.postedMessages.length, 0);
-      assert.equal((await harness.stateStore.load()).prGroups[PR_KEY]?.status, 'closed');
+      expect(result.ok).toBe(true);
+      expect(harness.postedMessages.length).toBe(0);
+      expect((await harness.stateStore.load()).prGroups[PR_KEY]?.status).toBe('closed');
       await harness.watcher.getPostHookRunner().drain();
       const records = await readCapture(capture);
       const payload = records[0]?.payload as Record<string, unknown>;
-      assert.equal(payload.event, 'pr_closed');
-      assert.equal(payload.state, 'closed');
-      assert.equal(payload.merged, true);
-      assert.equal(payload.previousHeadSha, OLD_HEAD);
+      expect(payload.event).toBe('pr_closed');
+      expect(payload.state).toBe('closed');
+      expect(payload.merged).toBe(true);
+      expect(payload.previousHeadSha).toBe(OLD_HEAD);
     } finally {
       await harness.close();
     }
@@ -627,9 +613,9 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
       const firstPid = Number((await readCapture(capture))[0]?.pid);
       const secondRunnerBeforeReload = harness.watcher.getPostHookRunner();
       await harness.watcher.reloadConfig(harness.makeConfig({ postHooks: [hook] }));
-      assert.notEqual(harness.watcher.getPostHookRunner(), secondRunnerBeforeReload);
+      expect(harness.watcher.getPostHookRunner()).not.toBe(secondRunnerBeforeReload);
       await waitFor(() => !processExists(firstPid));
-      assert.equal(firstRunner.stats().childProcesses, 0);
+      expect(firstRunner.stats().childProcesses).toBe(0);
 
       harness.setCurrentPr(makeRawPr('c'.repeat(40)));
       await harness.watcher.sync();
@@ -640,7 +626,7 @@ describe('GitHubWatcher postHooks lifecycle integration', () => {
       const secondPid = Number(second.pid);
       await harness.watcher.stop(1_000);
       await waitFor(() => !processExists(secondPid));
-      assert.equal(harness.watcher.getPostHookRunner().stats().childProcesses, 0);
+      expect(harness.watcher.getPostHookRunner().stats().childProcesses).toBe(0);
     } finally {
       await harness.close();
     }
@@ -694,13 +680,13 @@ describe('Settings API postHooks round-trip', () => {
           ],
         },
       });
-      assert.equal(first.ok, true);
+      expect(first.ok).toBe(true);
       const second = await settings.saveSettings(api, {
         action: 'saveConfig',
         patch: { service: { pollIntervalSec: 45 } },
       });
-      assert.equal(second.ok, true);
-      assert.deepEqual((stored as { repos: Array<{ postHooks: unknown }> }).repos[0]?.postHooks, postHooks);
+      expect(second.ok).toBe(true);
+      expect((stored as { repos: Array<{ postHooks: unknown }> }).repos[0]?.postHooks).toEqual(postHooks);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -740,26 +726,24 @@ describe('One-shot CLI postHook lifecycle', () => {
         { args: ['--json'], api },
         api,
       );
-      assert.equal(code, 0);
-      assert.ok(Date.now() - startedAt >= 300, 'CLI must give the accepted hook a chance to drain');
+      expect(code).toBe(0);
+      expect(Date.now() - startedAt >= 300, 'CLI must give the accepted hook a chance to drain').toBeTruthy();
       const records = await readCapture(capture);
-      assert.deepEqual(records.map(record => record.type), ['start', 'end']);
+      expect(records.map(record => record.type)).toEqual(['start', 'end']);
       const pid = Number(records[0]?.pid);
-      assert.equal(processExists(pid), false);
-      assert.ok(
-        (await harness.stateStore.readRecentEvents(20)).some(
+      expect(processExists(pid)).toBe(false);
+      expect((await harness.stateStore.readRecentEvents(20)).some(
           event =>
             event.kind === 'post_hook_succeeded' && event.details?.hookId === 'one-shot-cli',
-        ),
-      );
+        )).toBeTruthy();
 
       harness.setCurrentPr(makeRawPr('c'.repeat(40)));
       const dryCode = await cliModule.default['github:sync'].run(
         { args: ['--dry-run', '--json'], api },
         api,
       );
-      assert.equal(dryCode, 0);
-      assert.equal((await readCapture(capture)).length, 2, 'Dry-run must not execute another hook');
+      expect(dryCode).toBe(0);
+      expect((await readCapture(capture)).length, 'Dry-run must not execute another hook').toBe(2);
     } finally {
       if (previousAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
       else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = previousAllow;

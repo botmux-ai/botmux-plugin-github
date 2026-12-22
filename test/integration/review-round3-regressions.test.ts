@@ -1,5 +1,5 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
+import { expectRejectsError } from '../helpers/expect-error.ts';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
@@ -182,8 +182,8 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
           action: 'saveConfig',
           patch: { service: { pollIntervalSec: 90 } },
         });
-        assert.equal(res.ok, false, `Expected ok:false for wrong-typed repo (${tc.label})`);
-        assert.equal(replaceCalls, 0, `Must NOT call replace() for wrong-typed repo (${tc.label})`);
+        expect(res.ok, `Expected ok:false for wrong-typed repo (${tc.label})`).toBe(false);
+        expect(replaceCalls, `Must NOT call replace() for wrong-typed repo (${tc.label})`).toBe(0);
       }
 
       // Also reject wrong-typed incoming patches (null scalar, non-object section, non-object patch wrapper)
@@ -212,9 +212,9 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         { action: 'saveConfig', patch: { github: { pat: { action: 'bogus' } } } },
       ]) {
         const res = await settingsMod.saveSettings(validApi, badPayload);
-        assert.equal(res.ok, false, `Expected ok:false for bad patch ${JSON.stringify(badPayload)}`);
+        expect(res.ok, `Expected ok:false for bad patch ${JSON.stringify(badPayload)}`).toBe(false);
       }
-      assert.equal(validReplaces, 0);
+      expect(validReplaces).toBe(0);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -286,10 +286,10 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
 
       // Poll 1: hits maxPages=2 -> pulls=200, pageCount=2, truncated=true
       const first = await client.listOpenPullRequests('acme', 'r3', { maxPages: 2 });
-      assert.equal(first.pulls.length, 200);
-      assert.equal(first.pageCount, 2);
-      assert.equal(first.truncated, true);
-      assert.equal(page3Calls, 0);
+      expect(first.pulls.length).toBe(200);
+      expect(first.pageCount).toBe(2);
+      expect(first.truncated).toBe(true);
+      expect(page3Calls).toBe(0);
 
       // Poll 2: page 1 changes (200 OK), page 2 returns 304 WITHOUT Link -> truncated MUST STAY true!
       page1Version = 2;
@@ -301,11 +301,11 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         previousPageCount: first.pageCount,
         previousTruncated: first.truncated,
       });
-      assert.equal(second.notModified, false);
-      assert.equal(second.pulls.length, 200);
-      assert.equal(second.pageCount, 2);
-      assert.equal(second.truncated, true, 'Capped page 2 returning 304 MUST NEVER flip truncated from true to false!');
-      assert.equal(page3Calls, 0);
+      expect(second.notModified).toBe(false);
+      expect(second.pulls.length).toBe(200);
+      expect(second.pageCount).toBe(2);
+      expect(second.truncated, 'Capped page 2 returning 304 MUST NEVER flip truncated from true to false!').toBe(true);
+      expect(page3Calls).toBe(0);
 
       // Poll 3: both page 1 and page 2 return 304 -> notModified=true AND truncated MUST STILL BE true!
       const third = await client.listOpenPullRequests('acme', 'r3', {
@@ -315,8 +315,8 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         previousPageCount: second.pageCount,
         previousTruncated: second.truncated,
       });
-      assert.equal(third.notModified, true);
-      assert.equal(third.truncated, true);
+      expect(third.notModified).toBe(true);
+      expect(third.truncated).toBe(true);
     } finally {
       await new Promise<void>(r => ghServer.close(() => r()));
     }
@@ -368,15 +368,11 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
             };
           },
         });
-        await assert.rejects(() => bridge.ensurePrReviewGroup({ rule, pr: makePrInfo(prNum), githubClient: ghClient }));
-        assert.equal(
-          (await stateStore.load()).prGroups[`acme/r3#${prNum}`]?.createAttempt,
-          undefined,
-          `Real Botmux pre-create error must clear outcomeUnknown: ${realBotmuxErrors[i]!.trim()}`,
-        );
+        await expect((() => bridge.ensurePrReviewGroup({ rule, pr: makePrInfo(prNum), githubClient: ghClient }))()).rejects.toThrow();
+        expect((await stateStore.load()).prGroups[`acme/r3#${prNum}`]?.createAttempt, `Real Botmux pre-create error must clear outcomeUnknown: ${realBotmuxErrors[i]!.trim()}`).toBe(undefined);
         const ok = await bridge.ensurePrReviewGroup({ rule, pr: makePrInfo(prNum), githubClient: ghClient });
-        assert.equal(ok.record.chatId, `oc_real_ok_${prNum}`);
-        assert.equal(calls, 2);
+        expect(ok.record.chatId).toBe(`oc_real_ok_${prNum}`);
+        expect(calls).toBe(2);
       }
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -397,9 +393,9 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         service: { mode: 'dormant', activeRepoCount: 0 },
       });
       await fsp.writeFile(store.statePath, corruptEventsJson, { mode: 0o600 });
-      await assert.rejects(() => store.load(), StateCorruptError);
-      await assert.rejects(() => store.update(() => {}), StateCorruptError);
-      assert.equal(await fsp.readFile(store.statePath, 'utf8'), corruptEventsJson, 'Corrupt state must remain untouched');
+      await expect((() => store.load())()).rejects.toThrow(StateCorruptError);
+      await expect((() => store.update(() => {}))()).rejects.toThrow(StateCorruptError);
+      expect(await fsp.readFile(store.statePath, 'utf8'), 'Corrupt state must remain untouched').toBe(corruptEventsJson);
 
       const corruptDelivJson = JSON.stringify({
         schemaVersion: 1,
@@ -411,7 +407,7 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         service: { mode: 'dormant', activeRepoCount: 0 },
       });
       await fsp.writeFile(store.statePath, corruptDelivJson, { mode: 0o600 });
-      await assert.rejects(() => store.load(), StateCorruptError);
+      await expect((() => store.load())()).rejects.toThrow(StateCorruptError);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -423,13 +419,13 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
     const unrelatedChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
       stdio: 'ignore',
     });
-    assert.ok(unrelatedChild.pid && unrelatedChild.pid > 1);
+    expect(unrelatedChild.pid && unrelatedChild.pid > 1).toBeTruthy();
     // Wait deterministically until the child process identity is readable
     await waitFor(() => Boolean(readDurableProcessIdentity(unrelatedChild.pid!)));
 
     try {
-      const childIdentity = readDurableProcessIdentity(unrelatedChild.pid);
-      assert.ok(childIdentity, 'Linux/POSIX live child must resolve durable processIdentity');
+      const childIdentity = readDurableProcessIdentity(unrelatedChild.pid!);
+      expect(childIdentity, 'Linux/POSIX live child must resolve durable processIdentity').toBeTruthy();
 
       // Case A: Orphan lock holding unrelated child's live PID with DIFFERENT processIdentity (PID reuse / reboot!)
       const reusedLockPath = join(tmp, 'reused.lock');
@@ -446,7 +442,7 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       );
       // Must reclaim IMMEDIATELY even though unrelatedChild is still alive and age < staleMs!
       const lockA = await acquireSecureLock(reusedLockPath, { timeoutMs: 1000, staleMs: 90_000, heartbeatIntervalMs: 0 });
-      assert.equal(await lockA.verifyOwned(), true);
+      expect(await lockA.verifyOwned()).toBe(true);
       await lockA.release();
 
       // Case B: Legacy orphan lock (no processIdentity) with unrelated live child PID aged > staleMs (10 minutes old)
@@ -463,7 +459,7 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       );
       await fsp.utimes(legacyLockPath, new Date(tenMinAgo), new Date(tenMinAgo));
       const lockB = await acquireSecureLock(legacyLockPath, { timeoutMs: 1000, staleMs: 90_000, heartbeatIntervalMs: 0 });
-      assert.equal(await lockB.verifyOwned(), true);
+      expect(await lockB.verifyOwned()).toBe(true);
       await lockB.release();
 
       // Case C: Genuine live owner acquired via acquireSecureLock (records matching processIdentity) is NEVER stolen by age!
@@ -471,10 +467,11 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       const liveLockPath = join(tmp, 'live.lock');
       const lockC = await acquireSecureLock(liveLockPath, { timeoutMs: 1000, staleMs: 90_000, heartbeatIntervalMs: 0, now: () => fakeNow });
       fakeNow += 600_000;
-      await assert.rejects(
-        () => acquireSecureLock(liveLockPath, { timeoutMs: 120, staleMs: 90_000, pollMs: 25, heartbeatIntervalMs: 0, now: () => fakeNow }),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'LOCK_TIMEOUT',
+      const lockTimeoutErr = await expectRejectsError(() =>
+        acquireSecureLock(liveLockPath, { timeoutMs: 120, staleMs: 90_000, pollMs: 25, heartbeatIntervalMs: 0, now: () => fakeNow }),
       );
+      expect(lockTimeoutErr).toBeInstanceOf(SecurityFsError);
+      expect((lockTimeoutErr as SecurityFsError).code).toBe('LOCK_TIMEOUT');
       await lockC.release();
     } finally {
       unrelatedChild.kill('SIGKILL');
@@ -606,13 +603,13 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
         },
         body,
       });
-      assert.equal(whResp.status, 202);
+      expect(whResp.status).toBe(202);
 
       // Transition active -> dormant -> active (disable then re-enable!) while webhook is STILL queued!
       await savePluginConfig(pluginHome, dormantCfg, { allowInsecureLocalApiForTests: true });
-      assert.equal((await svc.reload()).mode, 'dormant');
+      expect((await svc.reload()).mode).toBe('dormant');
       await savePluginConfig(pluginHome, activeCfg, { allowInsecureLocalApiForTests: true });
-      assert.equal((await svc.reload()).mode, 'active');
+      expect((await svc.reload()).mode).toBe('active');
 
       // Release blocker -> pre-disable queued webhook MUST abort due to per-repo epoch change!
       releaseBlocker();
@@ -627,10 +624,10 @@ describe('PR #1 Round-3 Independent Review Boundary Regressions (2x P1, 4x P2)',
       });
 
       const st = await stateStore.load();
-      assert.equal(closeMessagesSent, 0, 'Pre-disable queued webhook MUST NOT run after disable -> re-enable');
-      assert.equal(st.prGroups['acme/r3#80']?.status, 'active');
-      assert.equal(st.repos['acme/r3']?.knownPrs['80']?.state, 'open');
-      assert.equal(st.processedDeliveries['d-pre-disable-80'], undefined);
+      expect(closeMessagesSent, 'Pre-disable queued webhook MUST NOT run after disable -> re-enable').toBe(0);
+      expect(st.prGroups['acme/r3#80']?.status).toBe('active');
+      expect(st.repos['acme/r3']?.knownPrs['80']?.state).toBe('open');
+      expect(st.processedDeliveries['d-pre-disable-80']).toBe(undefined);
     } finally {
       await svc.close();
       await Promise.all([
@@ -762,31 +759,31 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
 
       // Poll 1: baseline captures 101 open PRs across 2 pages (non-truncated!)
       const poll1 = await watcher.sync();
-      assert.equal(poll1.actions[0]?.action, 'baseline_captured');
-      assert.equal((await stateStore.load()).repos['acme/r3']?.lastPageCount, 2);
-      assert.equal(page1Calls, 1);
-      assert.equal(page2Calls, 1);
+      expect(poll1.actions[0]?.action).toBe('baseline_captured');
+      expect((await stateStore.load()).repos['acme/r3']?.lastPageCount).toBe(2);
+      expect(page1Calls).toBe(1);
+      expect(page2Calls).toBe(1);
 
       // PR #101 closes -> Poll 2 gets page-1 304 with explicit terminal Link (rel="first")!
       // Must NOT return skip_not_modified; must reconcile PR #101 closed and evict page 2!
       pr101Open = false;
       const poll2 = await watcher.sync();
-      assert.equal(poll2.ok, true);
-      assert.ok(poll2.actions.some(a => a.prNumber === 101 && a.action === 'notify_pr_closed'));
-      assert.equal(closeMessagesSent, 1);
+      expect(poll2.ok).toBe(true);
+      expect(poll2.actions.some(a => a.prNumber === 101 && a.action === 'notify_pr_closed')).toBeTruthy();
+      expect(closeMessagesSent).toBe(1);
       const stAfterClose = await stateStore.load();
-      assert.equal(stAfterClose.prGroups['acme/r3#101']?.status, 'closed');
-      assert.equal(stAfterClose.repos['acme/r3']?.knownPrs['101']?.state, 'closed');
-      assert.equal(stAfterClose.repos['acme/r3']?.lastPageCount, 1);
+      expect(stAfterClose.prGroups['acme/r3#101']?.status).toBe('closed');
+      expect(stAfterClose.repos['acme/r3']?.knownPrs['101']?.state).toBe('closed');
+      expect(stAfterClose.repos['acme/r3']?.lastPageCount).toBe(1);
 
       // Poll 3 (steady-state with terminal Link) & Poll 4 (steady-state with no Link) -> both return skip_not_modified with ZERO extra page-2 calls!
       const poll3 = await watcher.sync();
-      assert.equal(poll3.actions[0]?.action, 'skip_not_modified');
+      expect(poll3.actions[0]?.action).toBe('skip_not_modified');
       page1TerminalLinkHeader = '';
       const poll4 = await watcher.sync();
-      assert.equal(poll4.actions[0]?.action, 'skip_not_modified');
-      assert.equal(page1Calls, 4);
-      assert.equal(page2Calls, 1, 'Steady-state polls after 2->1 shrink must NOT hit page 2');
+      expect(poll4.actions[0]?.action).toBe('skip_not_modified');
+      expect(page1Calls).toBe(4);
+      expect(page2Calls, 'Steady-state polls after 2->1 shrink must NOT hit page 2').toBe(1);
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -866,10 +863,10 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
 
       // 1. 3 pages initial fetch (201 PRs)
       const r1 = await client.listOpenPullRequests('acme', 'r3');
-      assert.equal(r1.pulls.length, 201);
-      assert.equal(r1.pageCount, 3);
-      assert.equal(r1.truncated, false);
-      assert.equal(page3Calls, 1);
+      expect(r1.pulls.length).toBe(201);
+      expect(r1.pageCount).toBe(3);
+      expect(r1.truncated).toBe(false);
+      expect(page3Calls).toBe(1);
 
       // 2. Shrink 3->2 via page-2 304 with explicit terminal Link (rel="prev") -> MUST return notModified=false, pulls=200, pageCount=2!
       mode = '2pages_terminal';
@@ -879,11 +876,11 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: r1.pageCount,
         previousTruncated: r1.truncated,
       });
-      assert.equal(r2.notModified, false);
-      assert.equal(r2.pulls.length, 200);
-      assert.equal(r2.pageCount, 2);
-      assert.equal(r2.truncated, false);
-      assert.equal(page3Calls, 1);
+      expect(r2.notModified).toBe(false);
+      expect(r2.pulls.length).toBe(200);
+      expect(r2.pageCount).toBe(2);
+      expect(r2.truncated).toBe(false);
+      expect(page3Calls).toBe(1);
 
       // 3. Steady-state 2 pages -> returns notModified=true, pageCount=2, zero page-3 calls!
       const r3 = await client.listOpenPullRequests('acme', 'r3', {
@@ -892,9 +889,9 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: r2.pageCount,
         previousTruncated: r2.truncated,
       });
-      assert.equal(r3.notModified, true);
-      assert.equal(r3.pageCount, 2);
-      assert.equal(page3Calls, 1);
+      expect(r3.notModified).toBe(true);
+      expect(r3.pageCount).toBe(2);
+      expect(page3Calls).toBe(1);
 
       // 4. Shrink 2->1 via page-1 304 terminal Link -> returns notModified=false, pulls=100, pageCount=1!
       mode = '1page_terminal';
@@ -904,10 +901,10 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: r3.pageCount,
         previousTruncated: r3.truncated,
       });
-      assert.equal(r4.notModified, false);
-      assert.equal(r4.pulls.length, 100);
-      assert.equal(r4.pageCount, 1);
-      assert.equal(r4.truncated, false);
+      expect(r4.notModified).toBe(false);
+      expect(r4.pulls.length).toBe(100);
+      expect(r4.pageCount).toBe(1);
+      expect(r4.truncated).toBe(false);
 
       // 5. Steady-state 1 page with no Link -> returns notModified=true, pageCount=1!
       mode = '1page_nolink';
@@ -917,9 +914,9 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: r4.pageCount,
         previousTruncated: r4.truncated,
       });
-      assert.equal(r5.notModified, true);
-      assert.equal(r5.pageCount, 1);
-      assert.equal(r5.truncated, false);
+      expect(r5.notModified).toBe(true);
+      expect(r5.pageCount).toBe(1);
+      expect(r5.truncated).toBe(false);
 
       // 6. Separate client testing maxPages=1 capped -> explicit terminal -> steady-state 304 (stays truncated=false)
       mode = '3pages';
@@ -928,8 +925,8 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         allowInsecureLocalForTests: true,
       });
       const c1 = await cappedClient.listOpenPullRequests('acme', 'r3', { maxPages: 1 });
-      assert.equal(c1.pulls.length, 100);
-      assert.equal(c1.truncated, true);
+      expect(c1.pulls.length).toBe(100);
+      expect(c1.truncated).toBe(true);
 
       mode = '1page_terminal';
       const c2 = await cappedClient.listOpenPullRequests('acme', 'r3', {
@@ -939,9 +936,9 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: c1.pageCount,
         previousTruncated: c1.truncated,
       });
-      assert.equal(c2.notModified, false);
-      assert.equal(c2.pulls.length, 100);
-      assert.equal(c2.truncated, false);
+      expect(c2.notModified).toBe(false);
+      expect(c2.pulls.length).toBe(100);
+      expect(c2.truncated).toBe(false);
 
       mode = '1page_nolink';
       const c3 = await cappedClient.listOpenPullRequests('acme', 'r3', {
@@ -951,8 +948,8 @@ describe('PR #1 Round-4 Pagination 304 Link-Transition Regressions', () => {
         previousPageCount: c2.pageCount,
         previousTruncated: c2.truncated,
       });
-      assert.equal(c3.notModified, true);
-      assert.equal(c3.truncated, false, 'Once verified_terminal, subsequent 304 without Link must stay truncated=false');
+      expect(c3.notModified).toBe(true);
+      expect(c3.truncated, 'Once verified_terminal, subsequent 304 without Link must stay truncated=false').toBe(false);
     } finally {
       await new Promise<void>(r => ghServer.close(() => r()));
     }

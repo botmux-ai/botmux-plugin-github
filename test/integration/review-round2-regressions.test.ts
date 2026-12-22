@@ -1,5 +1,5 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
+import { expectRejectsError } from '../helpers/expect-error.ts';
 import http from 'node:http';
 import { createHmac } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
@@ -162,7 +162,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         }
         if (req.method === 'POST' && req.url === '/api/groups/create') {
           createCalls++;
-          assert.ok(typeof body.idempotencyKey === 'string' && body.idempotencyKey.length >= 8);
+          expect(typeof body.idempotencyKey === 'string' && body.idempotencyKey.length >= 8).toBeTruthy();
           const chatId = `oc_delayed_${createCalls}`;
           // Daemon drops socket immediately while continuing group creation in background
           // (released deterministically after Step 2 verifies fail-closed settle window).
@@ -221,27 +221,25 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       const pr1 = makePrInfo({ number: 1 });
 
       // 1. First create drops socket -> outcomeUnknown=true persisted
-      await assert.rejects(() => bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient }));
-      assert.equal(createCalls, 1);
+      await expect((() => bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient }))()).rejects.toThrow();
+      expect(createCalls).toBe(1);
 
       // 2. Retry immediately while GET /api/groups is STILL EMPTY (group still creating on daemon):
       //    MUST fail closed, MUST NOT clear outcomeUnknown, MUST NOT call POST /api/groups/create a 2nd time!
       nowMs += 50;
-      await assert.rejects(
-        () => bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient }),
-        /safety settle window/i,
-      );
-      assert.equal(createCalls, 1, 'Empty GET during safety window MUST NOT re-POST create!');
-      assert.equal((await stateStore.load()).prGroups['acme/r2#1']?.createAttempt?.outcomeUnknown, true);
+      await expect((() => bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient }))()).rejects.toThrow(/safety settle window/i);
+      expect(createCalls, 'Empty GET during safety window MUST NOT re-POST create!').toBe(1);
+      expect((await stateStore.load()).prGroups['acme/r2#1']?.createAttempt?.outcomeUnknown).toBe(true);
 
       // 3. Delayed background create finishes -> next retry adopts oc_delayed_1 with ZERO 2nd create!
-      assert.ok(delayedCommit.run, 'POST /api/groups/create must have scheduled delayed background commit');
+      expect(delayedCommit.run, 'POST /api/groups/create must have scheduled delayed background commit').toBeTruthy();
+      if (!delayedCommit.run) throw new Error('expected scheduled delayedCommit.run');
       delayedCommit.run();
       nowMs += 200;
       const adopted = await bridge.ensurePrReviewGroup({ rule, pr: pr1, githubClient: ghClient });
-      assert.equal(adopted.reusedExisting, true);
-      assert.equal(adopted.record.chatId, 'oc_delayed_1');
-      assert.equal(createCalls, 1, 'Total createCalls must remain strictly 1');
+      expect(adopted.reusedExisting).toBe(true);
+      expect(adopted.record.chatId).toBe('oc_delayed_1');
+      expect(createCalls, 'Total createCalls must remain strictly 1').toBe(1);
     } finally {
       await new Promise<void>(r => daemonServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -282,19 +280,19 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       const cliMod = await import(pathToFileURL(join(rootDir, 'dist', 'cli', 'index.js')).href);
       const cli = cliMod.default;
 
-      assert.equal(await cli['github:sync'].run({ args: ['--dry-run=true', '--json'], api: cliApi }, cliApi), 0);
-      assert.equal(await cli['github:open-pr'].run({ args: ['acme/r2#12', '--dry-run=true', '--json'], api: cliApi }, cliApi), 0);
-      assert.equal(await cli['github:sync'].run({ args: ['--dry-run=false', '--json'], api: cliApi }, cliApi), 0);
+      expect(await cli['github:sync'].run({ args: ['--dry-run=true', '--json'], api: cliApi }, cliApi)).toBe(0);
+      expect(await cli['github:open-pr'].run({ args: ['acme/r2#12', '--dry-run=true', '--json'], api: cliApi }, cliApi)).toBe(0);
+      expect(await cli['github:sync'].run({ args: ['--dry-run=false', '--json'], api: cliApi }, cliApi)).toBe(0);
       // Invalid boolean value AND misspelled unknown flags MUST fail with exit code 1 and NEVER hit the live service!
-      assert.equal(await cli['github:sync'].run({ args: ['--dry-run=maybe', '--json'], api: cliApi }, cliApi), 1);
-      assert.equal(await cli['github:sync'].run({ args: ['--dryrun', '--json'], api: cliApi }, cliApi), 1);
-      assert.equal(await cli['github:open-pr'].run({ args: ['acme/r2#12', '-n', '--json'], api: cliApi }, cliApi), 1);
-      assert.equal(await cli['github:open-pr'].run({ args: ['acme/r2#12', '--dry-run=invalid', '--json'], api: cliApi }, cliApi), 1);
+      expect(await cli['github:sync'].run({ args: ['--dry-run=maybe', '--json'], api: cliApi }, cliApi)).toBe(1);
+      expect(await cli['github:sync'].run({ args: ['--dryrun', '--json'], api: cliApi }, cliApi)).toBe(1);
+      expect(await cli['github:open-pr'].run({ args: ['acme/r2#12', '-n', '--json'], api: cliApi }, cliApi)).toBe(1);
+      expect(await cli['github:open-pr'].run({ args: ['acme/r2#12', '--dry-run=invalid', '--json'], api: cliApi }, cliApi)).toBe(1);
 
-      assert.equal(received.length, 3);
-      assert.equal(received[0]!.body.dryRun, true, '--dry-run=true MUST set dryRun: true');
-      assert.equal(received[1]!.body.dryRun, true, 'open-pr --dry-run=true MUST set dryRun: true');
-      assert.equal(received[2]!.body.dryRun, false, '--dry-run=false MUST set dryRun: false');
+      expect(received.length).toBe(3);
+      expect(received[0]!.body.dryRun, '--dry-run=true MUST set dryRun: true').toBe(true);
+      expect(received[1]!.body.dryRun, 'open-pr --dry-run=true MUST set dryRun: true').toBe(true);
+      expect(received[2]!.body.dryRun, '--dry-run=false MUST set dryRun: false').toBe(false);
     } finally {
       await new Promise<void>(r => ctrlServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -414,20 +412,20 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       openPrs = [makeRawPr({ number: 1 }), makeRawPr({ number: 2 })];
       etag = '"cap-v1"';
       const poll1 = await watcher.sync();
-      assert.equal(createdGroups.length, 1);
-      assert.ok(poll1.actions.some(a => a.prNumber === 2 && a.action === 'skip_rate_limited'));
+      expect(createdGroups.length).toBe(1);
+      expect(poll1.actions.some(a => a.prNumber === 2 && a.action === 'skip_rate_limited')).toBeTruthy();
 
       const stAfterCap = await stateStore.load();
-      assert.equal(stAfterCap.repos['acme/r2']?.knownPrs['2'], undefined, 'Capped PR #2 MUST NOT be committed to knownPrs');
-      assert.equal(stAfterCap.repos['acme/r2']?.etag, undefined, 'ETag MUST NOT advance while a PR is deferred by cap');
+      expect(stAfterCap.repos['acme/r2']?.knownPrs['2'], 'Capped PR #2 MUST NOT be committed to knownPrs').toBe(undefined);
+      expect(stAfterCap.repos['acme/r2']?.etag, 'ETag MUST NOT advance while a PR is deferred by cap').toBe(undefined);
 
       // Advance fake clock by 1 hour + 1 second (ETag unchanged!) -> next poll creates PR #2's group!
       nowMs += 3_601_000;
       await refreshDaemonHeartbeat();
       const pollAfterHour = await watcher.sync();
-      assert.equal(pollAfterHour.ok, true);
-      assert.equal(createdGroups.length, 2, 'Deferred PR #2 MUST be created once hourly cap expires');
-      assert.equal((await stateStore.load()).prGroups['acme/r2#2']?.status, 'active');
+      expect(pollAfterHour.ok).toBe(true);
+      expect(createdGroups.length, 'Deferred PR #2 MUST be created once hourly cap expires').toBe(2);
+      expect((await stateStore.load()).prGroups['acme/r2#2']?.status).toBe('active');
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -469,8 +467,8 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         brokenApi,
         { action: 'saveConfig', patch: { service: { pollIntervalSec: 120 } } },
       );
-      assert.equal(resBroken.ok, false, 'Invalid existing config MUST fail closed');
-      assert.equal(replaceCalled, false, 'Must NEVER overwrite invalid existing config with defaults');
+      expect(resBroken.ok, 'Invalid existing config MUST fail closed').toBe(false);
+      expect(replaceCalled, 'Must NEVER overwrite invalid existing config with defaults').toBe(false);
 
       // P1-5: Existing config has credentials ONLY inside proxy.url userinfo -> Dashboard saves redacted proxy + pollIntervalSec -> credentials preserved!
       let proxyStored: Record<string, unknown> = {
@@ -493,9 +491,9 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       };
 
       const initialGet = await settingsMod.getSettings(proxyApi);
-      assert.equal(initialGet.config.proxy.url, 'http://proxy.example:8080');
-      assert.equal(initialGet.config.proxy.username, 'alice');
-      assert.equal(initialGet.config.proxy.hasPassword, true);
+      expect(initialGet.config.proxy.url).toBe('http://proxy.example:8080');
+      expect(initialGet.config.proxy.username).toBe('alice');
+      expect(initialGet.config.proxy.hasPassword).toBe(true);
 
       // Simulate Dashboard submitting redacted URL + blank username + omitted password
       const saved = await settingsMod.saveSettings(proxyApi, {
@@ -505,25 +503,25 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
           service: { pollIntervalSec: 120 },
         },
       });
-      assert.equal(saved.ok, true);
-      assert.equal(saved.config.proxy.hasPassword, true, 'Proxy password from original URL userinfo MUST be preserved');
-      assert.equal(saved.config.proxy.username, 'alice', 'Proxy username from original URL userinfo MUST be preserved');
+      expect(saved.ok).toBe(true);
+      expect(saved.config.proxy.hasPassword, 'Proxy password from original URL userinfo MUST be preserved').toBe(true);
+      expect(saved.config.proxy.username, 'Proxy username from original URL userinfo MUST be preserved').toBe('alice');
       const savedProxy = (proxyStored as { proxy: { url: string; username?: string; password?: string } }).proxy;
-      assert.equal(savedProxy.url, 'http://proxy.example:8080');
-      assert.equal(savedProxy.username, 'alice');
-      assert.equal(savedProxy.password, 'secretPass123');
-      assert.equal(redactConfig(proxyStored as never).proxy.hasPassword, true);
+      expect(savedProxy.url).toBe('http://proxy.example:8080');
+      expect(savedProxy.username).toBe('alice');
+      expect(savedProxy.password).toBe('secretPass123');
+      expect(redactConfig(proxyStored as never).proxy.hasPassword).toBe(true);
 
       // Partial patch WITHOUT proxy.url can still clearPassword or edit username on a URL-userinfo config!
       const rawUserinfoCfg = applyConfigPatch(createDefaultConfig(), { service: { pollIntervalSec: 60 } });
       rawUserinfoCfg.proxy = { url: 'http://alice:oldSecret@proxy.example:8080' };
       const clearedPw = applyConfigPatch(rawUserinfoCfg, { proxy: { clearPassword: true } });
-      assert.equal(clearedPw.proxy.password, undefined);
-      assert.equal(clearedPw.proxy.username, 'alice');
-      assert.equal(clearedPw.proxy.url, 'http://proxy.example:8080');
+      expect(clearedPw.proxy.password).toBe(undefined);
+      expect(clearedPw.proxy.username).toBe('alice');
+      expect(clearedPw.proxy.url).toBe('http://proxy.example:8080');
       const renamedUser = applyConfigPatch(rawUserinfoCfg, { proxy: { username: 'bob' } });
-      assert.equal(renamedUser.proxy.username, 'bob');
-      assert.equal(renamedUser.proxy.password, 'oldSecret');
+      expect(renamedUser.proxy.username).toBe('bob');
+      expect(renamedUser.proxy.password).toBe('oldSecret');
 
       // Wrong-typed config section (e.g. proxy as string or repos as object) MUST fail closed!
       let wrongSectionStored: Record<string, unknown> = {
@@ -545,7 +543,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         },
         { action: 'saveConfig', patch: { service: { pollIntervalSec: 90 } } },
       );
-      assert.equal(wrongSectionRes.ok, false);
+      expect(wrongSectionRes.ok).toBe(false);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -573,21 +571,18 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       const corruptBytes = '{"schemaVersion":1,"prGroups": CORRUPT_JSON';
       await fsp.writeFile(store.statePath, corruptBytes, { mode: 0o600 });
 
-      await assert.rejects(() => store.load(), StateCorruptError);
-      await assert.rejects(
-        () =>
+      await expect((() => store.load())()).rejects.toThrow(StateCorruptError);
+      await expect((() =>
           store.update(s => {
             s.prGroups['acme/r2#2'] = {} as never;
-          }),
-        StateCorruptError,
-      );
+          }))()).rejects.toThrow(StateCorruptError);
       // Original corrupt file MUST remain untouched on disk (not overwritten with empty state!)
-      assert.equal(await fsp.readFile(store.statePath, 'utf8'), corruptBytes);
+      expect(await fsp.readFile(store.statePath, 'utf8')).toBe(corruptBytes);
 
       // Valid JSON object with wrong-typed top-level prGroups MUST ALSO fail closed with StateCorruptError!
       const badTyped = JSON.stringify({ schemaVersion: 1, prGroups: 'corrupt', repos: [] });
       await fsp.writeFile(store.statePath, badTyped, { mode: 0o600 });
-      await assert.rejects(() => store.load(), StateCorruptError);
+      await expect((() => store.load())()).rejects.toThrow(StateCorruptError);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -649,13 +644,13 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       await new Promise(r => setTimeout(r, 30));
 
       // Disable repo and reload -> mode becomes dormant!
-      assert.equal(await watcher.reloadConfig(dormantCfg), 'dormant');
+      expect(await watcher.reloadConfig(dormantCfg)).toBe('dormant');
       releaseBlockedPoll();
 
       const manualRes = await manualSyncPromise;
-      assert.equal(manualRes.mode, 'dormant');
-      assert.deepEqual(manualRes.actions, [], 'Manual sync MUST NOT create groups after repo was disabled during wait');
-      assert.equal(ghCalls, 1, 'Manual sync MUST NOT initiate a fresh GitHub call after repo was disabled');
+      expect(manualRes.mode).toBe('dormant');
+      expect(manualRes.actions, 'Manual sync MUST NOT create groups after repo was disabled during wait').toEqual([]);
+      expect(ghCalls, 'Manual sync MUST NOT initiate a fresh GitHub call after repo was disabled').toBe(1);
       await watcher.stop();
     } finally {
       await new Promise<void>(r => ghServer.close(() => r()));
@@ -773,10 +768,10 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         pr: makePrInfo({ number: 33 }),
         githubClient: ghClient,
       });
-      assert.equal(res.record.shareLinkPosted, true);
-      assert.equal(res.record.shareLinkCommentId, 101);
-      assert.deepEqual(pagesVisited, [1, 2], 'Must paginate to page 2 to discover existing share-link marker');
-      assert.equal(postCommentCalls, 0, 'Must NOT post a duplicate comment when marker exists on page 2');
+      expect(res.record.shareLinkPosted).toBe(true);
+      expect(res.record.shareLinkCommentId).toBe(101);
+      expect(pagesVisited, 'Must paginate to page 2 to discover existing share-link marker').toEqual([1, 2]);
+      expect(postCommentCalls, 'Must NOT post a duplicate comment when marker exists on page 2').toBe(0);
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -850,7 +845,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
 
     const tree1 = renderOnce();
     const prInputs = findElements(tree1, el => el.type === 'input' && el.props.placeholder === 'owner/repo#123');
-    assert.equal(prInputs.length, 1);
+    expect(prInputs.length).toBe(1);
     (prInputs[0]!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'owner/repo#12junk' } });
 
     const tree2 = renderOnce();
@@ -858,13 +853,13 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       tree2,
       el => el.type === 'button' && el.props['data-action'] === 'open-pr',
     );
-    assert.equal(openBtns.length, 1);
+    expect(openBtns.length).toBe(1);
     await (openBtns[0]!.props.onClick as () => Promise<void>)();
 
-    assert.equal(openPrCalled, false, 'Dashboard MUST reject owner/repo#12junk without invoking /api/open-pr');
+    expect(openPrCalled, 'Dashboard MUST reject owner/repo#12junk without invoking /api/open-pr').toBe(false);
     const tree3 = renderOnce();
     const hasErrText = JSON.stringify(tree3).includes('PR 编号必须是正整数');
-    assert.equal(hasErrText, true);
+    expect(hasErrText).toBe(true);
   });
 
   it('[P2-5] per-PR lock is NOT stolen from a live owner PID even when fake clock advances past staleMs (90s+)', async () => {
@@ -881,25 +876,25 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
 
       // Jump clock 120 seconds past staleMs while owner PID (process.pid) is STILL ALIVE!
       fakeNow += 120_000;
-      await assert.rejects(
-        () =>
-          acquireSecureLock(lockPath, {
-            timeoutMs: 150,
-            staleMs: 90_000,
-            pollMs: 25,
-            heartbeatIntervalMs: 0,
-            now: () => fakeNow,
-          }),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'LOCK_TIMEOUT',
+      const lockTimeoutErr = await expectRejectsError(() =>
+        acquireSecureLock(lockPath, {
+          timeoutMs: 150,
+          staleMs: 90_000,
+          pollMs: 25,
+          heartbeatIntervalMs: 0,
+          now: () => fakeNow,
+        }),
       );
-      assert.equal(await lock1.verifyOwned(), true, 'Live owner must still own the lock');
+      expect(lockTimeoutErr).toBeInstanceOf(SecurityFsError);
+      expect((lockTimeoutErr as SecurityFsError).code).toBe('LOCK_TIMEOUT');
+      expect(await lock1.verifyOwned(), 'Live owner must still own the lock').toBe(true);
       await lock1.release();
 
       // Concurrent renew() + release() MUST NOT resurrect an orphaned lockfile!
       const lock3 = await acquireSecureLock(lockPath, { timeoutMs: 500, heartbeatIntervalMs: 0, now: () => fakeNow });
       await Promise.all([lock3.renew(), lock3.release()]);
       const existsAfterRace = await fsp.stat(lockPath).then(() => true, () => false);
-      assert.equal(existsAfterRace, false, 'Concurrent renew() + release() must NEVER resurrect lockfile');
+      expect(existsAfterRace, 'Concurrent renew() + release() must NEVER resurrect lockfile').toBe(false);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -946,13 +941,13 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       const pr60 = makePrInfo({ number: 60 });
 
       // Attempt 1: definite pre-create failure -> clears createAttempt.outcomeUnknown!
-      await assert.rejects(() => bridge.ensurePrReviewGroup({ rule, pr: pr60, githubClient: ghClient }), /working-dir/);
-      assert.equal((await stateStore.load()).prGroups['acme/r2#60']?.createAttempt, undefined);
+      await expect((() => bridge.ensurePrReviewGroup({ rule, pr: pr60, githubClient: ghClient }))()).rejects.toThrow(/working-dir/);
+      expect((await stateStore.load()).prGroups['acme/r2#60']?.createAttempt).toBe(undefined);
 
       // Attempt 2: retry succeeds cleanly!
       const okRes = await bridge.ensurePrReviewGroup({ rule, pr: pr60, githubClient: ghClient });
-      assert.equal(okRes.record.chatId, 'oc_cli_retry_ok');
-      assert.equal(cliCalls, 2);
+      expect(okRes.record.chatId).toBe('oc_cli_retry_ok');
+      expect(cliCalls).toBe(2);
 
       // Ambiguous CLI failure (no proof chat.create wasn't called) MUST remain fail-closed!
       let ambCalls = 0;
@@ -965,13 +960,10 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         },
       });
       const pr61 = makePrInfo({ number: 61 });
-      await assert.rejects(() => ambBridge.ensurePrReviewGroup({ rule, pr: pr61, githubClient: ghClient }));
-      assert.equal((await stateStore.load()).prGroups['acme/r2#61']?.createAttempt?.outcomeUnknown, true);
-      await assert.rejects(
-        () => ambBridge.ensurePrReviewGroup({ rule, pr: pr61, githubClient: ghClient }),
-        /unknown outcome/i,
-      );
-      assert.equal(ambCalls, 1, 'Ambiguous CLI failure must stay fail-closed on retry');
+      await expect((() => ambBridge.ensurePrReviewGroup({ rule, pr: pr61, githubClient: ghClient }))()).rejects.toThrow();
+      expect((await stateStore.load()).prGroups['acme/r2#61']?.createAttempt?.outcomeUnknown).toBe(true);
+      await expect((() => ambBridge.ensurePrReviewGroup({ rule, pr: pr61, githubClient: ghClient }))()).rejects.toThrow(/unknown outcome/i);
+      expect(ambCalls, 'Ambiguous CLI failure must stay fail-closed on retry').toBe(1);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
@@ -1097,24 +1089,24 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
         },
         body,
       });
-      assert.equal(whResp.status, 202);
+      expect(whResp.status).toBe(202);
 
       // Perform active->active reload (changing pollIntervalSec 60 -> 61) while webhook is still queued!
       const cfg2 = applyConfigPatch(cfg1, { service: { pollIntervalSec: 61 } }, { allowInsecureLocalApiForTests: true });
       await savePluginConfig(pluginHome, cfg2, { allowInsecureLocalApiForTests: true });
       const reloadRes = await svc.reload();
-      assert.equal(reloadRes.ok, true);
-      assert.equal(reloadRes.mode, 'active');
+      expect(reloadRes.ok).toBe(true);
+      expect(reloadRes.mode).toBe('active');
 
       // Release blocker -> already-202-accepted `closed` webhook MUST still execute to full completion!
       releaseBlocker();
       await blockerDone;
       await waitFor(async () => Boolean((await stateStore.load()).processedDeliveries['d-close-70-active-reload']));
       const st = await stateStore.load();
-      assert.equal(st.prGroups['acme/r2#70']?.status, 'closed');
-      assert.equal(st.repos['acme/r2']?.knownPrs['70']?.state, 'closed');
-      assert.ok(st.processedDeliveries['d-close-70-active-reload']);
-      assert.equal(closeMessagesSent, 1);
+      expect(st.prGroups['acme/r2#70']?.status).toBe('closed');
+      expect(st.repos['acme/r2']?.knownPrs['70']?.state).toBe('closed');
+      expect(st.processedDeliveries['d-close-70-active-reload']).toBeTruthy();
+      expect(closeMessagesSent).toBe(1);
     } finally {
       await svc.close();
       await Promise.all([
@@ -1161,27 +1153,27 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       });
 
       const r1 = await client.listOpenPullRequests('acme', 'r2');
-      assert.equal(r1.pulls.length, 100);
-      assert.equal(r1.pageCount, 1, 'Empty terminal page 2 MUST NOT be counted in pageCount');
-      assert.equal(page1Calls, 1);
-      assert.equal(page2Calls, 1);
+      expect(r1.pulls.length).toBe(100);
+      expect(r1.pageCount, 'Empty terminal page 2 MUST NOT be counted in pageCount').toBe(1);
+      expect(page1Calls).toBe(1);
+      expect(page2Calls).toBe(1);
 
       const r2 = await client.listOpenPullRequests('acme', 'r2', {
         persistedEtag: r1.etag,
         persistedEtagKey: r1.etagKey,
         previousPageCount: r1.pageCount,
       });
-      assert.equal(r2.notModified, true);
-      assert.equal(r2.pageCount, 1);
+      expect(r2.notModified).toBe(true);
+      expect(r2.pageCount).toBe(1);
 
       const r3 = await client.listOpenPullRequests('acme', 'r2', {
         persistedEtag: r2.etag,
         persistedEtagKey: r2.etagKey,
         previousPageCount: r2.pageCount,
       });
-      assert.equal(r3.notModified, true);
-      assert.equal(page1Calls, 3);
-      assert.equal(page2Calls, 1, 'Subsequent 304 polls on exact-100 repo MUST NOT hit empty page 2');
+      expect(r3.notModified).toBe(true);
+      expect(page1Calls).toBe(3);
+      expect(page2Calls, 'Subsequent 304 polls on exact-100 repo MUST NOT hit empty page 2').toBe(1);
     } finally {
       await new Promise<void>(r => ghServer.close(() => r()));
     }

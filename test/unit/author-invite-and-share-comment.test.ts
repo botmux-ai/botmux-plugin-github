@@ -1,6 +1,6 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import type { PullRequestInfo, RepoRule } from '../../src/types.ts';
+import { expectThrowsError } from '../helpers/expect-error.ts';
 import {
   applyConfigPatch,
   ConfigValidationError,
@@ -167,8 +167,8 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       '<!-- botmux-plugin-github:share-link:oc_test_1 -->',
     ].join('\n');
 
-    assert.equal(buildShareLinkPrComment(link, 'oc_test_1'), expected);
-    assert.equal(buildShareLinkPrComment(link, 'oc_test_1', { template: '   ', pr: makePr() }), expected);
+    expect(buildShareLinkPrComment(link, 'oc_test_1')).toBe(expected);
+    expect(buildShareLinkPrComment(link, 'oc_test_1', { template: '   ', pr: makePr() })).toBe(expected);
   });
 
   it('renders custom shareLinkCommentTemplate with all supported placeholders and automatically appends the dedup marker once', () => {
@@ -188,13 +188,13 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     ].join('\n');
 
     const body = buildShareLinkPrComment(link, 'oc_test_42', { template: tpl, pr });
-    assert.ok(body.includes('你好 @AliceDev，example-service#42（acme/example-service）评审群已建：'));
-    assert.ok(body.includes(link));
-    assert.ok(body.includes('标题：Support custom templates | Chat: oc_test_42'));
-    assert.ok(body.includes('Link: https://github.com/acme/example-service/pull/128'));
-    assert.ok(body.includes('Key: acme/example-service#42'));
-    assert.ok(body.includes('https://docs.example.com/contributors'));
-    assert.ok(body.endsWith(`\n\n${makeShareLinkCommentMarker('oc_test_42')}`));
+    expect(body.includes('你好 @AliceDev，example-service#42（acme/example-service）评审群已建：')).toBeTruthy();
+    expect(body.includes(link)).toBeTruthy();
+    expect(body.includes('标题：Support custom templates | Chat: oc_test_42')).toBeTruthy();
+    expect(body.includes('Link: https://github.com/acme/example-service/pull/128')).toBeTruthy();
+    expect(body.includes('Key: acme/example-service#42')).toBeTruthy();
+    expect(body.includes('https://docs.example.com/contributors')).toBeTruthy();
+    expect(body.endsWith(`\n\n${makeShareLinkCommentMarker('oc_test_42')}`)).toBeTruthy();
 
     // [P2-1] Duplicate markers in custom template (both short & oversized >65k chars) always collapse to strictly ONE marker at end
     const marker = makeShareLinkCommentMarker('oc_test_42');
@@ -203,35 +203,35 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       template: withInlineMarker,
       pr,
     });
-    assert.equal(bodyInline.split(marker).length - 1, 1, 'Single inline marker must appear strictly once');
-    assert.ok(bodyInline.endsWith(`\n\n${marker}`));
+    expect(bodyInline.split(marker).length - 1, 'Single inline marker must appear strictly once').toBe(1);
+    expect(bodyInline.endsWith(`\n\n${marker}`)).toBeTruthy();
 
     const withDuplicateMarkers = `${marker}\nHello {{shareLink}}\n${marker}\nMore text\n${marker}`;
     const bodyDedup = buildShareLinkPrComment(link, 'oc_test_42', {
       template: withDuplicateMarkers,
       pr,
     });
-    assert.equal(bodyDedup.split(marker).length - 1, 1, 'Duplicate markers in template must collapse to strictly ONE marker');
-    assert.ok(bodyDedup.endsWith(`\n\n${marker}`));
-    assert.ok(bodyDedup.includes(`Hello ${link}`));
-    assert.ok(bodyDedup.includes('More text'));
+    expect(bodyDedup.split(marker).length - 1, 'Duplicate markers in template must collapse to strictly ONE marker').toBe(1);
+    expect(bodyDedup.endsWith(`\n\n${marker}`)).toBeTruthy();
+    expect(bodyDedup.includes(`Hello ${link}`)).toBeTruthy();
+    expect(bodyDedup.includes('More text')).toBeTruthy();
 
     const hugeDuplicateTemplate = `${marker}\n${'x'.repeat(70_000)}\n${marker}`;
     const bodyHuge = buildShareLinkPrComment(link, 'oc_test_42', {
       template: hugeDuplicateTemplate,
       pr,
     });
-    assert.equal(bodyHuge.split(marker).length - 1, 1, 'Oversized duplicate-marker template must still emit strictly ONE marker');
-    assert.ok(Array.from(bodyHuge).length <= 65_000);
-    assert.ok(bodyHuge.endsWith(`\n\n${marker}`));
+    expect(bodyHuge.split(marker).length - 1, 'Oversized duplicate-marker template must still emit strictly ONE marker').toBe(1);
+    expect(Array.from(bodyHuge).length <= 65_000).toBeTruthy();
+    expect(bodyHuge.endsWith(`\n\n${marker}`)).toBeTruthy();
 
     // Template containing only markers falls back cleanly to default English copy with strictly ONE marker
     const markerOnly = buildShareLinkPrComment(link, 'oc_test_42', {
       template: `${marker}\n${marker}`,
       pr,
     });
-    assert.equal(markerOnly.split(marker).length - 1, 1);
-    assert.ok(markerOnly.includes('A Botmux review group has been created'));
+    expect(markerOnly.split(marker).length - 1).toBe(1);
+    expect(markerOnly.includes('A Botmux review group has been created')).toBeTruthy();
   });
 
   it('[P1-1] sanitizes PR title against ChatOps slash commands (at start or after newline), all GitHub @mentions, and Markdown links/images while preserving @{{author}}', () => {
@@ -243,11 +243,8 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       template: '{{title}}\nHi @{{author}}, join {{shareLink}}',
       pr: slashStartPr,
     });
-    assert.ok(
-      !renderedAtStart.split('\n').some(line => line.trimStart().startsWith('/')),
-      `Rendered lines must never start with ChatOps slash command: ${renderedAtStart}`,
-    );
-    assert.ok(renderedAtStart.includes('Hi @AliceDev, join'), 'Operator-written @{{author}} must be preserved');
+    expect(!renderedAtStart.split('\n').some(line => line.trimStart().startsWith('/')), `Rendered lines must never start with ChatOps slash command: ${renderedAtStart}`).toBeTruthy();
+    expect(renderedAtStart.includes('Hi @AliceDev, join'), 'Operator-written @{{author}} must be preserved').toBeTruthy();
 
     // 2. Leading slash command with spaces when {{title}} appears right after a newline in template
     const slashAfterNewlinePr = makePr({ title: '  /approve now', author: 'AliceDev' });
@@ -255,10 +252,7 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       template: 'PR title:\n{{title}}\nJoin: {{shareLink}}',
       pr: slashAfterNewlinePr,
     });
-    assert.ok(
-      !renderedAfterNewline.split('\n').some(line => line.trimStart().startsWith('/')),
-      `Title after newline must never start a ChatOps command: ${renderedAfterNewline}`,
-    );
+    expect(!renderedAfterNewline.split('\n').some(line => line.trimStart().startsWith('/')), `Title after newline must never start a ChatOps command: ${renderedAfterNewline}`).toBeTruthy();
 
     // 3. All unsolicited @mentions (users, teams, parenthesized) + Markdown links/images/formatting + $& / double-expansion
     const hostilePr = makePr({
@@ -271,27 +265,21 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
       template: 'PR by {{author}}:\n{{title}}\nJoin: {{shareLink}}',
       pr: hostilePr,
     });
-    assert.ok(!rendered.includes('\n/merge'), 'Untrusted title newline must be collapsed');
-    assert.ok(!rendered.includes('\n/approve'), 'Untrusted author newline must be collapsed');
-    assert.ok(!rendered.includes('@victim'), 'Normal GitHub @user mention in title must be neutralized');
-    assert.ok(!rendered.includes('@org/security-team'), 'GitHub @org/team mention in title must be neutralized');
-    assert.ok(!rendered.includes('@bob'), 'Parenthesized @mention in title must be neutralized');
-    assert.ok(!rendered.includes('@admin'), 'Injected @mention inside pr.author must be neutralized');
-    assert.ok(!rendered.includes('@all'));
-    assert.ok(!rendered.includes('<at user_id="all">'));
-    assert.ok(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->'));
-    assert.ok(
-      rendered.includes('\\!\\[px\\]\\(https\u200b://evil.example/t.png\\)'),
-      'Markdown image & inner URL autolink must both be neutralized',
-    );
-    assert.ok(
-      rendered.includes('\\[click\\]\\(https\u200b://evil.example\\)'),
-      'Markdown link & inner URL autolink must both be neutralized',
-    );
-    assert.ok(rendered.includes('\\*\\*bold\\*\\*'), 'Markdown bold must be escaped');
-    assert.ok(rendered.includes('\\`cmd\\`'), 'Markdown inline code must be escaped');
-    assert.ok(rendered.includes('$\\& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders while escaping &');
-    assert.ok(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`));
+    expect(!rendered.includes('\n/merge'), 'Untrusted title newline must be collapsed').toBeTruthy();
+    expect(!rendered.includes('\n/approve'), 'Untrusted author newline must be collapsed').toBeTruthy();
+    expect(!rendered.includes('@victim'), 'Normal GitHub @user mention in title must be neutralized').toBeTruthy();
+    expect(!rendered.includes('@org/security-team'), 'GitHub @org/team mention in title must be neutralized').toBeTruthy();
+    expect(!rendered.includes('@bob'), 'Parenthesized @mention in title must be neutralized').toBeTruthy();
+    expect(!rendered.includes('@admin'), 'Injected @mention inside pr.author must be neutralized').toBeTruthy();
+    expect(!rendered.includes('@all')).toBeTruthy();
+    expect(!rendered.includes('<at user_id="all">')).toBeTruthy();
+    expect(!rendered.includes('<!-- botmux-plugin-github:share-link:oc_other -->')).toBeTruthy();
+    expect(rendered.includes('\\!\\[px\\]\\(https\u200b://evil.example/t.png\\)'), 'Markdown image & inner URL autolink must both be neutralized').toBeTruthy();
+    expect(rendered.includes('\\[click\\]\\(https\u200b://evil.example\\)'), 'Markdown link & inner URL autolink must both be neutralized').toBeTruthy();
+    expect(rendered.includes('\\*\\*bold\\*\\*'), 'Markdown bold must be escaped').toBeTruthy();
+    expect(rendered.includes('\\`cmd\\`'), 'Markdown inline code must be escaped').toBeTruthy();
+    expect(rendered.includes('$\\& {{shareLink}}'), 'Must not interpret $& or double-expand placeholders while escaping &').toBeTruthy();
+    expect(rendered.endsWith(`\n\n${makeShareLinkCommentMarker('oc_safe_9')}`)).toBeTruthy();
 
     // 4. [P1-1 residual] GFM extended autolinks & HTML/CommonMark named/numeric entity bypasses (&commat;, &#64;, &#x40;)
     const autolinkPr = makePr({
@@ -307,24 +295,15 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     const titleLine = renderedAutolink
       .split('\n')
       .find(l => l.startsWith('Title: '))!;
-    assert.ok(titleLine, 'Rendered comment must contain Title line');
-    assert.ok(!/https?:\/\//i.test(titleLine), `No raw http(s):// autolink may remain in title line: ${titleLine}`);
-    assert.ok(!/(?:^|[^A-Za-z0-9])www\./i.test(titleLine), `No raw www. autolink may remain in title line: ${titleLine}`);
-    assert.ok(
-      !/[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.test(titleLine),
-      `No raw email autolink may remain in title line: ${titleLine}`,
-    );
-    assert.ok(!/\bmailto:/i.test(titleLine), `No raw mailto: autolink may remain in title line: ${titleLine}`);
-    assert.ok(
-      titleLine.includes('\\[click\\]\\(https\u200b://evil.example/d\\)'),
-      'Escaped Markdown link must also neutralize inner https:// autolink',
-    );
+    expect(titleLine, 'Rendered comment must contain Title line').toBeTruthy();
+    expect(!/https?:\/\//i.test(titleLine), `No raw http(s):// autolink may remain in title line: ${titleLine}`).toBeTruthy();
+    expect(!/(?:^|[^A-Za-z0-9])www\./i.test(titleLine), `No raw www. autolink may remain in title line: ${titleLine}`).toBeTruthy();
+    expect(!/[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/.test(titleLine), `No raw email autolink may remain in title line: ${titleLine}`).toBeTruthy();
+    expect(!/\bmailto:/i.test(titleLine), `No raw mailto: autolink may remain in title line: ${titleLine}`).toBeTruthy();
+    expect(titleLine.includes('\\[click\\]\\(https\u200b://evil.example/d\\)'), 'Escaped Markdown link must also neutralize inner https:// autolink').toBeTruthy();
     // Operator-written {{shareLink}} (including query &) and @{{author}} must remain completely intact!
-    assert.ok(renderedAutolink.includes('Hi @AliceDev\n'), 'Explicit @{{author}} in template must stay intact');
-    assert.ok(
-      renderedAutolink.includes(`Join: ${linkWithQuery}\n`),
-      'Explicit {{shareLink}} with query & must stay an untouched live link',
-    );
+    expect(renderedAutolink.includes('Hi @AliceDev\n'), 'Explicit @{{author}} in template must stay intact').toBeTruthy();
+    expect(renderedAutolink.includes(`Join: ${linkWithQuery}\n`), 'Explicit {{shareLink}} with query & must stay an untouched live link').toBeTruthy();
 
     const entityPr = makePr({
       author: 'AliceDev',
@@ -337,30 +316,27 @@ describe('shareLinkCommentTemplate rendering, sanitization & marker preservation
     const entityTitleLine = renderedEntity
       .split('\n')
       .find(l => l.startsWith('Title: '))!;
-    assert.ok(entityTitleLine, 'Rendered entity comment must contain Title line');
-    assert.ok(
-      !/(?<!\\)&(?:#x?[0-9a-f]+|[a-z][a-z0-9]+);/i.test(entityTitleLine),
-      `No unescaped HTML/CommonMark entity may remain in title line: ${entityTitleLine}`,
-    );
-    assert.ok(entityTitleLine.includes('\\&commat;AliceDev'), 'Named entity &commat; must be escaped as \\&commat;');
-    assert.ok(entityTitleLine.includes('\\&\\#64;AliceDev'), 'Decimal entity &#64; must be escaped');
-    assert.ok(entityTitleLine.includes('\\&\\#x40;AliceDev'), 'Hex entity &#x40; must be escaped');
-    assert.ok(renderedEntity.includes('Hi @AliceDev\n'), 'Explicit @{{author}} must stay intact');
-    assert.ok(renderedEntity.includes(`Join: ${linkWithQuery}\n`), 'Explicit {{shareLink}} with & must stay intact');
+    expect(entityTitleLine, 'Rendered entity comment must contain Title line').toBeTruthy();
+    expect(!/(?<!\\)&(?:#x?[0-9a-f]+|[a-z][a-z0-9]+);/i.test(entityTitleLine), `No unescaped HTML/CommonMark entity may remain in title line: ${entityTitleLine}`).toBeTruthy();
+    expect(entityTitleLine.includes('\\&commat;AliceDev'), 'Named entity &commat; must be escaped as \\&commat;').toBeTruthy();
+    expect(entityTitleLine.includes('\\&\\#64;AliceDev'), 'Decimal entity &#64; must be escaped').toBeTruthy();
+    expect(entityTitleLine.includes('\\&\\#x40;AliceDev'), 'Hex entity &#x40; must be escaped').toBeTruthy();
+    expect(renderedEntity.includes('Hi @AliceDev\n'), 'Explicit @{{author}} must stay intact').toBeTruthy();
+    expect(renderedEntity.includes(`Join: ${linkWithQuery}\n`), 'Explicit {{shareLink}} with & must stay intact').toBeTruthy();
 
     // 5. Direct helper checks (leading list items, autolinks, HTML entities & normal [bot] author preservation)
-    assert.ok(sanitizeGitHubCommentTitle('- list item').startsWith('\\- '));
-    assert.ok(sanitizeGitHubCommentTitle('1. ordered').startsWith('1\\. '));
-    assert.equal(sanitizeGitHubCommentTitle('https://evil.example'), 'https\u200b://evil.example');
-    assert.equal(sanitizeGitHubCommentTitle('www.evil.example'), 'www\u200b.evil.example');
-    assert.equal(sanitizeGitHubCommentTitle('www.www.evil.example'), 'www\u200b.www\u200b.evil.example');
-    assert.equal(sanitizeGitHubCommentTitle('a@evil.example'), 'a\u200b@\u200bevil.example');
-    assert.equal(sanitizeGitHubCommentTitle('xmpp:u@evil.example'), 'xmpp\u200b:u\u200b@\u200bevil.example');
-    assert.equal(sanitizeGitHubCommentTitle('&commat;AliceDev'), '\\&commat;AliceDev');
-    assert.equal(sanitizeGitHubCommentTitle('&#64;AliceDev'), '\\&\\#64;AliceDev');
-    assert.equal(sanitizeGitHubCommentTitle('&#x40;AliceDev'), '\\&\\#x40;AliceDev');
-    assert.equal(sanitizeGitHubCommentAuthor('Alice-Dev'), 'Alice-Dev');
-    assert.equal(sanitizeGitHubCommentAuthor('dependabot[bot]'), 'dependabot[bot]');
+    expect(sanitizeGitHubCommentTitle('- list item').startsWith('\\- ')).toBeTruthy();
+    expect(sanitizeGitHubCommentTitle('1. ordered').startsWith('1\\. ')).toBeTruthy();
+    expect(sanitizeGitHubCommentTitle('https://evil.example')).toBe('https\u200b://evil.example');
+    expect(sanitizeGitHubCommentTitle('www.evil.example')).toBe('www\u200b.evil.example');
+    expect(sanitizeGitHubCommentTitle('www.www.evil.example')).toBe('www\u200b.www\u200b.evil.example');
+    expect(sanitizeGitHubCommentTitle('a@evil.example')).toBe('a\u200b@\u200bevil.example');
+    expect(sanitizeGitHubCommentTitle('xmpp:u@evil.example')).toBe('xmpp\u200b:u\u200b@\u200bevil.example');
+    expect(sanitizeGitHubCommentTitle('&commat;AliceDev')).toBe('\\&commat;AliceDev');
+    expect(sanitizeGitHubCommentTitle('&#64;AliceDev')).toBe('\\&\\#64;AliceDev');
+    expect(sanitizeGitHubCommentTitle('&#x40;AliceDev')).toBe('\\&\\#x40;AliceDev');
+    expect(sanitizeGitHubCommentAuthor('Alice-Dev')).toBe('Alice-Dev');
+    expect(sanitizeGitHubCommentAuthor('dependabot[bot]')).toBe('dependabot[bot]');
   });
 });
 
@@ -399,17 +375,17 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
     ]);
 
     const roster = parseLarkDocxRosterBlocks(blocks);
-    assert.equal(roster['alice-dev']?.openId, 'ou_test_alice');
-    assert.equal(roster['bobuser']?.openId, 'ou_test_bob');
-    assert.equal(roster['charlie']?.openId, 'ou_test_charlie');
-    assert.equal(roster['dave']?.openId, 'ou_test_dave');
-    assert.equal(roster['externaluser']?.openId, null);
-    assert.equal(roster['externaluser']?.conflict, undefined);
-    assert.equal(roster['conflictuser']?.conflict, true);
-    assert.equal(roster['conflictuser']?.openId, null);
-    assert.equal(roster['multimention']?.conflict, true);
-    assert.equal(roster['multimention']?.openId, null);
-    assert.equal(roster['dupsamemention']?.openId, 'ou_test_dup');
+    expect(roster['alice-dev']?.openId).toBe('ou_test_alice');
+    expect(roster['bobuser']?.openId).toBe('ou_test_bob');
+    expect(roster['charlie']?.openId).toBe('ou_test_charlie');
+    expect(roster['dave']?.openId).toBe('ou_test_dave');
+    expect(roster['externaluser']?.openId).toBe(null);
+    expect(roster['externaluser']?.conflict).toBe(undefined);
+    expect(roster['conflictuser']?.conflict).toBe(true);
+    expect(roster['conflictuser']?.openId).toBe(null);
+    expect(roster['multimention']?.conflict).toBe(true);
+    expect(roster['multimention']?.openId).toBe(null);
+    expect(roster['dupsamemention']?.openId).toBe('ou_test_dup');
   });
 
   it('[P2-2] parses headerless row 0 @login and supports [bot] logins across URL, @login, and plain login rows', () => {
@@ -422,17 +398,17 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
       { col0Texts: [{ content: '[https://github.com/bracketed-user]' }], col1Mentions: ['ou_test_bracket'] },
     ]);
     const roster = parseLarkDocxRosterBlocks(headerless);
-    assert.equal(roster['alice']?.openId, 'ou_test_row0_alice');
-    assert.equal(roster['dependabot[bot]']?.openId, 'ou_test_dep_bot');
-    assert.equal(roster['release-bot[bot]']?.openId, 'ou_test_rel_bot');
-    assert.equal(roster['renovate[bot]']?.openId, 'ou_test_ren_bot');
-    assert.equal(roster['bracketed-user']?.openId, 'ou_test_bracket');
+    expect(roster['alice']?.openId).toBe('ou_test_row0_alice');
+    expect(roster['dependabot[bot]']?.openId).toBe('ou_test_dep_bot');
+    expect(roster['release-bot[bot]']?.openId).toBe('ou_test_rel_bot');
+    expect(roster['renovate[bot]']?.openId).toBe('ou_test_ren_bot');
+    expect(roster['bracketed-user']?.openId).toBe('ou_test_bracket');
 
     // Headerless table starting on row 0 with @bot[bot] directly
     const headerlessBotRow0 = makeDocxTableBlocks([
       { col0Texts: [{ content: '@ci-helper[bot]' }], col1Mentions: ['ou_test_ci_bot'] },
     ]);
-    assert.equal(parseLarkDocxRosterBlocks(headerlessBotRow0)['ci-helper[bot]']?.openId, 'ou_test_ci_bot');
+    expect(parseLarkDocxRosterBlocks(headerlessBotRow0)['ci-helper[bot]']?.openId).toBe('ou_test_ci_bot');
 
     // Plain word on row 0 (even with a mention) is still treated as a header and skipped
     const withPlainHeader = makeDocxTableBlocks([
@@ -440,8 +416,8 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
       { col0Texts: [{ content: 'alice' }], col1Mentions: ['ou_test_real_alice'] },
     ]);
     const rHeader = parseLarkDocxRosterBlocks(withPlainHeader);
-    assert.equal(rHeader['github'], undefined, 'Plain word on row 0 must still be skipped as header');
-    assert.equal(rHeader['alice']?.openId, 'ou_test_real_alice');
+    expect(rHeader['github'], 'Plain word on row 0 must still be skipped as header').toBe(undefined);
+    expect(rHeader['alice']?.openId).toBe('ou_test_real_alice');
   });
 
   it('fails closed on merged cells, non-2-column tables, missing/multiple tables, and handles cyclic block children safely', () => {
@@ -450,36 +426,34 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
       [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
       { mergeInfo: [{ row_span: 2, col_span: 1 }, { row_span: 1, col_span: 1 }] },
     );
-    assert.throws(
-      () => parseLarkDocxRosterBlocks(mergedBlocks),
-      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_merged_cells',
-    );
+    const mergedErr = expectThrowsError(() => parseLarkDocxRosterBlocks(mergedBlocks));
+    expect(mergedErr).toBeInstanceOf(RosterError);
+    expect((mergedErr as RosterError).code).toBe('roster_table_merged_cells');
 
     // Wrong column count
     const threeColBlocks = makeDocxTableBlocks(
       [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
       { columnSize: 3 },
     );
-    assert.throws(
-      () => parseLarkDocxRosterBlocks(threeColBlocks),
-      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
-    );
+    const threeColErr = expectThrowsError(() => parseLarkDocxRosterBlocks(threeColBlocks));
+    expect(threeColErr).toBeInstanceOf(RosterError);
+    expect((threeColErr as RosterError).code).toBe('roster_table_structure');
 
     // Multiple tables
     const twoTableBlocks = makeDocxTableBlocks(
       [{ col0Texts: [{ content: 'https://github.com/alice' }], col1Mentions: ['ou_test_1'] }],
       { extraTable: true },
     );
-    assert.throws(
-      () => parseLarkDocxRosterBlocks(twoTableBlocks),
-      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
-    );
+    const twoTableErr = expectThrowsError(() => parseLarkDocxRosterBlocks(twoTableBlocks));
+    expect(twoTableErr).toBeInstanceOf(RosterError);
+    expect((twoTableErr as RosterError).code).toBe('roster_table_structure');
 
     // Zero tables
-    assert.throws(
-      () => parseLarkDocxRosterBlocks([{ block_id: 'page_1', children: [] }]),
-      (err: unknown) => err instanceof RosterError && err.code === 'roster_table_structure',
+    const zeroTableErr = expectThrowsError(() =>
+      parseLarkDocxRosterBlocks([{ block_id: 'page_1', children: [] }]),
     );
+    expect(zeroTableErr).toBeInstanceOf(RosterError);
+    expect((zeroTableErr as RosterError).code).toBe('roster_table_structure');
 
     // Cyclic block references do not infinite-loop
     const cyclicBlocks = [
@@ -494,7 +468,7 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
       { block_id: 'c1', children: ['c1'], text: { elements: [{ mention_user: { user_id: 'ou_test_cyc' } }] } },
     ];
     const cyclicRoster = parseLarkDocxRosterBlocks(cyclicBlocks);
-    assert.equal(cyclicRoster['cyclic']?.openId, 'ou_test_cyc');
+    expect(cyclicRoster['cyclic']?.openId).toBe('ou_test_cyc');
   });
 
   it('resolves authors via resolverCommand (single-author and map contracts) and caches larkDocxTable until forceRefresh', async () => {
@@ -503,8 +477,8 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
     const svc = new AuthorInviteService({
       larkCliExec: async (_bin, args) => {
         docxCalls++;
-        assert.ok(args.includes('--as') && args.includes('user'));
-        assert.ok(args.includes('/open-apis/docx/v1/documents/doc_test_123/blocks'));
+        expect(args.includes('--as') && args.includes('user')).toBeTruthy();
+        expect(args.includes('/open-apis/docx/v1/documents/doc_test_123/blocks')).toBeTruthy();
         const blocks = makeDocxTableBlocks([
           { col0Texts: [{ content: 'https://github.com/DocxUser' }], col1Mentions: ['ou_test_docx'] },
         ]);
@@ -553,42 +527,42 @@ describe('parseLarkDocxRosterBlocks: 2-column Docx table parser & fail-closed bo
 
     // Case-insensitive staticMap hit (0 docx/resolver calls)
     const rStatic = await svc.resolveAuthor(cfg, makePr({ author: 'StaticUser' }), 'oc_1');
-    assert.equal(rStatic.status, 'found');
+    expect(rStatic.status).toBe('found');
     if (rStatic.status === 'found') {
-      assert.equal(rStatic.memberId, 'ou_test_static');
-      assert.equal(rStatic.source, 'static_map');
+      expect(rStatic.memberId).toBe('ou_test_static');
+      expect(rStatic.source).toBe('static_map');
     }
-    assert.equal(docxCalls, 0);
+    expect(docxCalls).toBe(0);
 
     // Docx hit + cache reuse + forceRefresh
     const rDocx1 = await svc.resolveAuthor(cfg, makePr({ author: 'docxuser' }), 'oc_1');
-    assert.equal(rDocx1.status, 'found');
-    assert.equal(docxCalls, 1);
+    expect(rDocx1.status).toBe('found');
+    expect(docxCalls).toBe(1);
     const rDocx2 = await svc.resolveAuthor(cfg, makePr({ author: 'DOCXUSER' }), 'oc_1');
-    assert.equal(rDocx2.status, 'found');
-    assert.equal(docxCalls, 1, 'Cached Docx roster should be reused within TTL');
+    expect(rDocx2.status).toBe('found');
+    expect(docxCalls, 'Cached Docx roster should be reused within TTL').toBe(1);
     await svc.resolveAuthor(cfg, makePr({ author: 'DOCXUSER' }), 'oc_1', { forceRefresh: true });
-    assert.equal(docxCalls, 2, 'forceRefresh must bypass Docx roster cache');
+    expect(docxCalls, 'forceRefresh must bypass Docx roster cache').toBe(2);
 
     // ResolverCommand single-author & map & conflict contracts
     const rCmd1 = await svc.resolveAuthor(cfg, makePr({ author: 'CmdSingle' }), 'oc_1');
-    assert.equal(rCmd1.status, 'found');
+    expect(rCmd1.status).toBe('found');
     if (rCmd1.status === 'found') {
-      assert.equal(rCmd1.memberId, 'ou_test_cmd_1');
-      assert.equal(rCmd1.memberIdType, 'open_id');
+      expect(rCmd1.memberId).toBe('ou_test_cmd_1');
+      expect(rCmd1.memberIdType).toBe('open_id');
     }
     const rCmdConflict = await svc.resolveAuthor(cfg, makePr({ author: 'CmdConflict' }), 'oc_1');
-    assert.equal(rCmdConflict.status, 'conflict');
+    expect(rCmdConflict.status).toBe('conflict');
 
     const rMapHit = await svc.resolveAuthor(cfg, makePr({ author: 'mapuser' }), 'oc_1');
-    assert.equal(rMapHit.status, 'found');
+    expect(rMapHit.status).toBe('found');
     if (rMapHit.status === 'found') {
-      assert.equal(rMapHit.memberId, 'on_test_union_9');
-      assert.equal(rMapHit.memberIdType, 'union_id');
+      expect(rMapHit.memberId).toBe('on_test_union_9');
+      expect(rMapHit.memberIdType).toBe('union_id');
     }
     const rMapConflict = await svc.resolveAuthor(cfg, makePr({ author: 'conflictmap' }), 'oc_1');
-    assert.equal(rMapConflict.status, 'conflict');
-    assert.ok(resolverCalls >= 4);
+    expect(rMapConflict.status).toBe('conflict');
+    expect(resolverCalls >= 4).toBeTruthy();
   });
 });
 
@@ -596,8 +570,8 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
   it('validates shareLinkCommentTemplate and authorInvite with strict fail-closed rules and v0.1.5 backward compatibility', () => {
     // v0.1.5 rule without new fields stays completely clean
     const legacy = applyConfigPatch(createDefaultConfig(), { repos: [makeRule()] });
-    assert.equal(legacy.repos[0]?.shareLinkCommentTemplate, undefined);
-    assert.equal(legacy.repos[0]?.authorInvite, undefined);
+    expect(legacy.repos[0]?.shareLinkCommentTemplate).toBe(undefined);
+    expect(legacy.repos[0]?.authorInvite).toBe(undefined);
 
     // Valid full configuration normalizes case-insensitive staticMap keys and preserves in redactConfig
     const full = applyConfigPatch(createDefaultConfig(), {
@@ -632,29 +606,25 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
       ],
     });
     const r = full.repos[0]!;
-    assert.equal(r.shareLinkCommentTemplate, 'Join {{shareLink}} for {{repoName}}#{{prNumber}}');
-    assert.deepEqual(r.authorInvite?.staticMap, { alicedev: 'ou_test_1', 'bob-dev': 'on_test_2' });
-    assert.equal(r.authorInvite?.larkDocxTable?.documentId, 'doc_test_123');
-    assert.equal(r.authorInvite?.inviter?.mode, 'lark_cli_user');
+    expect(r.shareLinkCommentTemplate).toBe('Join {{shareLink}} for {{repoName}}#{{prNumber}}');
+    expect(r.authorInvite?.staticMap).toEqual({ alicedev: 'ou_test_1', 'bob-dev': 'on_test_2' });
+    expect(r.authorInvite?.larkDocxTable?.documentId).toBe('doc_test_123');
+    expect(r.authorInvite?.inviter?.mode).toBe('lark_cli_user');
 
     // Deep-cloned in redactConfig
     const redacted = redactConfig(full);
-    assert.deepEqual(redacted.repos[0]?.authorInvite, r.authorInvite);
+    expect(redacted.repos[0]?.authorInvite).toEqual(r.authorInvite);
     redacted.repos[0]!.authorInvite!.staticMap!['alicedev'] = 'ou_mutated';
-    assert.equal(r.authorInvite?.staticMap?.['alicedev'], 'ou_test_1');
+    expect(r.authorInvite?.staticMap?.['alicedev']).toBe('ou_test_1');
 
     // Reject enabled without any roster source
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ authorInvite: { enabled: true } })],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
 
     // Reject case-insensitive conflicting staticMap keys
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({
@@ -664,42 +634,30 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
               },
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
 
     // Reject invalid open_id, invalid documentId, path traversal command, NUL byte template, bad inviter mode
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ shareLinkCommentTemplate: 'bad\0nul' })],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({
               authorInvite: { enabled: true, staticMap: { alice: 'bad_id' } },
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({
               authorInvite: { enabled: true, larkDocxTable: { documentId: '../escape' } },
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({
@@ -709,11 +667,8 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
               },
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({
@@ -724,26 +679,24 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
               },
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
   });
 
   it('round-trips and validates shareLinkCommentTemplate & authorInvite cleanly in Dashboard helpers', () => {
     const preset = createPresetRuleDraft('cli_creator_test_1');
-    assert.equal(countCustomizedAdvancedFields(preset), 0);
+    expect(countCustomizedAdvancedFields(preset)).toBe(0);
 
     const parsedStatic = parseStaticMapText('# comment\nAlice=ou_test_1\nbob=on_test_2\n');
-    assert.equal(parsedStatic.ok, true);
+    expect(parsedStatic.ok).toBe(true);
     if (parsedStatic.ok) {
-      assert.deepEqual(parsedStatic.value, { alice: 'ou_test_1', bob: 'on_test_2' });
-      assert.equal(formatStaticMapText(parsedStatic.value), 'alice=ou_test_1\nbob=on_test_2');
+      expect(parsedStatic.value).toEqual({ alice: 'ou_test_1', bob: 'on_test_2' });
+      expect(formatStaticMapText(parsedStatic.value)).toBe('alice=ou_test_1\nbob=on_test_2');
     }
 
     // Conflicting case-insensitive entries in staticMap text rejected with friendly Chinese message
     const conflictStatic = parseStaticMapText('Alice=ou_test_1\nalice=ou_test_2');
-    assert.equal(conflictStatic.ok, false);
-    if (!conflictStatic.ok) assert.ok(conflictStatic.error.includes('冲突'));
+    expect(conflictStatic.ok).toBe(false);
+    if (!conflictStatic.ok) expect(conflictStatic.error.includes('冲突')).toBeTruthy();
 
     const draft = {
       ...preset,
@@ -758,13 +711,13 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
       authorInviteInviterMode: 'lark_cli_user' as const,
       authorInviteInviterProfile: 'team_profile',
     };
-    assert.equal(validateRuleDraft(draft, [], null), null);
-    assert.equal(countCustomizedAdvancedFields(draft), 2);
+    expect(validateRuleDraft(draft, [], null)).toBe(null);
+    expect(countCustomizedAdvancedFields(draft)).toBe(2);
 
     // Lossless round-trip: draft -> rule -> validate -> draft -> rule
     const validated = validateRepoRule(draftToRule(draft), 0);
     const roundTripped = validateRepoRule(draftToRule(ruleToDraft(validated)), 0);
-    assert.deepEqual(roundTripped, validated);
+    expect(roundTripped).toEqual(validated);
 
     // Enabling authorInvite with zero sources yields friendly error
     const missingSourceErr = validateRuleDraft(
@@ -776,27 +729,27 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
       [],
       null,
     );
-    assert.ok(missingSourceErr?.includes('至少配置一种名单源'));
+    expect(missingSourceErr?.includes('至少配置一种名单源')).toBeTruthy();
 
     // Status badges for PR groups diagnostics table
-    assert.equal(formatAuthorInviteStatusLabel({ status: 'invited', login: 'alice', updatedAt: '' })?.tone, 'ok');
-    assert.equal(formatAuthorInviteStatusLabel({ status: 'conflict', login: 'alice', updatedAt: '' })?.tone, 'err');
-    assert.equal(formatAuthorInviteStatusLabel({ status: 'failed', login: 'alice', updatedAt: '' })?.tone, 'warn');
-    assert.equal(formatAuthorInviteStatusLabel({ status: 'not_in_roster', login: 'alice', updatedAt: '' })?.tone, 'muted');
+    expect(formatAuthorInviteStatusLabel({ status: 'invited', login: 'alice', updatedAt: '' })?.tone).toBe('ok');
+    expect(formatAuthorInviteStatusLabel({ status: 'conflict', login: 'alice', updatedAt: '' })?.tone).toBe('err');
+    expect(formatAuthorInviteStatusLabel({ status: 'failed', login: 'alice', updatedAt: '' })?.tone).toBe('warn');
+    expect(formatAuthorInviteStatusLabel({ status: 'not_in_roster', login: 'alice', updatedAt: '' })?.tone).toBe('muted');
 
     // [P2-3] Lossless resolverCommand.args round-trip (empty strings, leading/trailing spaces, embedded newlines, leading `[`)
-    assert.equal(formatResolverArgsText(['--format', 'json']), '--format\njson');
-    assert.deepEqual(parseResolverArgsText('--format\njson'), { ok: true, value: ['--format', 'json'] });
+    expect(formatResolverArgsText(['--format', 'json'])).toBe('--format\njson');
+    expect(parseResolverArgsText('--format\njson')).toEqual({ ok: true, value: ['--format', 'json'] });
 
     const trickyArgs = ['--sep', '  padded  ', '', 'line1\nline2', '[raw]'];
     const encoded = formatResolverArgsText(trickyArgs);
-    assert.ok(encoded.startsWith('['), 'Args with whitespace/empty/newlines must encode as JSON array');
-    assert.deepEqual(parseResolverArgsText(encoded), { ok: true, value: trickyArgs });
+    expect(encoded.startsWith('['), 'Args with whitespace/empty/newlines must encode as JSON array').toBeTruthy();
+    expect(parseResolverArgsText(encoded)).toEqual({ ok: true, value: trickyArgs });
 
     const leadingBracketArgs = ['[first]', 'second'];
     const encodedBracket = formatResolverArgsText(leadingBracketArgs);
-    assert.ok(encodedBracket.startsWith('['), 'First arg starting with "[" must encode as JSON array');
-    assert.deepEqual(parseResolverArgsText(encodedBracket), { ok: true, value: leadingBracketArgs });
+    expect(encodedBracket.startsWith('['), 'First arg starting with "[" must encode as JSON array').toBeTruthy();
+    expect(parseResolverArgsText(encodedBracket)).toEqual({ ok: true, value: leadingBracketArgs });
 
     const ruleWithTrickyArgs = validateRepoRule(
       makeRule({
@@ -824,8 +777,8 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
       0,
     );
     const trickyDraft = ruleToDraft(ruleWithTrickyArgs);
-    assert.equal(validateRuleDraft(trickyDraft, [], null), null);
-    assert.deepEqual(validateRepoRule(draftToRule(trickyDraft), 0), ruleWithTrickyArgs);
+    expect(validateRuleDraft(trickyDraft, [], null)).toBe(null);
+    expect(validateRepoRule(draftToRule(trickyDraft), 0)).toEqual(ruleWithTrickyArgs);
 
     // Malformed JSON array in resolverArgs rejected by client validation with friendly Chinese error
     const badJsonArgsErr = validateRuleDraft(
@@ -839,6 +792,6 @@ describe('Schema & Dashboard validation for shareLinkCommentTemplate and authorI
       [],
       null,
     );
-    assert.ok(badJsonArgsErr?.includes('JSON 数组格式无效'));
+    expect(badJsonArgsErr?.includes('JSON 数组格式无效')).toBeTruthy();
   });
 });

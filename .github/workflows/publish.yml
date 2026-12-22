@@ -41,13 +41,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
 
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: bun install --frozen-lockfile
 
       - name: Build and test
-        run: npm test
+        run: bun run test
 
       - name: Pack tarball and generate SRI sha512
         id: pack
@@ -146,7 +150,6 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-          cache: npm
 
       - name: Upgrade npm for OIDC Trusted Publishing
         # Node 22 ships npm 10.x which does not support OIDC token exchange.
@@ -154,12 +157,18 @@ jobs:
           npm install -g npm@^11.5.1
           npm --version
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: bun install --frozen-lockfile
 
       - name: Build and test
-        run: npm test
+        run: bun run test
 
       - name: Publish to npm
         # Uses npm Trusted Publishing (OIDC) without a long-lived NPM_TOKEN.
+        # prepublishOnly runs `bun run test`, so Bun must be on PATH above.
         run: npm publish --access public --provenance

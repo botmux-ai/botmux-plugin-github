@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,8 +66,7 @@ function makePr(overrides: Partial<PullRequestInfo> = {}): PullRequestInfo {
 describe('Config validation & write-only secret tri-state merging', () => {
   it('enforces creatorBotAppId !== kickoffBotAppId and valid repo slugs', () => {
     const base = createDefaultConfig();
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(base, {
           repos: [
             makeRule({
@@ -76,17 +74,12 @@ describe('Config validation & write-only secret tri-state merging', () => {
               kickoffBotAppId: 'cli_samebot',
             }),
           ],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
 
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(base, {
           repos: [makeRule({ repo: '../escape/repo' })],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
   });
 
   it('preserves write-only secrets on partial updates, rejects masked sentinels, clears explicitly, and drops proxy password on proxy host change', () => {
@@ -97,72 +90,63 @@ describe('Config validation & write-only secret tri-state merging', () => {
     });
 
     const redacted = redactConfig(initial);
-    assert.equal(redacted.github.hasPat, true);
-    assert.equal(redacted.proxy.hasPassword, true);
-    assert.equal(redacted.webhook.hasSecret, true);
-    assert.ok(!JSON.stringify(redacted).includes('github_pat_liveTokenValue'));
-    assert.ok(!JSON.stringify(redacted).includes('proxy-a-password'));
-    assert.ok(!JSON.stringify(redacted).includes('whsec_A1b2C3'));
+    expect(redacted.github.hasPat).toBe(true);
+    expect(redacted.proxy.hasPassword).toBe(true);
+    expect(redacted.webhook.hasSecret).toBe(true);
+    expect(!JSON.stringify(redacted).includes('github_pat_liveTokenValue')).toBeTruthy();
+    expect(!JSON.stringify(redacted).includes('proxy-a-password')).toBeTruthy();
+    expect(!JSON.stringify(redacted).includes('whsec_A1b2C3')).toBeTruthy();
 
     // Partial unrelated update preserves all stored secrets
     const updated = applyConfigPatch(initial, {
       service: { pollIntervalSec: 45 },
     });
-    assert.equal(updated.github.pat, initial.github.pat);
-    assert.equal(updated.proxy.password, 'proxy-a-password');
-    assert.equal(updated.webhook.secret, initial.webhook.secret);
+    expect(updated.github.pat).toBe(initial.github.pat);
+    expect(updated.proxy.password).toBe('proxy-a-password');
+    expect(updated.webhook.secret).toBe(initial.webhook.secret);
 
     // Masked placeholder rejected
-    assert.throws(
-      () => applyConfigPatch(updated, { github: { pat: '[REDACTED]' } }),
-      ConfigValidationError,
-    );
+    expect(() => applyConfigPatch(updated, { github: { pat: '[REDACTED]' } })).toThrow(ConfigValidationError);
 
     // Proxy host change automatically drops stored proxy-a password!
     const changedProxy = applyConfigPatch(updated, {
       proxy: { url: 'http://proxy-b.example.com:8080' },
     });
-    assert.equal(changedProxy.proxy.password, undefined);
-    assert.equal(changedProxy.proxy.username, undefined);
+    expect(changedProxy.proxy.password).toBe(undefined);
+    expect(changedProxy.proxy.username).toBe(undefined);
 
     // Explicit clear removes PAT
     const cleared = applyConfigPatch(changedProxy, {
       github: { clearPat: true },
     });
-    assert.equal(cleared.github.pat, undefined);
-    assert.equal(redactConfig(cleared).github.hasPat, false);
+    expect(cleared.github.pat).toBe(undefined);
+    expect(redactConfig(cleared).github.hasPat).toBe(false);
 
     // Changing github.apiBaseUrl origin MUST automatically drop stored PAT & App private key!
     const movedOrigin = applyConfigPatch(initial, {
       github: { apiBaseUrl: 'https://ghes.other-origin.example/api/v3' },
     });
-    assert.equal(movedOrigin.github.pat, undefined, 'Stored PAT must drop on apiBaseUrl origin change');
-    assert.equal(movedOrigin.github.app.privateKeyPem, undefined);
+    expect(movedOrigin.github.pat, 'Stored PAT must drop on apiBaseUrl origin change').toBe(undefined);
+    expect(movedOrigin.github.app.privateKeyPem).toBe(undefined);
 
     // Embedded credentials in malformed proxy URL must STILL fail closed (not be stripped first!)
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           proxy: { url: 'http://user:pass@proxy.local:8080/bad-path?x=1' },
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
 
     // Bad percent encoding in proxy URL must return ConfigValidationError, not uncaught URIError
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           proxy: { url: 'http://user:%ZZ@proxy.local:8080' },
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
 
     // IPv6 proxy URL with credentials must NOT double-bracket!
     const ipv6Proxy = applyConfigPatch(createDefaultConfig(), {
       proxy: { url: 'http://u:p@[::1]:8080' },
     });
-    assert.equal(ipv6Proxy.proxy.url, 'http://[::1]:8080');
-    assert.equal(redactConfig(ipv6Proxy).proxy.url, 'http://[::1]:8080');
+    expect(ipv6Proxy.proxy.url).toBe('http://[::1]:8080');
+    expect(redactConfig(ipv6Proxy).proxy.url).toBe('http://[::1]:8080');
   });
 
   it('validates new optional RepoRule fields (mentionKickoffOnNewCommit, newCommitPromptTemplate, existingGroupPrefixTemplate) with full v0.1.0 backward compatibility', () => {
@@ -170,9 +154,9 @@ describe('Config validation & write-only secret tri-state merging', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],
     });
-    assert.equal(legacy.repos[0]?.mentionKickoffOnNewCommit, undefined);
-    assert.equal(legacy.repos[0]?.newCommitPromptTemplate, undefined);
-    assert.equal(legacy.repos[0]?.existingGroupPrefixTemplate, undefined);
+    expect(legacy.repos[0]?.mentionKickoffOnNewCommit).toBe(undefined);
+    expect(legacy.repos[0]?.newCommitPromptTemplate).toBe(undefined);
+    expect(legacy.repos[0]?.existingGroupPrefixTemplate).toBe(undefined);
 
     // Valid new fields normalize cleanly
     const enhanced = applyConfigPatch(createDefaultConfig(), {
@@ -185,12 +169,9 @@ describe('Config validation & write-only secret tri-state merging', () => {
         }),
       ],
     });
-    assert.equal(enhanced.repos[0]?.mentionKickoffOnNewCommit, true);
-    assert.equal(
-      enhanced.repos[0]?.newCommitPromptTemplate,
-      'Please re-review {{repo}}#{{prNumber}} ({{shortHeadSha}})',
-    );
-    assert.equal(enhanced.repos[0]?.existingGroupPrefixTemplate, 'pr {{prNumber}}');
+    expect(enhanced.repos[0]?.mentionKickoffOnNewCommit).toBe(true);
+    expect(enhanced.repos[0]?.newCommitPromptTemplate).toBe('Please re-review {{repo}}#{{prNumber}} ({{shortHeadSha}})');
+    expect(enhanced.repos[0]?.existingGroupPrefixTemplate).toBe('pr {{prNumber}}');
 
     // Blank strings & false normalize away cleanly
     const cleared = applyConfigPatch(createDefaultConfig(), {
@@ -202,9 +183,9 @@ describe('Config validation & write-only secret tri-state merging', () => {
         }),
       ],
     });
-    assert.equal(cleared.repos[0]?.mentionKickoffOnNewCommit, undefined);
-    assert.equal(cleared.repos[0]?.newCommitPromptTemplate, undefined);
-    assert.equal(cleared.repos[0]?.existingGroupPrefixTemplate, undefined);
+    expect(cleared.repos[0]?.mentionKickoffOnNewCommit).toBe(undefined);
+    expect(cleared.repos[0]?.newCommitPromptTemplate).toBe(undefined);
+    expect(cleared.repos[0]?.existingGroupPrefixTemplate).toBe(undefined);
 
     // Invalid existingGroupPrefixTemplate patterns fail closed with ConfigValidationError
     for (const badPrefix of [
@@ -214,40 +195,30 @@ describe('Config validation & write-only secret tri-state merging', () => {
       'pr {{prNumber}} {{title}}',
       'pr {{prNumber}}\nmultiline',
     ]) {
-      assert.throws(
-        () =>
+      expect(() =>
           applyConfigPatch(createDefaultConfig(), {
             repos: [makeRule({ existingGroupPrefixTemplate: badPrefix })],
-          }),
-        ConfigValidationError,
-        `Expected ConfigValidationError for bad prefix "${badPrefix}"`,
-      );
+          }), `Expected ConfigValidationError for bad prefix "${badPrefix}"`).toThrow(ConfigValidationError);
     }
 
     // Wrong types fail closed
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ mentionKickoffOnNewCommit: 'true' as unknown as boolean })],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ newCommitPromptTemplate: 'bad\0nul' })],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
   });
 
   it('validates auto-dismiss defaults, bounds, and worktree cleanup policy without changing legacy behavior', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],
     }).repos[0]!;
-    assert.equal(legacy.autoDismissOnClose, false);
-    assert.equal(legacy.dismissDelayMinutes, 0);
-    assert.equal(legacy.cleanupWorktreesOnDismiss, 'none');
+    expect(legacy.autoDismissOnClose).toBe(false);
+    expect(legacy.dismissDelayMinutes).toBe(0);
+    expect(legacy.cleanupWorktreesOnDismiss).toBe('none');
 
     const configured = applyConfigPatch(createDefaultConfig(), {
       repos: [
@@ -258,44 +229,34 @@ describe('Config validation & write-only secret tri-state merging', () => {
         }),
       ],
     }).repos[0]!;
-    assert.equal(configured.autoDismissOnClose, true);
-    assert.equal(configured.dismissDelayMinutes, 10);
-    assert.equal(configured.cleanupWorktreesOnDismiss, 'clean-only');
-    assert.equal(redactConfig(createDefaultConfig()).repos.length, 0);
+    expect(configured.autoDismissOnClose).toBe(true);
+    expect(configured.dismissDelayMinutes).toBe(10);
+    expect(configured.cleanupWorktreesOnDismiss).toBe('clean-only');
+    expect(redactConfig(createDefaultConfig()).repos.length).toBe(0);
 
     for (const delay of [-1, 1.5, 1441, '5', null]) {
-      assert.throws(
-        () =>
+      expect(() =>
           applyConfigPatch(createDefaultConfig(), {
             repos: [
               makeRule({ dismissDelayMinutes: delay as unknown as number }),
             ],
-          }),
-        ConfigValidationError,
-        `invalid dismissDelayMinutes: ${String(delay)}`,
-      );
+          }), `invalid dismissDelayMinutes: ${String(delay)}`).toThrow(ConfigValidationError);
     }
     for (const invalid of ['true', 1, null]) {
-      assert.throws(
-        () =>
+      expect(() =>
           applyConfigPatch(createDefaultConfig(), {
             repos: [makeRule({ autoDismissOnClose: invalid as unknown as boolean })],
-          }),
-        ConfigValidationError,
-      );
+          })).toThrow(ConfigValidationError);
     }
     for (const invalid of ['all', 'dirty', true, null]) {
-      assert.throws(
-        () =>
+      expect(() =>
           applyConfigPatch(createDefaultConfig(), {
             repos: [
               makeRule({
                 cleanupWorktreesOnDismiss: invalid as unknown as 'none' | 'clean-only',
               }),
             ],
-          }),
-        ConfigValidationError,
-      );
+          })).toThrow(ConfigValidationError);
     }
   });
 
@@ -303,7 +264,7 @@ describe('Config validation & write-only secret tri-state merging', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],
     });
-    assert.deepEqual(legacy.repos[0]?.ignoreCommitAuthors, []);
+    expect(legacy.repos[0]?.ignoreCommitAuthors).toEqual([]);
 
     const configured = applyConfigPatch(createDefaultConfig(), {
       repos: [
@@ -319,64 +280,55 @@ describe('Config validation & write-only secret tri-state merging', () => {
         }),
       ],
     });
-    assert.deepEqual(configured.repos[0]?.ignoreCommitAuthors, [
+    expect(configured.repos[0]?.ignoreCommitAuthors).toEqual([
       'review-bot',
       'Review Bot',
       'bot@example.invalid',
     ]);
 
     const redacted = redactConfig(configured);
-    assert.deepEqual(redacted.repos[0]?.ignoreCommitAuthors, [
+    expect(redacted.repos[0]?.ignoreCommitAuthors).toEqual([
       'review-bot',
       'Review Bot',
       'bot@example.invalid',
     ]);
     redacted.repos[0]?.ignoreCommitAuthors?.push('another-bot');
-    assert.deepEqual(configured.repos[0]?.ignoreCommitAuthors, [
+    expect(configured.repos[0]?.ignoreCommitAuthors).toEqual([
       'review-bot',
       'Review Bot',
       'bot@example.invalid',
     ]);
 
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [
             makeRule({ ignoreCommitAuthors: 'review-bot' as unknown as string[] }),
           ],
-        }),
-      ConfigValidationError,
-    );
-    assert.throws(
-      () =>
+        })).toThrow(ConfigValidationError);
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ ignoreCommitAuthors: ['review-bot', 42 as unknown as string] })],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
   });
 
   it('validates metadataMode ("none" | "compact" | "xml") with backward-compatible omission and preserves it in redacted config', () => {
     const legacy = applyConfigPatch(createDefaultConfig(), {
       repos: [makeRule()],
     });
-    assert.equal(legacy.repos[0]?.metadataMode, undefined);
+    expect(legacy.repos[0]?.metadataMode).toBe(undefined);
 
     for (const mode of ['none', 'compact', 'xml'] as const) {
       const cfg = applyConfigPatch(createDefaultConfig(), {
         repos: [makeRule({ metadataMode: mode })],
       });
-      assert.equal(cfg.repos[0]?.metadataMode, mode);
-      assert.equal(redactConfig(cfg).repos[0]?.metadataMode, mode);
+      expect(cfg.repos[0]?.metadataMode).toBe(mode);
+      expect(redactConfig(cfg).repos[0]?.metadataMode).toBe(mode);
     }
 
-    assert.throws(
-      () =>
+    expect(() =>
         applyConfigPatch(createDefaultConfig(), {
           repos: [makeRule({ metadataMode: 'full' as unknown as 'xml' })],
-        }),
-      ConfigValidationError,
-    );
+        })).toThrow(ConfigValidationError);
   });
 });
 
@@ -386,25 +338,13 @@ describe('Repository rule matcher', () => {
       authorAllowlist: ['octocat'],
       labelAllowlist: ['backend'],
     });
-    assert.equal(evaluateRepoRule(rule, makePr(), 'opened').matched, true);
-    assert.equal(evaluateRepoRule(rule, makePr({ draft: true }), 'opened').matched, false);
-    assert.equal(evaluateRepoRule(rule, makePr({ baseBranch: 'dev' }), 'opened').matched, false);
-    assert.equal(
-      evaluateRepoRule(rule, makePr({ author: 'Dependabot[bot]' }), 'opened').matched,
-      false,
-    );
-    assert.equal(
-      evaluateRepoRule(rule, makePr({ labels: ['Backend', 'WIP'] }), 'opened').matched,
-      false,
-    );
-    assert.equal(
-      evaluateRepoRule(makeRule({ triggerOn: ['ready_for_review'] }), makePr(), 'opened').matched,
-      false,
-    );
-    assert.equal(
-      evaluateRepoRule(makeRule({ triggerOn: ['ready_for_review'] }), makePr(), 'ready_for_review').matched,
-      true,
-    );
+    expect(evaluateRepoRule(rule, makePr(), 'opened').matched).toBe(true);
+    expect(evaluateRepoRule(rule, makePr({ draft: true }), 'opened').matched).toBe(false);
+    expect(evaluateRepoRule(rule, makePr({ baseBranch: 'dev' }), 'opened').matched).toBe(false);
+    expect(evaluateRepoRule(rule, makePr({ author: 'Dependabot[bot]' }), 'opened').matched).toBe(false);
+    expect(evaluateRepoRule(rule, makePr({ labels: ['Backend', 'WIP'] }), 'opened').matched).toBe(false);
+    expect(evaluateRepoRule(makeRule({ triggerOn: ['ready_for_review'] }), makePr(), 'opened').matched).toBe(false);
+    expect(evaluateRepoRule(makeRule({ triggerOn: ['ready_for_review'] }), makePr(), 'ready_for_review').matched).toBe(true);
   });
 });
 
@@ -433,9 +373,9 @@ describe('Atomic StateStore & redacted event log', () => {
       });
 
       const st = await fsp.stat(store.statePath);
-      assert.equal(st.mode & 0o777, 0o600);
+      expect(st.mode & 0o777).toBe(0o600);
       const loaded = await store.load();
-      assert.equal(loaded.prGroups['acme/app#10']?.chatId, 'oc_123456');
+      expect(loaded.prGroups['acme/app#10']?.chatId).toBe('oc_123456');
 
       await store.appendEvent({
         level: 'error',
@@ -443,8 +383,8 @@ describe('Atomic StateStore & redacted event log', () => {
         message: `Auth error with token ${secret}`,
       });
       const eventsRaw = await fsp.readFile(store.eventLogPath, 'utf8');
-      assert.ok(!eventsRaw.includes(secret), 'events.jsonl must redact secrets');
-      assert.ok(eventsRaw.includes('[REDACTED]'));
+      expect(!eventsRaw.includes(secret), 'events.jsonl must redact secrets').toBeTruthy();
+      expect(eventsRaw.includes('[REDACTED]')).toBeTruthy();
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }

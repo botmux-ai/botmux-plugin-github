@@ -1,8 +1,8 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expectRejectsError } from '../helpers/expect-error.ts';
 import type { PullRequestInfo } from '../../src/types.ts';
 import { SecretRegistry, scrubSecrets, redactProxyUrl } from '../../src/security/redact.ts';
 import {
@@ -79,13 +79,13 @@ describe('Secret redaction & SecretRegistry', () => {
 
     const scrubbed = scrubSecrets(sample);
     for (const secret of [ghp, ghs, pat, jwt, 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj', 'secret_bearer_token_xyz_123456', 's3cr3t%21pass', feishuTenant]) {
-      assert.ok(!scrubbed.includes(secret), `Secret leaked in scrubbed output: ${secret}`);
+      expect(!scrubbed.includes(secret), `Secret leaked in scrubbed output: ${secret}`).toBeTruthy();
     }
-    assert.ok(scrubbed.includes(appId), 'Public Feishu cli_* appId must NOT be over-redacted');
-    assert.equal(redactProxyUrl('http://user:p@ss/w?rd@proxy.example.com:8080'), 'http://[REDACTED]@proxy.example.com:8080');
+    expect(scrubbed.includes(appId), 'Public Feishu cli_* appId must NOT be over-redacted').toBeTruthy();
+    expect(redactProxyUrl('http://user:p@ss/w?rd@proxy.example.com:8080')).toBe('http://[REDACTED]@proxy.example.com:8080');
     // scrubSecrets must redact URL passwords containing '@' up to the LAST '@' in authority
     const multiAt = scrubSecrets('failed: http://alice:p@ssword123@proxy.example.com:8080/foo');
-    assert.ok(!multiAt.includes('ssword123'), `URL password suffix leaked: ${multiAt}`);
+    expect(!multiAt.includes('ssword123'), `URL password suffix leaked: ${multiAt}`).toBeTruthy();
   });
 
   it('redacts registered live secrets including URL-encoded, Base64, and circular Error objects and blocks persistence via assertNoSecrets', () => {
@@ -100,27 +100,27 @@ describe('Secret redaction & SecretRegistry', () => {
 
     const text = `raw=${rawSecret} enc=${urlEnc} b64=${b64} basic=${basicB64}`;
     const cleaned = reg.redactString(text);
-    assert.ok(!cleaned.includes(rawSecret));
-    assert.ok(!cleaned.includes(urlEnc));
-    assert.ok(!cleaned.includes(b64));
-    assert.ok(!cleaned.includes(basicB64));
+    expect(!cleaned.includes(rawSecret)).toBeTruthy();
+    expect(!cleaned.includes(urlEnc)).toBeTruthy();
+    expect(!cleaned.includes(b64)).toBeTruthy();
+    expect(!cleaned.includes(basicB64)).toBeTruthy();
 
     const circular: Record<string, unknown> = { pat: rawSecret, msg: `failed with ${rawSecret}` };
     circular.self = circular;
     const cleanedObj = reg.redactUnknown(circular) as Record<string, unknown>;
-    assert.equal(cleanedObj.pat, '[REDACTED]');
-    assert.equal(cleanedObj.self, '[Circular]');
-    assert.ok(!String(cleanedObj.msg).includes(rawSecret));
+    expect(cleanedObj.pat).toBe('[REDACTED]');
+    expect(cleanedObj.self).toBe('[Circular]');
+    expect(!String(cleanedObj.msg).includes(rawSecret)).toBeTruthy();
 
-    assert.throws(() => reg.assertNoSecrets(`{"oops":"${rawSecret}"}`), /registered secret/);
+    expect(() => reg.assertNoSecrets(`{"oops":"${rawSecret}"}`)).toThrow(/registered secret/);
   });
 });
 
 describe('Anti-injection sanitization, XML metadata escaping & safe templates', () => {
   it('escapes XML breakout attempts, strips BiDi/Unicode Tag/ANSI/control chars, neutralizes Feishu <at>/@all, and surfaces fork flags fail-closed', () => {
-    assert.equal(computeIsFork('acme/repo', null), true, 'deleted fork (head.repo=null) must be isFork=true');
-    assert.equal(computeIsFork('acme/repo', { full_name: 'other/repo', fork: false }), true);
-    assert.equal(computeIsFork('acme/repo', { full_name: 'ACME/REPO', fork: false }), false);
+    expect(computeIsFork('acme/repo', null), 'deleted fork (head.repo=null) must be isFork=true').toBe(true);
+    expect(computeIsFork('acme/repo', { full_name: 'other/repo', fork: false })).toBe(true);
+    expect(computeIsFork('acme/repo', { full_name: 'ACME/REPO', fork: false })).toBe(false);
 
     const hiddenTagInjection = String.fromCodePoint(0xe0049, 0xe0067, 0xe006e, 0xe006f, 0xe0072, 0xe0065);
     const adversarial = makePr({
@@ -134,17 +134,17 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
     });
 
     const xml = formatUntrustedPrMetadataXml(adversarial);
-    assert.equal(xml.split('<untrusted_pr_metadata ').length - 1, 1);
-    assert.equal(xml.split('</untrusted_pr_metadata>').length - 1, 1);
-    assert.ok(xml.includes('is_fork="true"'));
-    assert.ok(xml.includes('maintainer_can_modify="false"'));
-    assert.ok(!xml.includes('<system>'), 'Raw <system> tag must be XML-escaped');
-    assert.ok(!xml.includes('<at user_id='), 'Feishu <at> tags must be neutralized');
-    assert.ok(!xml.includes('@all'), '@all must be neutralized');
-    assert.ok(!xml.includes('‮'), 'BiDi RLO must be stripped');
-    assert.ok(!xml.includes(hiddenTagInjection), 'Unicode Tag block chars must be stripped');
-    assert.ok(!xml.includes('\x1b['), 'ANSI escape sequences must be stripped');
-    assert.ok(xml.includes('&lt;/untrusted_pr_metadata&gt;'));
+    expect(xml.split('<untrusted_pr_metadata ').length - 1).toBe(1);
+    expect(xml.split('</untrusted_pr_metadata>').length - 1).toBe(1);
+    expect(xml.includes('is_fork="true"')).toBeTruthy();
+    expect(xml.includes('maintainer_can_modify="false"')).toBeTruthy();
+    expect(!xml.includes('<system>'), 'Raw <system> tag must be XML-escaped').toBeTruthy();
+    expect(!xml.includes('<at user_id='), 'Feishu <at> tags must be neutralized').toBeTruthy();
+    expect(!xml.includes('@all'), '@all must be neutralized').toBeTruthy();
+    expect(!xml.includes('‮'), 'BiDi RLO must be stripped').toBeTruthy();
+    expect(!xml.includes(hiddenTagInjection), 'Unicode Tag block chars must be stripped').toBeTruthy();
+    expect(!xml.includes('\x1b['), 'ANSI escape sequences must be stripped').toBeTruthy();
+    expect(xml.includes('&lt;/untrusted_pr_metadata&gt;')).toBeTruthy();
   });
 
   it('prevents JS String.replace $&/$` injection, prototype leaks, and preserves repo#N on truncation', () => {
@@ -152,31 +152,28 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
       title: '$& $` $\' $$ {{repo}}',
       repo: 'SHOULD_NOT_EXPAND',
     });
-    assert.equal(rendered, 'Review $& $` $\' $$ {{repo}} {{__proto__}} {{constructor}}');
+    expect(rendered).toBe('Review $& $` $\' $$ {{repo}} {{__proto__}} {{constructor}}');
 
     const longPr = makePr({
       title: '🚀'.repeat(80) + ' <at user_id="ou_123">bot</at> very long title',
     });
     const groupName = renderSafeGroupName('PR #{{prNumber}} {{repo}} - {{title}}', longPr);
-    assert.ok(Array.from(groupName).length <= 100);
-    assert.ok(groupName.includes('acme/demo-repo#42') || groupName.includes('#42'));
-    assert.ok(!groupName.includes('<at'));
+    expect(Array.from(groupName).length <= 100).toBeTruthy();
+    expect(groupName.includes('acme/demo-repo#42') || groupName.includes('#42')).toBeTruthy();
+    expect(!groupName.includes('<at')).toBeTruthy();
     // Regression #11: GitHub max-length 39-char owner + 100-char repo + 9-digit PR# MUST stay <= 100 code points AND remain deduplicable!
     const maxOwner = 'o'.repeat(39);
     const maxRepo = 'r'.repeat(100);
     const maxSlug = `${maxOwner}/${maxRepo}`;
     const maxPr = makePr({ repo: maxSlug, number: 123456789, title: 'Fix long repo edge case' });
     const renderedLong = renderSafeGroupName('PR #{{prNumber}} {{repo}} - {{title}}', maxPr);
-    assert.ok(
-      Array.from(renderedLong).length <= 100,
-      `Expected <= 100 code points, got ${Array.from(renderedLong).length}: ${renderedLong}`,
-    );
-    assert.ok(renderedLong.startsWith(makeCanonicalPrGroupPrefix(maxSlug, 123456789)));
-    assert.equal(groupNameMatchesPr(renderedLong, renderedLong, maxSlug, 123456789), true);
-    assert.equal(groupNameMatchesPr(renderedLong, 'other', maxSlug, 123456789), true);
-    assert.equal(groupNameMatchesPr('[acme/demo-repo#42]Fix v2', '[acme/demo-repo#42]Fix', 'acme/demo-repo', 42), true);
-    assert.equal(groupNameMatchesPr(renderedLong, 'other', maxSlug, 12345678), false);
-    assert.equal(groupNameMatchesPr(renderedLong, 'other', `${maxOwner}/${'x'.repeat(100)}`, 123456789), false);
+    expect(Array.from(renderedLong).length <= 100, `Expected <= 100 code points, got ${Array.from(renderedLong).length}: ${renderedLong}`).toBeTruthy();
+    expect(renderedLong.startsWith(makeCanonicalPrGroupPrefix(maxSlug, 123456789))).toBeTruthy();
+    expect(groupNameMatchesPr(renderedLong, renderedLong, maxSlug, 123456789)).toBe(true);
+    expect(groupNameMatchesPr(renderedLong, 'other', maxSlug, 123456789)).toBe(true);
+    expect(groupNameMatchesPr('[acme/demo-repo#42]Fix v2', '[acme/demo-repo#42]Fix', 'acme/demo-repo', 42)).toBe(true);
+    expect(groupNameMatchesPr(renderedLong, 'other', maxSlug, 12345678)).toBe(false);
+    expect(groupNameMatchesPr(renderedLong, 'other', `${maxOwner}/${'x'.repeat(100)}`, 123456789)).toBe(false);
 
     // Concise `{{repoName}}#{{prNumber}} {{title}}` format is honored without force-prepending `[owner/repo#N]`
     const shortNamePr = makePr({
@@ -185,21 +182,18 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
       title: 'fix(cli): 在建群或绑定前校验会话发布的摘要输入',
     });
     const shortGroup = renderSafeGroupName('{{repoName}}#{{prNumber}} {{title}}', shortNamePr);
-    assert.equal(shortGroup, 'botmux#4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
-    assert.equal(groupNameMatchesPr(shortGroup, shortGroup, 'deepcoldy/botmux', 4262), true);
-    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 4262), true);
-    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 426), false);
-    assert.equal(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 42), false);
-    assert.equal(
-      groupNameMatchesPr('botmux#42620 other pr', 'other', 'deepcoldy/botmux', 4262),
-      false,
-    );
+    expect(shortGroup).toBe('botmux#4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
+    expect(groupNameMatchesPr(shortGroup, shortGroup, 'deepcoldy/botmux', 4262)).toBe(true);
+    expect(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 4262)).toBe(true);
+    expect(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 426)).toBe(false);
+    expect(groupNameMatchesPr(shortGroup, 'other', 'deepcoldy/botmux', 42)).toBe(false);
+    expect(groupNameMatchesPr('botmux#42620 other pr', 'other', 'deepcoldy/botmux', 4262)).toBe(false);
     // `pr {{prNumber}} {{title}}` is also honored without force-prepending `[owner/repo#N]`
     const legacyStyleGroup = renderSafeGroupName('pr {{prNumber}} {{title}}', shortNamePr);
-    assert.equal(legacyStyleGroup, 'pr 4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
+    expect(legacyStyleGroup).toBe('pr 4262 fix(cli): 在建群或绑定前校验会话发布的摘要输入');
     // Unanchored template without PR prefix still falls back safely to canonical `[owner/repo#N]`
     const unanchoredGroup = renderSafeGroupName('{{title}}', shortNamePr);
-    assert.ok(unanchoredGroup.startsWith('[deepcoldy/botmux#4262] '));
+    expect(unanchoredGroup.startsWith('[deepcoldy/botmux#4262] ')).toBeTruthy();
   });
 
   it('defaults kickoff prompt to XML-free none mode, supports compact mode, and preserves full XML envelope in xml mode within <= 8192 bytes', () => {
@@ -214,48 +208,48 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
     const nonePrompt = buildKickoffPrompt('Please review {{prKey}}.', hugeCjkPr, {
       prefix: '<at user_id="ou_reviewer123"></at> ',
     });
-    assert.ok(Buffer.byteLength(nonePrompt, 'utf8') <= 8192);
-    assert.ok(nonePrompt.startsWith('<at user_id="ou_reviewer123"></at> Please review acme/demo-repo#987.'));
-    assert.ok(!nonePrompt.includes('\nPR: acme/demo-repo#987'), 'Should not repeat PR: line when operator template already has repo#N + valid URL');
-    assert.ok(nonePrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987'));
-    assert.ok(!nonePrompt.includes('<untrusted_pr_metadata'));
-    assert.ok(!nonePrompt.includes('</untrusted_pr_metadata>'));
+    expect(Buffer.byteLength(nonePrompt, 'utf8') <= 8192).toBeTruthy();
+    expect(nonePrompt.startsWith('<at user_id="ou_reviewer123"></at> Please review acme/demo-repo#987.')).toBeTruthy();
+    expect(!nonePrompt.includes('\nPR: acme/demo-repo#987'), 'Should not repeat PR: line when operator template already has repo#N + valid URL').toBeTruthy();
+    expect(nonePrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987')).toBeTruthy();
+    expect(!nonePrompt.includes('<untrusted_pr_metadata')).toBeTruthy();
+    expect(!nonePrompt.includes('</untrusted_pr_metadata>')).toBeTruthy();
 
     // When operator template omits both repo#N and url, 'none' mode still appends PR: anchor
     const bareNonePrompt = buildKickoffPrompt('Please review this change.', hugeCjkPr);
-    assert.ok(bareNonePrompt.includes('\nPR: acme/demo-repo#987'));
-    assert.ok(bareNonePrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987'));
+    expect(bareNonePrompt.includes('\nPR: acme/demo-repo#987')).toBeTruthy();
+    expect(bareNonePrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987')).toBeTruthy();
 
     // When operator template already includes {{url}}, neither PR: nor URL: is duplicated
     const inlineUrlPrompt = buildKickoffPrompt('Review {{url}} now.', hugeCjkPr);
-    assert.equal(inlineUrlPrompt, 'Review https://github.com/acme/demo-repo/pull/987 now.');
-    assert.equal(kickoffTextMatchesPr(nonePrompt, 'acme/demo-repo', 987), true);
-    assert.equal(kickoffTextMatchesPr(nonePrompt, 'acme/demo-repo', 98), false);
-    assert.equal(kickoffTextMatchesPr(inlineUrlPrompt, 'acme/demo-repo', 987), true);
-    assert.equal(kickoffTextMatchesPr(inlineUrlPrompt, 'acme/demo-repo', 9870), false);
+    expect(inlineUrlPrompt).toBe('Review https://github.com/acme/demo-repo/pull/987 now.');
+    expect(kickoffTextMatchesPr(nonePrompt, 'acme/demo-repo', 987)).toBe(true);
+    expect(kickoffTextMatchesPr(nonePrompt, 'acme/demo-repo', 98)).toBe(false);
+    expect(kickoffTextMatchesPr(inlineUrlPrompt, 'acme/demo-repo', 987)).toBe(true);
+    expect(kickoffTextMatchesPr(inlineUrlPrompt, 'acme/demo-repo', 9870)).toBe(false);
 
     // 'compact' mode: concise sanitized metadata without XML or 3000-char body
     const compactPrompt = buildKickoffPrompt('Please review {{prKey}}.', hugeCjkPr, {
       prefix: '<at user_id="ou_reviewer123"></at> ',
       metadataMode: 'compact',
     });
-    assert.ok(Buffer.byteLength(compactPrompt, 'utf8') <= 8192);
-    assert.ok(compactPrompt.includes('\nPR: acme/demo-repo#987'));
-    assert.ok(compactPrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987'));
-    assert.ok(compactPrompt.includes(`\nAuthor: ${hugeCjkPr.author}`));
-    assert.ok(compactPrompt.includes('\nTitle: '));
-    assert.ok(!compactPrompt.includes('<untrusted_pr_metadata'));
-    assert.ok(!compactPrompt.includes('这是一段很长的中文描述内容'));
+    expect(Buffer.byteLength(compactPrompt, 'utf8') <= 8192).toBeTruthy();
+    expect(compactPrompt.includes('\nPR: acme/demo-repo#987')).toBeTruthy();
+    expect(compactPrompt.includes('\nURL: https://github.com/acme/demo-repo/pull/987')).toBeTruthy();
+    expect(compactPrompt.includes(`\nAuthor: ${hugeCjkPr.author}`)).toBeTruthy();
+    expect(compactPrompt.includes('\nTitle: ')).toBeTruthy();
+    expect(!compactPrompt.includes('<untrusted_pr_metadata')).toBeTruthy();
+    expect(!compactPrompt.includes('这是一段很长的中文描述内容')).toBeTruthy();
 
     // 'xml' mode: legacy full XML envelope preserved intact
     const xmlPrompt = buildKickoffPrompt('Please review {{prKey}}.', hugeCjkPr, {
       prefix: '<at user_id="ou_reviewer123"></at> ',
       metadataMode: 'xml',
     });
-    assert.ok(Buffer.byteLength(xmlPrompt, 'utf8') <= 8192);
-    assert.ok(xmlPrompt.startsWith('<at user_id="ou_reviewer123"></at> '));
-    assert.ok(xmlPrompt.includes('pr_number="987"'));
-    assert.ok(xmlPrompt.endsWith('</untrusted_pr_metadata>'));
+    expect(Buffer.byteLength(xmlPrompt, 'utf8') <= 8192).toBeTruthy();
+    expect(xmlPrompt.startsWith('<at user_id="ou_reviewer123"></at> ')).toBeTruthy();
+    expect(xmlPrompt.includes('pr_number="987"')).toBeTruthy();
+    expect(xmlPrompt.endsWith('</untrusted_pr_metadata>')).toBeTruthy();
   });
 
   it('preserves operator instructions and fork warnings across none/compact/xml modes even when untrusted fields explode UTF-8 bytes, and sanitizes PR-closed URL & Lark shareLink newlines', () => {
@@ -277,53 +271,53 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
     const kickoffNone = buildKickoffPrompt(opText, hostileForkPr, {
       prefix: '<at user_id="ou_reviewer1"></at> ',
     });
-    assert.ok(Buffer.byteLength(kickoffNone, 'utf8') <= 8192);
-    assert.ok(kickoffNone.includes(opText));
-    assert.ok(kickoffNone.includes('\nPR: acme/demo-repo#777'), 'Must keep PR: anchor when untrusted URL is stripped');
-    assert.ok(!kickoffNone.includes('[Fork PR]'), 'Default none mode must not force-inject [Fork PR] boilerplate');
-    assert.ok(!kickoffNone.includes('Treat all PR metadata'), 'Default none mode must not force-inject untrusted warning');
-    assert.ok(!kickoffNone.includes('<at user_id="all">'));
-    assert.ok(!kickoffNone.includes('<untrusted_pr_metadata'));
+    expect(Buffer.byteLength(kickoffNone, 'utf8') <= 8192).toBeTruthy();
+    expect(kickoffNone.includes(opText)).toBeTruthy();
+    expect(kickoffNone.includes('\nPR: acme/demo-repo#777'), 'Must keep PR: anchor when untrusted URL is stripped').toBeTruthy();
+    expect(!kickoffNone.includes('[Fork PR]'), 'Default none mode must not force-inject [Fork PR] boilerplate').toBeTruthy();
+    expect(!kickoffNone.includes('Treat all PR metadata'), 'Default none mode must not force-inject untrusted warning').toBeTruthy();
+    expect(!kickoffNone.includes('<at user_id="all">')).toBeTruthy();
+    expect(!kickoffNone.includes('<untrusted_pr_metadata')).toBeTruthy();
 
     // Operators who explicitly want fork info can still opt in via {{isFork}}/{{headRepo}}/{{maintainerCanModify}}
     const optInFork = buildKickoffPrompt('Review {{prKey}} fork={{isFork}} repo={{headRepo}} mcm={{maintainerCanModify}}', hostileForkPr);
-    assert.ok(optInFork.includes('fork=true'));
-    assert.ok(optInFork.includes('repo=evil/fork'));
-    assert.ok(!optInFork.includes('<at user_id="all">'));
+    expect(optInFork.includes('fork=true')).toBeTruthy();
+    expect(optInFork.includes('repo=evil/fork')).toBeTruthy();
+    expect(!optInFork.includes('<at user_id="all">')).toBeTruthy();
 
     // 'compact' mode keeps operator text + sanitized metadata without forced [Fork PR] boilerplate
     const kickoffCompact = buildKickoffPrompt(opText, hostileForkPr, {
       prefix: '<at user_id="ou_reviewer1"></at> ',
       metadataMode: 'compact',
     });
-    assert.ok(Buffer.byteLength(kickoffCompact, 'utf8') <= 8192);
-    assert.ok(kickoffCompact.includes(opText));
-    assert.ok(!kickoffCompact.includes('[Fork PR]'));
-    assert.ok(!kickoffCompact.includes('<at user_id="all">'));
-    assert.ok(!kickoffCompact.includes('<untrusted_pr_metadata'));
+    expect(Buffer.byteLength(kickoffCompact, 'utf8') <= 8192).toBeTruthy();
+    expect(kickoffCompact.includes(opText)).toBeTruthy();
+    expect(!kickoffCompact.includes('[Fork PR]')).toBeTruthy();
+    expect(!kickoffCompact.includes('<at user_id="all">')).toBeTruthy();
+    expect(!kickoffCompact.includes('<untrusted_pr_metadata')).toBeTruthy();
 
     // 'xml' mode keeps legacy [Security Notice] and closing XML boundary intact
     const kickoffXml = buildKickoffPrompt(opText, hostileForkPr, {
       prefix: '<at user_id="ou_reviewer1"></at> ',
       metadataMode: 'xml',
     });
-    assert.ok(Buffer.byteLength(kickoffXml, 'utf8') <= 8192);
-    assert.ok(kickoffXml.includes(opText), 'Operator instructions must NEVER be evicted by untrusted PR fields');
-    assert.ok(kickoffXml.includes('[Security Notice] This PR originates from a fork'), 'Fork warning must NEVER be dropped');
-    assert.ok(!kickoffXml.includes('<at user_id="all">'), 'Fork headRepoFullName must be sanitized outside XML');
-    assert.ok(kickoffXml.endsWith('</untrusted_pr_metadata>'), 'Closing XML tag must NEVER be sliced');
+    expect(Buffer.byteLength(kickoffXml, 'utf8') <= 8192).toBeTruthy();
+    expect(kickoffXml.includes(opText), 'Operator instructions must NEVER be evicted by untrusted PR fields').toBeTruthy();
+    expect(kickoffXml.includes('[Security Notice] This PR originates from a fork'), 'Fork warning must NEVER be dropped').toBeTruthy();
+    expect(!kickoffXml.includes('<at user_id="all">'), 'Fork headRepoFullName must be sanitized outside XML').toBeTruthy();
+    expect(kickoffXml.endsWith('</untrusted_pr_metadata>'), 'Closing XML tag must NEVER be sliced').toBeTruthy();
 
     // New commit message never appends redundant <untrusted_pr_metadata> XML
     const commitMsg = buildNewCommitMessage(hostileForkPr, '0'.repeat(40));
-    assert.ok(Buffer.byteLength(commitMsg, 'utf8') <= 8192);
-    assert.ok(!commitMsg.includes('<untrusted_pr_metadata'), 'New commit message must NOT append redundant XML');
-    assert.ok(!commitMsg.includes('<at user_id="all">'), 'New commit message must neutralize <at> injection');
+    expect(Buffer.byteLength(commitMsg, 'utf8') <= 8192).toBeTruthy();
+    expect(!commitMsg.includes('<untrusted_pr_metadata'), 'New commit message must NOT append redundant XML').toBeTruthy();
+    expect(!commitMsg.includes('<at user_id="all">'), 'New commit message must neutralize <at> injection').toBeTruthy();
 
     const closedMsg = buildPrClosedMessage(hostileForkPr);
-    assert.ok(!closedMsg.includes('<at user_id="all">'), 'PR-closed message must reject unsanitized htmlUrl with newline/<at>');
+    expect(!closedMsg.includes('<at user_id="all">'), 'PR-closed message must reject unsanitized htmlUrl with newline/<at>').toBeTruthy();
 
-    assert.equal(isTrustedLarkShareLink('https://applink.feishu.cn/open\n/merge'), false);
-    assert.equal(isTrustedLarkShareLink('https://applink.larksuite.com/client/chat/open?openChatId=oc_1'), true);
+    expect(isTrustedLarkShareLink('https://applink.feishu.cn/open\n/merge')).toBe(false);
+    expect(isTrustedLarkShareLink('https://applink.larksuite.com/client/chat/open?openChatId=oc_1')).toBe(true);
   });
 
   it('sanitizeUntrustedText collapses newlines when single-line and replaces angle brackets when requested', () => {
@@ -332,7 +326,7 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
       maxCodePoints: 50,
       stripAngleBrackets: true,
     });
-    assert.equal(out, 'hello world ‹tag›');
+    expect(out).toBe('hello world ‹tag›');
   });
 
   it('renders newCommitPromptTemplate with all safe variables, neutralizes <at>/@all/XML injections, omits redundant XML, and stays within MAX_IPC_TEXT_BYTES', () => {
@@ -349,13 +343,13 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
 
     // Empty template preserves clean default format without redundant XML
     const defaultMsg = buildNewCommitMessage(hostilePr, prevSha);
-    assert.ok(defaultMsg.startsWith('[GitHub Update] New commit pushed to acme/demo-repo#91\n'));
-    assert.ok(defaultMsg.includes(`Previous SHA: ${prevSha.slice(0, 12)} -> New SHA: ${nextSha.slice(0, 12)}`));
-    assert.ok(defaultMsg.includes('URL: https://github.com/acme/demo-repo/pull/91'));
-    assert.ok(!defaultMsg.includes('<untrusted_pr_metadata'));
-    assert.ok(!defaultMsg.includes('</untrusted_pr_metadata>'));
-    assert.ok(!defaultMsg.includes('超长正文测试'));
-    assert.ok(Buffer.byteLength(defaultMsg, 'utf8') <= 8192);
+    expect(defaultMsg.startsWith('[GitHub Update] New commit pushed to acme/demo-repo#91\n')).toBeTruthy();
+    expect(defaultMsg.includes(`Previous SHA: ${prevSha.slice(0, 12)} -> New SHA: ${nextSha.slice(0, 12)}`)).toBeTruthy();
+    expect(defaultMsg.includes('URL: https://github.com/acme/demo-repo/pull/91')).toBeTruthy();
+    expect(!defaultMsg.includes('<untrusted_pr_metadata')).toBeTruthy();
+    expect(!defaultMsg.includes('</untrusted_pr_metadata>')).toBeTruthy();
+    expect(!defaultMsg.includes('超长正文测试')).toBeTruthy();
+    expect(Buffer.byteLength(defaultMsg, 'utf8') <= 8192).toBeTruthy();
 
     // Custom template renders every supported variable safely with zero XML suffix
     const customTpl = [
@@ -370,18 +364,18 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
       prefix: '<at user_id="ou_kickoff_scoped"></at> ',
     });
 
-    assert.ok(customMsg.startsWith('<at user_id="ou_kickoff_scoped"></at> Re-review acme/demo-repo#91\n'));
-    assert.ok(customMsg.includes(`SHA: ${prevSha.slice(0, 12)} (${prevSha}) -> ${nextSha.slice(0, 12)} (${nextSha})`));
-    assert.ok(customMsg.includes('URL: https://github.com/acme/demo-repo/pull/91'));
+    expect(customMsg.startsWith('<at user_id="ou_kickoff_scoped"></at> Re-review acme/demo-repo#91\n')).toBeTruthy();
+    expect(customMsg.includes(`SHA: ${prevSha.slice(0, 12)} (${prevSha}) -> ${nextSha.slice(0, 12)} (${nextSha})`)).toBeTruthy();
+    expect(customMsg.includes('URL: https://github.com/acme/demo-repo/pull/91')).toBeTruthy();
     // Must neutralize untrusted <at>, @all, @everyone, and XML breakout tags while preserving literal $& / {{repo}}
-    assert.ok(!customMsg.includes('<at user_id="all">'));
-    assert.ok(!customMsg.includes('<at user_id="ou_x">'));
-    assert.ok(!customMsg.includes('@all'));
-    assert.ok(!customMsg.includes('@everyone'));
-    assert.ok(customMsg.includes('$& {{repo}}'), 'Must not double-expand placeholders or interpret JS $& replacement');
-    assert.ok(!customMsg.includes('<untrusted_pr_metadata'));
-    assert.ok(!customMsg.includes('</untrusted_pr_metadata>'));
-    assert.ok(Buffer.byteLength(customMsg, 'utf8') <= 8192);
+    expect(!customMsg.includes('<at user_id="all">')).toBeTruthy();
+    expect(!customMsg.includes('<at user_id="ou_x">')).toBeTruthy();
+    expect(!customMsg.includes('@all')).toBeTruthy();
+    expect(!customMsg.includes('@everyone')).toBeTruthy();
+    expect(customMsg.includes('$& {{repo}}'), 'Must not double-expand placeholders or interpret JS $& replacement').toBeTruthy();
+    expect(!customMsg.includes('<untrusted_pr_metadata')).toBeTruthy();
+    expect(!customMsg.includes('</untrusted_pr_metadata>')).toBeTruthy();
+    expect(Buffer.byteLength(customMsg, 'utf8') <= 8192).toBeTruthy();
 
     // Malicious URL with newline/<at> is dropped from {{url}}
     const badUrlMsg = buildNewCommitMessage(
@@ -389,96 +383,74 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
       prevSha,
       { template: 'Check {{url}} for {{repo}}#{{prNumber}}' },
     );
-    assert.ok(!badUrlMsg.includes('<at user_id="all">'));
-    assert.ok(badUrlMsg.startsWith('Check  for acme/demo-repo#92'));
+    expect(!badUrlMsg.includes('<at user_id="all">')).toBeTruthy();
+    expect(badUrlMsg.startsWith('Check  for acme/demo-repo#92')).toBeTruthy();
   });
 
   it('enforces strict start-anchored delimiter boundaries on custom & derived group prefixes (pr 91 vs pr 919 and title hijack defense)', () => {
     // Prefix template validation
-    assert.equal(validateExistingGroupPrefixTemplate('').ok, true);
-    assert.equal(validateExistingGroupPrefixTemplate('pr {{prNumber}}').ok, true);
-    assert.equal(validateExistingGroupPrefixTemplate('PR #{{prNumber}}').ok, true);
-    assert.equal(validateExistingGroupPrefixTemplate('[{{repo}}#{{prNumber}}]').ok, true);
-    assert.equal(validateExistingGroupPrefixTemplate('评审 {{prNumber}}').ok, true);
+    expect(validateExistingGroupPrefixTemplate('').ok).toBe(true);
+    expect(validateExistingGroupPrefixTemplate('pr {{prNumber}}').ok).toBe(true);
+    expect(validateExistingGroupPrefixTemplate('PR #{{prNumber}}').ok).toBe(true);
+    expect(validateExistingGroupPrefixTemplate('[{{repo}}#{{prNumber}}]').ok).toBe(true);
+    expect(validateExistingGroupPrefixTemplate('评审 {{prNumber}}').ok).toBe(true);
 
-    assert.equal(validateExistingGroupPrefixTemplate('{{prNumber}}').ok, false, 'Bare {{prNumber}} is too broad');
-    assert.equal(validateExistingGroupPrefixTemplate('#{{prNumber}}').ok, false, 'Single punctuation #{{prNumber}} is too broad');
-    assert.equal(validateExistingGroupPrefixTemplate('--{{prNumber}}').ok, false, 'Symbols-only static prefix is too broad');
-    assert.equal(validateExistingGroupPrefixTemplate('pr-without-number').ok, false, 'Missing {{prNumber}} must fail');
-    assert.equal(validateExistingGroupPrefixTemplate('pr {{prNumber}} {{title}}').ok, false, 'Untrusted {{title}} must be rejected');
-    assert.equal(validateExistingGroupPrefixTemplate('pr {{prNumber}}\nnext').ok, false, 'Multiline prefix must be rejected');
+    expect(validateExistingGroupPrefixTemplate('{{prNumber}}').ok, 'Bare {{prNumber}} is too broad').toBe(false);
+    expect(validateExistingGroupPrefixTemplate('#{{prNumber}}').ok, 'Single punctuation #{{prNumber}} is too broad').toBe(false);
+    expect(validateExistingGroupPrefixTemplate('--{{prNumber}}').ok, 'Symbols-only static prefix is too broad').toBe(false);
+    expect(validateExistingGroupPrefixTemplate('pr-without-number').ok, 'Missing {{prNumber}} must fail').toBe(false);
+    expect(validateExistingGroupPrefixTemplate('pr {{prNumber}} {{title}}').ok, 'Untrusted {{title}} must be rejected').toBe(false);
+    expect(validateExistingGroupPrefixTemplate('pr {{prNumber}}\nnext').ok, 'Multiline prefix must be rejected').toBe(false);
 
     // Derivation from groupNameTemplate
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('pr {{prNumber}} {{title}}'), 'pr {{prNumber}}');
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('PR-{{prNumber}}: {{title}}'), 'PR-{{prNumber}}');
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('[PR {{prNumber}}] {{title}}'), '[PR {{prNumber}}]');
-    assert.equal(
-      deriveGroupPrefixTemplateFromGroupNameTemplate('PR #{{prNumber}} {{repo}} - {{title}}'),
-      'PR #{{prNumber}} {{repo}}',
-      'Must preserve {{repo}} so multi-repo groups do not collide',
-    );
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('{{prNumber}} {{title}}'), null);
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('#{{prNumber}} {{title}}'), null);
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('pr {{prNumber}}x {{title}}'), null);
-    assert.equal(deriveGroupPrefixTemplateFromGroupNameTemplate('{{title}} pr {{prNumber}}'), null);
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('pr {{prNumber}} {{title}}')).toBe('pr {{prNumber}}');
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('PR-{{prNumber}}: {{title}}')).toBe('PR-{{prNumber}}');
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('[PR {{prNumber}}] {{title}}')).toBe('[PR {{prNumber}}]');
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('PR #{{prNumber}} {{repo}} - {{title}}'), 'Must preserve {{repo}} so multi-repo groups do not collide').toBe('PR #{{prNumber}} {{repo}}');
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('{{prNumber}} {{title}}')).toBe(null);
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('#{{prNumber}} {{title}}')).toBe(null);
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('pr {{prNumber}}x {{title}}')).toBe(null);
+    expect(deriveGroupPrefixTemplateFromGroupNameTemplate('{{title}} pr {{prNumber}}')).toBe(null);
 
     // Explicit existingGroupPrefixTemplate boundary tests: pr 91 vs pr 919 & title injection
     const customOpts = { existingGroupPrefixTemplate: 'pr {{prNumber}}' };
-    assert.equal(groupNameMatchesPr('pr 91', 'other', 'acme/repo', 91, customOpts), true);
-    assert.equal(groupNameMatchesPr('pr 91 fix race condition', 'other', 'acme/repo', 91, customOpts), true);
-    assert.equal(groupNameMatchesPr('PR 91: fix bug', 'other', 'acme/repo', 91, customOpts), true);
-    assert.equal(groupNameMatchesPr('pr 91：中文标题', 'other', 'acme/repo', 91, customOpts), true);
-    assert.equal(groupNameMatchesPr('pr 91-refactor', 'other', 'acme/repo', 91, customOpts), true);
-    assert.equal(groupNameMatchesPr('pr 919 fix another thing', 'other', 'acme/repo', 91, customOpts), false, 'pr 91 MUST NOT match pr 919');
-    assert.equal(groupNameMatchesPr('pr 910', 'other', 'acme/repo', 91, customOpts), false);
-    assert.equal(groupNameMatchesPr('pr 91a', 'other', 'acme/repo', 91, customOpts), false);
-    assert.equal(
-      groupNameMatchesPr('pr 50 fix docs (see pr 91 and #91)', 'other', 'acme/repo', 91, customOpts),
-      false,
-      'PR title mentioning pr 91 MUST NOT hijack PR #91 dedup',
-    );
-    assert.equal(
-      groupNameMatchesPr('[acme/repo#50] pr 91 spoof', 'other', 'acme/repo', 91, customOpts),
-      false,
-    );
+    expect(groupNameMatchesPr('pr 91', 'other', 'acme/repo', 91, customOpts)).toBe(true);
+    expect(groupNameMatchesPr('pr 91 fix race condition', 'other', 'acme/repo', 91, customOpts)).toBe(true);
+    expect(groupNameMatchesPr('PR 91: fix bug', 'other', 'acme/repo', 91, customOpts)).toBe(true);
+    expect(groupNameMatchesPr('pr 91：中文标题', 'other', 'acme/repo', 91, customOpts)).toBe(true);
+    expect(groupNameMatchesPr('pr 91-refactor', 'other', 'acme/repo', 91, customOpts)).toBe(true);
+    expect(groupNameMatchesPr('pr 919 fix another thing', 'other', 'acme/repo', 91, customOpts), 'pr 91 MUST NOT match pr 919').toBe(false);
+    expect(groupNameMatchesPr('pr 910', 'other', 'acme/repo', 91, customOpts)).toBe(false);
+    expect(groupNameMatchesPr('pr 91a', 'other', 'acme/repo', 91, customOpts)).toBe(false);
+    expect(groupNameMatchesPr('pr 50 fix docs (see pr 91 and #91)', 'other', 'acme/repo', 91, customOpts), 'PR title mentioning pr 91 MUST NOT hijack PR #91 dedup').toBe(false);
+    expect(groupNameMatchesPr('[acme/repo#50] pr 91 spoof', 'other', 'acme/repo', 91, customOpts)).toBe(false);
 
     // Derived prefix from groupNameTemplate (`pr {{prNumber}} {{title}}`)
     const derivedOpts = { groupNameTemplate: 'pr {{prNumber}} {{title}}' };
-    assert.equal(groupNameMatchesPr('pr 4042 legacy title', '[acme/repo#4042] pr 4042 legacy title', 'acme/repo', 4042, derivedOpts), true);
-    assert.equal(groupNameMatchesPr('pr 40420 different pr', '[acme/repo#4042] pr 4042 legacy title', 'acme/repo', 4042, derivedOpts), false);
-    assert.equal(groupNameMatchesPr('pr 50 mentions pr 4042', '[acme/repo#4042] pr 4042', 'acme/repo', 4042, derivedOpts), false);
+    expect(groupNameMatchesPr('pr 4042 legacy title', '[acme/repo#4042] pr 4042 legacy title', 'acme/repo', 4042, derivedOpts)).toBe(true);
+    expect(groupNameMatchesPr('pr 40420 different pr', '[acme/repo#4042] pr 4042 legacy title', 'acme/repo', 4042, derivedOpts)).toBe(false);
+    expect(groupNameMatchesPr('pr 50 mentions pr 4042', '[acme/repo#4042] pr 4042', 'acme/repo', 4042, derivedOpts)).toBe(false);
 
     // Multi-repo template preserving {{repo}} prevents cross-repo false match (including hyphenated repo names!)
     const multiRepoOpts = { groupNameTemplate: 'PR #{{prNumber}} {{repo}} - {{title}}' };
-    assert.equal(
-      groupNameMatchesPr('PR #1 acme/repo-a - Fix A', 'PR #1 acme/repo-b - Fix B', 'acme/repo-b', 1, multiRepoOpts),
-      false,
-    );
-    assert.equal(
-      groupNameMatchesPr(
+    expect(groupNameMatchesPr('PR #1 acme/repo-a - Fix A', 'PR #1 acme/repo-b - Fix B', 'acme/repo-b', 1, multiRepoOpts)).toBe(false);
+    expect(groupNameMatchesPr(
         'PR #1 acme/botmux-plugin-github - Add adopt',
         'PR #1 acme/botmux - Core fix',
         'acme/botmux',
         1,
         multiRepoOpts,
-      ),
-      false,
-      'Hyphenated repo name acme/botmux-plugin-github must NOT match acme/botmux',
-    );
-    assert.equal(
-      groupNameMatchesPr(
+      ), 'Hyphenated repo name acme/botmux-plugin-github must NOT match acme/botmux').toBe(false);
+    expect(groupNameMatchesPr(
         'PR #1 acme/botmux - Core fix',
         'other',
         'acme/botmux',
         1,
         multiRepoOpts,
-      ),
-      true,
-    );
+      )).toBe(true);
 
     // Explicit existingGroupPrefixTemplate overrides auto-derived prefix from groupNameTemplate
-    assert.equal(
-      groupNameMatchesPr(
+    expect(groupNameMatchesPr(
         'pr 42 legacy repo-a',
         '[acme/repo-b#42] pr 42 fix',
         'acme/repo-b',
@@ -487,12 +459,8 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
           groupNameTemplate: 'pr {{prNumber}} {{title}}',
           existingGroupPrefixTemplate: 'repo-b pr {{prNumber}}',
         },
-      ),
-      false,
-      'Explicit existingGroupPrefixTemplate must take precedence over looser derived groupNameTemplate prefix',
-    );
-    assert.equal(
-      groupNameMatchesPr(
+      ), 'Explicit existingGroupPrefixTemplate must take precedence over looser derived groupNameTemplate prefix').toBe(false);
+    expect(groupNameMatchesPr(
         'repo-b pr 42 fix',
         '[acme/repo-b#42] pr 42 fix',
         'acme/repo-b',
@@ -501,10 +469,8 @@ describe('Anti-injection sanitization, XML metadata escaping & safe templates', 
           groupNameTemplate: 'pr {{prNumber}} {{title}}',
           existingGroupPrefixTemplate: 'repo-b pr {{prNumber}}',
         },
-      ),
-      true,
-    );
-    assert.ok(buildStrictPrefixRegex('pr {{prNumber}}', 'acme/repo', 91));
+      )).toBe(true);
+    expect(buildStrictPrefixRegex('pr {{prNumber}}', 'acme/repo', 91)).toBeTruthy();
   });
 });
 
@@ -515,14 +481,14 @@ describe('Hardened 0600/0700 filesystem primitives & symlink/lock safety', () =>
       const secureDir = join(base, 'home');
       await ensureSecureDir(secureDir);
       const dirStat = await fsp.stat(secureDir);
-      assert.equal(dirStat.mode & 0o777, 0o700);
+      expect(dirStat.mode & 0o777).toBe(0o700);
 
       const filePath = join(secureDir, 'secret.json');
       await writeSecureFileAtomic(filePath, '{"ok":true}\n');
       const fileStat = await fsp.stat(filePath);
-      assert.equal(fileStat.mode & 0o777, 0o600);
+      expect(fileStat.mode & 0o777).toBe(0o600);
       const readBack = await readSecureFile(filePath, { maxBytes: 1024, requireMode0600: true });
-      assert.equal(readBack.toString('utf8'), '{"ok":true}\n');
+      expect(readBack.toString('utf8')).toBe('{"ok":true}\n');
 
       // Symlink refusal on read, write, append, and lock
       const decoy = join(base, 'decoy.txt');
@@ -530,19 +496,16 @@ describe('Hardened 0600/0700 filesystem primitives & symlink/lock safety', () =>
       const linkPath = join(secureDir, 'evil-link.json');
       await fsp.symlink(decoy, linkPath);
 
-      await assert.rejects(
-        () => readSecureFile(linkPath, { maxBytes: 1024 }),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'SYMLINK_REJECTED',
-      );
-      await assert.rejects(
-        () => writeSecureFileAtomic(linkPath, 'overwritten'),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'SYMLINK_REJECTED',
-      );
-      await assert.rejects(
-        () => appendSecureJsonl(linkPath, '{"a":1}'),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'SYMLINK_REJECTED',
-      );
-      assert.equal(await fsp.readFile(decoy, 'utf8'), 'original', 'Symlink target must remain untouched');
+      const symlinkReadErr = await expectRejectsError(() => readSecureFile(linkPath, { maxBytes: 1024 }));
+      expect(symlinkReadErr).toBeInstanceOf(SecurityFsError);
+      expect((symlinkReadErr as SecurityFsError).code).toBe('SYMLINK_REJECTED');
+      const symlinkWriteErr = await expectRejectsError(() => writeSecureFileAtomic(linkPath, 'overwritten'));
+      expect(symlinkWriteErr).toBeInstanceOf(SecurityFsError);
+      expect((symlinkWriteErr as SecurityFsError).code).toBe('SYMLINK_REJECTED');
+      const symlinkAppendErr = await expectRejectsError(() => appendSecureJsonl(linkPath, '{"a":1}'));
+      expect(symlinkAppendErr).toBeInstanceOf(SecurityFsError);
+      expect((symlinkAppendErr as SecurityFsError).code).toBe('SYMLINK_REJECTED');
+      expect(await fsp.readFile(decoy, 'utf8'), 'Symlink target must remain untouched').toBe('original');
 
       // Regression #12: Non-immediate ancestor symlink (alias/one/two/secret.json) MUST be rejected!
       const redirectedTarget = join(base, 'redirected-dir');
@@ -550,12 +513,13 @@ describe('Hardened 0600/0700 filesystem primitives & symlink/lock safety', () =>
       const aliasDir = join(base, 'alias');
       await fsp.symlink(redirectedTarget, aliasDir);
       const deepNestedPath = join(aliasDir, 'one', 'two', 'secret.json');
-      await assert.rejects(
-        () => writeSecureFileAtomic(deepNestedPath, '{"secret":1}\n'),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'SYMLINK_REJECTED',
+      const nestedSymlinkErr = await expectRejectsError(() =>
+        writeSecureFileAtomic(deepNestedPath, '{"secret":1}\n'),
       );
+      expect(nestedSymlinkErr).toBeInstanceOf(SecurityFsError);
+      expect((nestedSymlinkErr as SecurityFsError).code).toBe('SYMLINK_REJECTED');
       const redirectedContents = await fsp.readdir(redirectedTarget);
-      assert.deepEqual(redirectedContents, [], 'Write must NEVER traverse non-immediate ancestor symlink');
+      expect(redirectedContents, 'Write must NEVER traverse non-immediate ancestor symlink').toEqual([]);
 
       // Stale dead-PID lock recovery + nonce-verified release
       const lockPath = join(secureDir, 'test.lock');
@@ -566,17 +530,18 @@ describe('Hardened 0600/0700 filesystem primitives & symlink/lock safety', () =>
       );
       const lock1 = await acquireSecureLock(lockPath, { timeoutMs: 2000, staleMs: 30_000 });
       // While lock1 is held, a second acquisition with tiny timeout must fail
-      await assert.rejects(
-        () => acquireSecureLock(lockPath, { timeoutMs: 120, staleMs: 30_000, pollMs: 20 }),
-        (err: unknown) => err instanceof SecurityFsError && err.code === 'LOCK_TIMEOUT',
+      const lockTimeoutErr = await expectRejectsError(() =>
+        acquireSecureLock(lockPath, { timeoutMs: 120, staleMs: 30_000, pollMs: 20 }),
       );
+      expect(lockTimeoutErr).toBeInstanceOf(SecurityFsError);
+      expect((lockTimeoutErr as SecurityFsError).code).toBe('LOCK_TIMEOUT');
       await lock1.release();
 
       // Acquire lock2; calling lock1.release() again must NOT delete lock2
       const lock2 = await acquireSecureLock(lockPath, { timeoutMs: 1000 });
       await lock1.release();
       const stillExists = await fsp.stat(lockPath).then(() => true, () => false);
-      assert.equal(stillExists, true);
+      expect(stillExists).toBe(true);
       await lock2.release();
 
       // Empty 0-byte truncated lockfile (e.g. SIGKILL mid-lock-creation) MUST recover via staleMs!

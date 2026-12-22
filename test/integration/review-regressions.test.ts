@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { createHmac } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
@@ -223,26 +222,26 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       // Capture empty baseline first
       const baseSync = await watcher.sync();
-      assert.equal(baseSync.actions[0]?.action, 'baseline_captured');
+      expect(baseSync.actions[0]?.action).toBe('baseline_captured');
 
       // Case 1A: Deliver `opened` for PR #11 while bots.json is broken -> fails before creating lock!
       const pr11 = makePrInfo({ number: 11, headSha: '1'.repeat(40) });
       const adm1 = watcher.enqueueWebhookPrEvent({ deliveryId: 'd-11', action: 'opened', pr: pr11 });
-      assert.equal(adm1.accepted, true);
+      expect(adm1.accepted).toBe(true);
       await waitFor(async () => (await stateStore.readRecentEvents(10)).some(e => e.kind === 'webhook_process_error'));
 
       // Verify knownPrs['11'] was NOT prematurely committed!
       const stateAfterFail = await stateStore.load();
-      assert.equal(stateAfterFail.repos['acme/reg']?.knownPrs['11'], undefined);
-      assert.equal(stateAfterFail.prGroups['acme/reg#11'], undefined);
+      expect(stateAfterFail.repos['acme/reg']?.knownPrs['11']).toBe(undefined);
+      expect(stateAfterFail.prGroups['acme/reg#11']).toBe(undefined);
 
       // Case 1B: Deliver `synchronize` for UNKNOWN PR #12 (lost `opened`) -> knownPrs['12'] MUST NOT be committed!
       const pr12 = makePrInfo({ number: 12, headSha: '2'.repeat(40) });
       const adm2 = watcher.enqueueWebhookPrEvent({ deliveryId: 'd-12', action: 'synchronize', pr: pr12 });
-      assert.equal(adm2.accepted, true);
+      expect(adm2.accepted).toBe(true);
       await waitFor(async () => (await stateStore.load()).processedDeliveries['d-12'] !== undefined);
       const stateAfterSync = await stateStore.load();
-      assert.equal(stateAfterSync.repos['acme/reg']?.knownPrs['12'], undefined);
+      expect(stateAfterSync.repos['acme/reg']?.knownPrs['12']).toBe(undefined);
 
       // Case 1C: Known draft PR #13 flips ready_for_review, then synchronize arrives BEFORE poll -> MUST NOT erase draft:true!
       await stateStore.update(s => {
@@ -255,9 +254,9 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       });
       const pr13ReadySync = makePrInfo({ number: 13, headSha: '4'.repeat(40), draft: false });
       const adm3 = watcher.enqueueWebhookPrEvent({ deliveryId: 'd-13-sync', action: 'synchronize', pr: pr13ReadySync });
-      assert.equal(adm3.accepted, true);
+      expect(adm3.accepted).toBe(true);
       await waitFor(async () => (await stateStore.load()).processedDeliveries['d-13-sync'] !== undefined);
-      assert.equal((await stateStore.load()).repos['acme/reg']?.knownPrs['13']?.draft, true, 'synchronize must NOT overwrite draft:true when ready_for_review has not created a group yet');
+      expect((await stateStore.load()).repos['acme/reg']?.knownPrs['13']?.draft, 'synchronize must NOT overwrite draft:true when ready_for_review has not created a group yet').toBe(true);
 
       // Now repair bots.json and expose PR #11, #12, #13 in open PR list -> authoritative poll MUST create groups for ALL THREE!
       await fsp.writeFile(
@@ -275,12 +274,12 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       ];
 
       const recovered = await watcher.sync();
-      assert.equal(recovered.ok, true);
-      assert.equal(createdGroups.length, 3, 'Failed-webhook PR #11, unknown-sync PR #12, and draft-ready-sync PR #13 must ALL get groups on poll');
+      expect(recovered.ok).toBe(true);
+      expect(createdGroups.length, 'Failed-webhook PR #11, unknown-sync PR #12, and draft-ready-sync PR #13 must ALL get groups on poll').toBe(3);
       const finalSt = await stateStore.load();
-      assert.equal(finalSt.prGroups['acme/reg#11']?.status, 'active');
-      assert.equal(finalSt.prGroups['acme/reg#12']?.status, 'active');
-      assert.equal(finalSt.prGroups['acme/reg#13']?.status, 'active');
+      expect(finalSt.prGroups['acme/reg#11']?.status).toBe('active');
+      expect(finalSt.prGroups['acme/reg#12']?.status).toBe('active');
+      expect(finalSt.prGroups['acme/reg#13']?.status).toBe('active');
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -393,9 +392,9 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         bridgeA.ensurePrReviewGroup({ rule, pr: pr20, githubClient: ghClient }),
         bridgeB.ensurePrReviewGroup({ rule, pr: pr20, githubClient: ghClient }),
       ]);
-      assert.equal(createCalls, 1, 'Cross-instance per-PR mutex MUST prevent duplicate group creation');
-      assert.equal(daemonGroups.length, 1);
-      assert.equal(rA.record.chatId, rB.record.chatId);
+      expect(createCalls, 'Cross-instance per-PR mutex MUST prevent duplicate group creation').toBe(1);
+      expect(daemonGroups.length).toBe(1);
+      expect(rA.record.chatId).toBe(rB.record.chatId);
 
       // Probe 2B: IPC create creates group on daemon then drops socket (unknown outcome) -> daemon offline -> MUST refuse CLI fallback!
       let cliFallbackCalls = 0;
@@ -409,23 +408,20 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       });
       dropCreateResponseOnce = true;
       const pr21 = makePrInfo({ number: 21 });
-      await assert.rejects(() => bridgeC.ensurePrReviewGroup({ rule, pr: pr21, githubClient: ghClient }));
-      assert.equal(createCalls, 2);
+      await expect((() => bridgeC.ensurePrReviewGroup({ rule, pr: pr21, githubClient: ghClient }))()).rejects.toThrow();
+      expect(createCalls).toBe(2);
 
       // Take daemon descriptor offline -> retry MUST fail closed without calling CLI!
       await fsp.rm(join(daemonsDir, 'cli_creator1.json'));
-      await assert.rejects(
-        () => bridgeC.ensurePrReviewGroup({ rule, pr: pr21, githubClient: ghClient }),
-        /unknown outcome/i,
-      );
-      assert.equal(cliFallbackCalls, 0, 'Must NEVER switch to CLI fallback when IPC create outcome is unknown');
+      await expect((() => bridgeC.ensurePrReviewGroup({ rule, pr: pr21, githubClient: ghClient }))()).rejects.toThrow(/unknown outcome/i);
+      expect(cliFallbackCalls, 'Must NEVER switch to CLI fallback when IPC create outcome is unknown').toBe(0);
 
       // Bring daemon descriptor back -> retry checks GET /api/groups, adopts oc_mutex_2, ZERO extra creates!
       await writeDaemonDesc();
       const recovered = await bridgeC.ensurePrReviewGroup({ rule, pr: pr21, githubClient: ghClient });
-      assert.equal(recovered.reusedExisting, true);
-      assert.equal(recovered.record.chatId, 'oc_mutex_2');
-      assert.equal(createCalls, 2);
+      expect(recovered.reusedExisting).toBe(true);
+      expect(recovered.record.chatId).toBe('oc_mutex_2');
+      expect(createCalls).toBe(2);
 
       // Probe 2C: CLI github:open-pr hitting ECONNRESET on live service POST /api/open-pr MUST NOT spawn duplicate in-process watcher!
       let ghSinglePrHits = 0;
@@ -466,8 +462,8 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
           { args: ['acme/reg#22', '--json'], api: { config: { path: join(cliPluginHome, 'config.json') } } },
           { config: { path: join(cliPluginHome, 'config.json') } },
         );
-        assert.equal(exitCode, 1, 'CLI must fail closed on POST ECONNRESET');
-        assert.equal(ghSinglePrHits, 0, 'CLI MUST NOT replay open-pr in-process after live service ECONNRESET');
+        expect(exitCode, 'CLI must fail closed on POST ECONNRESET').toBe(1);
+        expect(ghSinglePrHits, 'CLI MUST NOT replay open-pr in-process after live service ECONNRESET').toBe(0);
       } finally {
         if (prevAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
         else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = prevAllow;
@@ -485,18 +481,18 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
   it('[P2 #3] dist/webhooks/index.json matches botmux#3830 route parser/matcher and runner enforces BOTMUX_PLUGIN_WEBHOOK_TOKEN Bearer isolation', async () => {
     // 1. Validate actual built dist/webhooks/index.json against botmux#3830 route matching rules
     const manifest = JSON.parse(await fsp.readFile(join(rootDir, 'dist', 'webhooks', 'index.json'), 'utf8'));
-    assert.equal(manifest.schemaVersion, 1);
-    assert.equal(manifest.maxBodyBytes, 1_048_576);
-    assert.equal(manifest.routes.length, 1);
-    assert.equal(manifest.routes[0].path, '/events');
-    assert.equal(manifest.routes[0].endpoint, '/webhooks/github');
-    assert.equal(manifest.routes[0].maxBodyBytes, 1_048_576);
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.maxBodyBytes).toBe(1_048_576);
+    expect(manifest.routes.length).toBe(1);
+    expect(manifest.routes[0].path).toBe('/events');
+    expect(manifest.routes[0].endpoint).toBe('/webhooks/github');
+    expect(manifest.routes[0].maxBodyBytes).toBe(1_048_576);
 
     // Exact botmux#3830 subpath resolution: /webhook/plugin/github/events -> subpath '/events' -> upstream '/webhooks/github'
     const incomingSubpath = '/events';
     const matched = manifest.routes.find((r: { path: string }) => r.path === incomingSubpath);
-    assert.ok(matched, 'Mount-relative route /events MUST match core subpath /events');
-    assert.equal(matched.endpoint, '/webhooks/github');
+    expect(matched, 'Mount-relative route /events MUST match core subpath /events').toBeTruthy();
+    expect(matched.endpoint).toBe('/webhooks/github');
 
     // 2. Verify live runner enforces BOTMUX_PLUGIN_WEBHOOK_TOKEN on webhook routes & rejects it on /api/*
     const tmp = await fsp.mkdtemp(join(tmpdir(), 'botmux-reg-3-'));
@@ -525,7 +521,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       // Missing Bearer -> 401
       const noAuth = await loopbackRequest({ port: svc.port, method: 'POST', path: '/webhooks/github', headers: baseHeaders, body });
-      assert.equal(noAuth.status, 401);
+      expect(noAuth.status).toBe(401);
 
       // Wrong Bearer -> 401
       const badAuth = await loopbackRequest({
@@ -535,7 +531,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         headers: { ...baseHeaders, Authorization: 'Bearer wrong-token' },
         body,
       });
-      assert.equal(badAuth.status, 401);
+      expect(badAuth.status).toBe(401);
 
       // Correct BOTMUX_PLUGIN_WEBHOOK_TOKEN -> 200 ping OK
       const okAuth = await loopbackRequest({
@@ -545,7 +541,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         headers: { ...baseHeaders, Authorization: `Bearer ${hostToken}` },
         body,
       });
-      assert.equal(okAuth.status, 200);
+      expect(okAuth.status).toBe(200);
 
       // Isolation: BOTMUX_PLUGIN_WEBHOOK_TOKEN MUST be rejected on /api/status control endpoint!
       const ctrlAttempt = await loopbackRequest({
@@ -554,7 +550,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         path: '/api/status',
         headers: { Host: `127.0.0.1:${svc.port}`, Authorization: `Bearer ${hostToken}` },
       });
-      assert.equal(ctrlAttempt.status, 401);
+      expect(ctrlAttempt.status).toBe(401);
     } finally {
       await svc.close();
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -683,7 +679,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       // 1. Baseline captures 101 open PRs across 2 pages
       const baseRes = await watcher.sync();
-      assert.equal(baseRes.actions[0]?.action, 'baseline_captured');
+      expect(baseRes.actions[0]?.action).toBe('baseline_captured');
 
       // 2. Close PR #101 on page 2 while page 1 ETag stays '"p1-v1"' (304!), and fail single-PR confirmation ONCE with 500!
       page2Prs = [];
@@ -692,16 +688,16 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       failSinglePrLookupOnce = true;
 
       const failedClosePoll = await watcher.sync();
-      assert.equal(failedClosePoll.ok, false, 'Single-PR close 500 MUST fail the poll');
+      expect(failedClosePoll.ok, 'Single-PR close 500 MUST fail the poll').toBe(false);
       const stAfterErr = await stateStore.load();
-      assert.equal(stAfterErr.repos['acme/reg']?.etag, undefined, 'ETag MUST NOT advance after close-confirmation failure');
-      assert.equal(stAfterErr.prGroups['acme/reg#101']?.status, 'active');
+      expect(stAfterErr.repos['acme/reg']?.etag, 'ETag MUST NOT advance after close-confirmation failure').toBe(undefined);
+      expect(stAfterErr.prGroups['acme/reg#101']?.status).toBe('active');
 
       // 3. Next poll retries cleanly, confirms PR #101 closed, sends close notice, and marks group closed!
       const okClosePoll = await watcher.sync();
-      assert.equal(okClosePoll.ok, true);
-      assert.equal(closeMessagesSent, 1);
-      assert.equal((await stateStore.load()).prGroups['acme/reg#101']?.status, 'closed');
+      expect(okClosePoll.ok).toBe(true);
+      expect(closeMessagesSent).toBe(1);
+      expect((await stateStore.load()).prGroups['acme/reg#101']?.status).toBe('closed');
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -811,10 +807,10 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       // 1. Reopen at SAME SHA via poll -> group MUST reactivate to `active` with generation=2!
       prOpen = true;
       const reopenPoll = await watcher.sync();
-      assert.equal(reopenPoll.ok, true);
+      expect(reopenPoll.ok).toBe(true);
       const afterReopen = await stateStore.load();
-      assert.equal(afterReopen.prGroups['acme/reg#55']?.status, 'active');
-      assert.equal(afterReopen.prGroups['acme/reg#55']?.lifecycleGeneration, 2);
+      expect(afterReopen.prGroups['acme/reg#55']?.status).toBe('active');
+      expect(afterReopen.prGroups['acme/reg#55']?.lifecycleGeneration).toBe(2);
 
       // 2. Second close at SAME SHA via webhook -> generation=2 sends 2nd close notice AND lands status='closed'!
       prOpen = false;
@@ -823,13 +819,13 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         action: 'closed',
         pr: makePrInfo({ number: 55, headSha: sameSha, state: 'closed' }),
       });
-      assert.equal(adm.accepted, true);
+      expect(adm.accepted).toBe(true);
       await waitFor(async () => (await stateStore.load()).processedDeliveries['d-close-2'] !== undefined);
 
       const afterSecondClose = await stateStore.load();
-      assert.equal(afterSecondClose.prGroups['acme/reg#55']?.status, 'closed');
-      assert.equal(afterSecondClose.repos['acme/reg']?.knownPrs['55']?.state, 'closed');
-      assert.equal(closeMsgCount, 1);
+      expect(afterSecondClose.prGroups['acme/reg#55']?.status).toBe('closed');
+      expect(afterSecondClose.repos['acme/reg']?.knownPrs['55']?.state).toBe('closed');
+      expect(closeMsgCount).toBe(1);
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -934,31 +930,31 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       // 1. Readback fails 500 -> top-notice MUST NOT be called and group MUST stay `creating`!
       const attempt1 = await watcher.openPr({ repo: 'acme/reg', prNumber: 66 });
-      assert.equal(attempt1.ok, false);
-      assert.equal(createCalls, 1);
-      assert.equal(topNoticeCalls, 0, 'Must NOT pin top-notice while kickoff readback failed');
-      assert.equal((await stateStore.load()).prGroups['acme/reg#66']?.status, 'creating');
+      expect(attempt1.ok).toBe(false);
+      expect(createCalls).toBe(1);
+      expect(topNoticeCalls, 'Must NOT pin top-notice while kickoff readback failed').toBe(0);
+      expect((await stateStore.load()).prGroups['acme/reg#66']?.status).toBe('creating');
 
       // 2. Readback recovers, top-notice fails 500 -> group MUST STILL stay `creating` (kickoffVerified=true, topNoticeSet=false)!
       readbackFail = false;
       const attempt2 = await watcher.openPr({ repo: 'acme/reg', prNumber: 66 });
-      assert.equal(attempt2.ok, false);
-      assert.equal(createCalls, 1, 'Resume must NOT create a second group');
-      assert.equal(topNoticeCalls, 1);
+      expect(attempt2.ok).toBe(false);
+      expect(createCalls, 'Resume must NOT create a second group').toBe(1);
+      expect(topNoticeCalls).toBe(1);
       const st2 = await stateStore.load();
-      assert.equal(st2.prGroups['acme/reg#66']?.status, 'creating');
-      assert.equal(st2.prGroups['acme/reg#66']?.kickoffVerified, true);
-      assert.equal(st2.prGroups['acme/reg#66']?.topNoticeSet, false);
+      expect(st2.prGroups['acme/reg#66']?.status).toBe('creating');
+      expect(st2.prGroups['acme/reg#66']?.kickoffVerified).toBe(true);
+      expect(st2.prGroups['acme/reg#66']?.topNoticeSet).toBe(false);
 
       // 3. Top-notice recovers -> manual openPr resumes ONLY top-notice and marks `active`!
       topNoticeFail = false;
       const attempt3 = await watcher.openPr({ repo: 'acme/reg', prNumber: 66 });
-      assert.equal(attempt3.ok, true);
-      assert.equal(attempt3.action, 'resumed');
-      assert.equal(createCalls, 1);
-      assert.equal(topNoticeCalls, 2);
-      assert.equal(attempt3.topNoticeSet, true);
-      assert.equal((await stateStore.load()).prGroups['acme/reg#66']?.status, 'active');
+      expect(attempt3.ok).toBe(true);
+      expect(attempt3.action).toBe('resumed');
+      expect(createCalls).toBe(1);
+      expect(topNoticeCalls).toBe(2);
+      expect(attempt3.topNoticeSet).toBe(true);
+      expect((await stateStore.load()).prGroups['acme/reg#66']?.status).toBe('active');
     } finally {
       await Promise.all([
         new Promise<void>(r => ghServer.close(() => r())),
@@ -1032,16 +1028,16 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       // Wait until initial poll is blocked on page 1
       await page1Reached;
-      assert.equal(page1Calls, 1);
+      expect(page1Calls).toBe(1);
 
       // Hot-reload active -> dormant BEFORE page 1 finishes
       const modeAfterReload = await watcher.reloadConfig(dormantCfg);
-      assert.equal(modeAfterReload, 'dormant');
+      expect(modeAfterReload).toBe('dormant');
 
       // Release page 1 -> old generation MUST abort and NEVER request page 2!
       allowPage1Finish();
       await new Promise(r => setTimeout(r, 120));
-      assert.equal(page2Calls, 0, 'Old poll generation MUST NOT fetch page 2 after active->dormant reload');
+      expect(page2Calls, 'Old poll generation MUST NOT fetch page 2 after active->dormant reload').toBe(0);
       await watcher.stop();
     } finally {
       await new Promise<void>(r => ghServer.close(() => r()));
@@ -1058,14 +1054,14 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       inFlightTimeoutMs: 5_000,
       now: () => nowMs,
     });
-    assert.equal(dedup.tryAcquire('d1'), 'acquired');
-    assert.equal(dedup.tryAcquire('d2'), 'acquired');
-    assert.equal(dedup.tryAcquire('d3'), 'acquired');
-    assert.equal(dedup.tryAcquire('d4'), 'overloaded', 'inFlight must be bounded at maxInFlight');
+    expect(dedup.tryAcquire('d1')).toBe('acquired');
+    expect(dedup.tryAcquire('d2')).toBe('acquired');
+    expect(dedup.tryAcquire('d3')).toBe('acquired');
+    expect(dedup.tryAcquire('d4'), 'inFlight must be bounded at maxInFlight').toBe('overloaded');
     // Advance past inFlightTimeoutMs -> stuck entries expire and release capacity!
     nowMs += 6_000;
-    assert.equal(dedup.inFlightSize(), 0);
-    assert.equal(dedup.tryAcquire('d4'), 'acquired');
+    expect(dedup.inFlightSize()).toBe(0);
+    expect(dedup.tryAcquire('d4')).toBe('acquired');
 
     const q = new PerPrSerialQueue({ maxConcurrency: 1, maxPendingPerKey: 1, maxGlobalPending: 2 });
     let releaseBlocker!: () => void;
@@ -1076,11 +1072,14 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
     const t2 = q.tryEnqueue('acme/reg#2', async () => {});
     const t3 = q.tryEnqueue('acme/reg#3', async () => {});
     const t4 = q.tryEnqueue('acme/reg#4', async () => {});
-    assert.equal(t1.accepted, true);
-    assert.equal(t2.accepted, true);
-    assert.equal(t3.accepted, true);
-    assert.equal(t4.accepted, false);
-    assert.equal(t4.reason, 'global_full');
+    expect(t1.accepted).toBe(true);
+    expect(t2.accepted).toBe(true);
+    expect(t3.accepted).toBe(true);
+    expect(t4.accepted).toBe(false);
+    if (!t1.accepted || !t2.accepted || !t3.accepted || t4.accepted) {
+      throw new Error('expected t1-t3 accepted and t4 rejected (global_full)');
+    }
+    expect(t4.reason).toBe('global_full');
     releaseBlocker();
     await Promise.all([t1.promise, t2.promise, t3.promise]);
 
@@ -1144,10 +1143,10 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
       const r1 = await sendPr88('d-88-1'); // active
       const r2 = await sendPr88('d-88-2'); // pending (1/1)
       const r3 = await sendPr88('d-88-3'); // OVERFLOW -> MUST return 429 (NOT 202!)
-      assert.equal(r1.status, 202);
-      assert.equal(r2.status, 202);
-      assert.equal(r3.status, 429, 'Full webhook queue MUST synchronously return retryable 429, never fake 202');
-      assert.equal(r3.headers['retry-after'], '5');
+      expect(r1.status).toBe(202);
+      expect(r2.status).toBe(202);
+      expect(r3.status, 'Full webhook queue MUST synchronously return retryable 429, never fake 202').toBe(429);
+      expect(r3.headers['retry-after']).toBe('5');
 
       // Release blocker -> wait deterministically until d-88-1 and d-88-2 drain from queue & dedup,
       // then verify d-88-3 (which was aborted on 429) can be retried and accepted with 202!
@@ -1161,7 +1160,7 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         );
       });
       const r3Retry = await sendPr88('d-88-3');
-      assert.equal(r3Retry.status, 202);
+      expect(r3Retry.status).toBe(202);
     } finally {
       await svc.close();
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -1212,13 +1211,13 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
         },
         body: '{}',
       });
-      assert.equal(failedResp.status, 500);
-      assert.equal(JSON.parse(failedResp.body.toString('utf8')).ok, false);
-      assert.equal(svc.watcher.getConfig().service.pollIntervalSec, 60, 'Old config must stay intact on failed reload');
+      expect(failedResp.status).toBe(500);
+      expect(JSON.parse(failedResp.body.toString('utf8')).ok).toBe(false);
+      expect(svc.watcher.getConfig().service.pollIntervalSec, 'Old config must stay intact on failed reload').toBe(60);
 
       // Wait for automatic hash poll retry (80ms interval) WITHOUT touching config.json again -> MUST auto-recover!
       await waitFor(() => svc.watcher.getConfig().service.pollIntervalSec === 45, 2000);
-      assert.ok(reloadAttempts >= 2, 'Automatic hash poll must retry after failed reload');
+      expect(reloadAttempts >= 2, 'Automatic hash poll must retry after failed reload').toBeTruthy();
     } finally {
       await svc.close();
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -1260,25 +1259,25 @@ describe('PR #1 Review Regressions (P1 + P2 + P3)', () => {
 
       const client = new GitHubClient({ auth: cfg.github, allowInsecureLocalForTests: true });
       const res = await client.testAuth({ repo: 'acme/forbidden' });
-      assert.equal(res.ok, false, 'Top-level ok MUST be false when requested --repo fails');
-      assert.equal(res.identity, '@octo-tester');
-      assert.equal(res.repoAccess?.ok, false);
+      expect(res.ok, 'Top-level ok MUST be false when requested --repo fails').toBe(false);
+      expect(res.identity).toBe('@octo-tester');
+      expect(res.repoAccess?.ok).toBe(false);
 
       const cliMod = await import(pathToFileURL(join(rootDir, 'dist', 'cli', 'index.js')).href);
       const exitCode = await cliMod.default['github:test-auth'].run(
         { args: ['--repo', 'acme/forbidden', '--json'], api: { config: { path: join(pluginHome, 'config.json') } } },
         { config: { path: join(pluginHome, 'config.json') } },
       );
-      assert.equal(exitCode, 1, 'CLI github:test-auth --repo MUST exit 1 when repoAccess.ok is false');
+      expect(exitCode, 'CLI github:test-auth --repo MUST exit 1 when repoAccess.ok is false').toBe(1);
 
       // Malformed --repo slug (no slash) and bare --repo flag must also fail with ok:false / exit 1
       const badSlugRes = await client.testAuth({ repo: 'not-a-valid-slug' });
-      assert.equal(badSlugRes.ok, false);
+      expect(badSlugRes.ok).toBe(false);
       const bareFlagExit = await cliMod.default['github:test-auth'].run(
         { args: ['--repo', '--json'], api: { config: { path: join(pluginHome, 'config.json') } } },
         { config: { path: join(pluginHome, 'config.json') } },
       );
-      assert.equal(bareFlagExit, 1);
+      expect(bareFlagExit).toBe(1);
     } finally {
       if (prevAllow === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
       else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = prevAllow;

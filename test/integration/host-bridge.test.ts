@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,46 +65,37 @@ function makePr(number = 1, title = 'Important fix'): PullRequestInfo {
 
 describe('HostBridge boundary matching & discovery precedence', () => {
   it('never false-matches PR #1 against PR #10 and blocks untrusted PR title/body hijacking for future PR numbers', () => {
-    assert.equal(groupNameMatchesPr('PR #10 acme/core - Other', 'PR #1 acme/core - Fix', 'acme/core', 1), false);
-    assert.equal(groupNameMatchesPr('[acme/core#10] Other', 'PR #1 acme/core - Fix', 'acme/core', 1), false);
-    assert.equal(groupNameMatchesPr('[acme/core#1] Fix', 'PR #1 acme/core - Fix', 'acme/core', 1), true);
+    expect(groupNameMatchesPr('PR #10 acme/core - Other', 'PR #1 acme/core - Fix', 'acme/core', 1)).toBe(false);
+    expect(groupNameMatchesPr('[acme/core#10] Other', 'PR #1 acme/core - Fix', 'acme/core', 1)).toBe(false);
+    expect(groupNameMatchesPr('[acme/core#1] Fix', 'PR #1 acme/core - Fix', 'acme/core', 1)).toBe(true);
     // Fork PR #50 mentioning acme/core#51 inside untrusted title MUST NOT hijack PR #51!
-    assert.equal(
-      groupNameMatchesPr(
+    expect(groupNameMatchesPr(
         'PR #50 acme/core - Fix docs (see acme/core#51)',
         'PR #51 acme/core - Real PR 51',
         'acme/core',
         51,
-      ),
-      false,
-    );
-    assert.equal(kickoffTextMatchesPr('PR: acme/core#12\n<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 1), false);
-    assert.equal(kickoffTextMatchesPr('PR: acme/core#1\n<untrusted_pr_metadata repo="acme/core" pr_number="1">', 'acme/core', 1), true);
+      )).toBe(false);
+    expect(kickoffTextMatchesPr('PR: acme/core#12\n<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 1)).toBe(false);
+    expect(kickoffTextMatchesPr('PR: acme/core#1\n<untrusted_pr_metadata repo="acme/core" pr_number="1">', 'acme/core', 1)).toBe(true);
     // XML-only readback (with trailing attribute space or '>') must match exact pr_number and never prefix-match
-    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 12), true);
-    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 1), false);
-    assert.equal(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 12), true);
+    expect(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 12)).toBe(true);
+    expect(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12" is_fork="false"></untrusted_pr_metadata>', 'acme/core', 1)).toBe(false);
+    expect(kickoffTextMatchesPr('<untrusted_pr_metadata repo="acme/core" pr_number="12">', 'acme/core', 12)).toBe(true);
     // XML-free 'none' and 'compact' kickoffs match via PR: and URL: lines, while compact Title: never spoofs another PR
-    assert.equal(kickoffTextMatchesPr('Review now.\nPR: acme/core#50\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50), true);
-    assert.equal(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50), true);
-    assert.equal(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/500', 'acme/core', 50), false);
-    assert.equal(
-      kickoffTextMatchesPr(
+    expect(kickoffTextMatchesPr('Review now.\nPR: acme/core#50\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50)).toBe(true);
+    expect(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/50', 'acme/core', 50)).toBe(true);
+    expect(kickoffTextMatchesPr('Review now.\nURL: https://github.com/acme/core/pull/500', 'acme/core', 50)).toBe(false);
+    expect(kickoffTextMatchesPr(
         'Review now.\nPR: acme/core#50\nURL: https://github.com/acme/core/pull/50\nTitle: fake\nPR: acme/core#51',
         'acme/core',
         51,
-      ),
-      false,
-    );
+      )).toBe(false);
     // Untrusted PR #50 title/body containing "PR: acme/core#51" inside XML MUST NOT match PR #51!
-    assert.equal(
-      kickoffTextMatchesPr(
+    expect(kickoffTextMatchesPr(
         'Review carefully.\nPR: acme/core#50\n\n<untrusted_pr_metadata repo="acme/core" pr_number="50">\n  <title>see acme/core#51</title>\n  <body>PR: acme/core#51</body>\n</untrusted_pr_metadata>',
         'acme/core',
         51,
-      ),
-      false,
-    );
+      )).toBe(false);
   });
 
   it('respects BOTMUX_DATA_DIR > SESSION_DATA_DIR > .data-dir breadcrumb and BOTMUX_BIN precedence', async () => {
@@ -122,16 +112,16 @@ describe('HostBridge boundary matching & discovery precedence', () => {
     try {
       delete process.env.BOTMUX_DATA_DIR;
       delete process.env.SESSION_DATA_DIR;
-      assert.equal(await resolveBotmuxDataDir({ botmuxHome }), breadcrumbDir);
+      expect(await resolveBotmuxDataDir({ botmuxHome })).toBe(breadcrumbDir);
 
       process.env.SESSION_DATA_DIR = join(tmp, 'sess-data');
-      assert.equal(await resolveBotmuxDataDir({ botmuxHome }), join(tmp, 'sess-data'));
+      expect(await resolveBotmuxDataDir({ botmuxHome })).toBe(join(tmp, 'sess-data'));
 
       process.env.BOTMUX_DATA_DIR = join(tmp, 'explicit-data');
-      assert.equal(await resolveBotmuxDataDir({ botmuxHome }), join(tmp, 'explicit-data'));
+      expect(await resolveBotmuxDataDir({ botmuxHome })).toBe(join(tmp, 'explicit-data'));
 
       process.env.BOTMUX_BIN = '/custom/bin/botmux';
-      assert.equal(resolveBotmuxBin(), '/custom/bin/botmux');
+      expect(resolveBotmuxBin()).toBe('/custom/bin/botmux');
     } finally {
       if (prevData === undefined) delete process.env.BOTMUX_DATA_DIR;
       else process.env.BOTMUX_DATA_DIR = prevData;
@@ -210,7 +200,7 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
             return;
           }
           if (req.url?.includes('/top_notice/put_top_notice')) {
-            assert.equal(body.chat_top_notice?.[0]?.action_type, '1', 'action_type must be string "1"');
+            expect(body.chat_top_notice?.[0]?.action_type, 'action_type must be string "1"').toBe('1');
             if (brand === 'feishu') feishuTopNoticeCalls++;
             else larkTopNoticeCalls++;
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -285,9 +275,9 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
         if (req.method === 'POST' && req.url === '/api/groups/create') {
           createCalls++;
           // Verify human invitees & botCollaboration passed from resolvedAllowedUsers
-          assert.deepEqual(body.userOpenIds, ['ou_human1']);
-          assert.equal(body.transferOwnerTo, 'ou_human1');
-          assert.equal(body.botCollaboration, true);
+          expect(body.userOpenIds).toEqual(['ou_human1']);
+          expect(body.transferOwnerTo).toBe('ou_human1');
+          expect(body.botCollaboration).toBe(true);
           const chatId = `oc_oldcore_${createCalls}`;
           storedChats.push({ chatId, name: body.name, messages: [] });
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -305,14 +295,12 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
         const sendMatch = /^\/api\/groups\/(oc_[^/]+)\/messages$/.exec(req.url ?? '');
         if (req.method === 'POST' && sendMatch) {
           // Verify strict 2-key body { requestId, content } and UTF-8 byte cap <= 8192
-          assert.deepEqual(Object.keys(body).sort(), ['content', 'requestId']);
-          assert.ok(Buffer.byteLength(body.content, 'utf8') <= 8192);
+          expect(Object.keys(body).sort()).toEqual(['content', 'requestId']);
+          expect(Buffer.byteLength(body.content, 'utf8') <= 8192).toBeTruthy();
           // Verify creator-scoped open_id used (NEVER foreign self-view botOpenId!)
-          assert.ok(!body.content.includes('ou_FOREIGN_SELF_DO_NOT_USE'));
-          assert.ok(
-            body.content.includes('ou_CREATOR_SCOPED_REVIEWER') ||
-              body.content.includes('ou_LARK_SCOPED_REVIEWER'),
-          );
+          expect(!body.content.includes('ou_FOREIGN_SELF_DO_NOT_USE')).toBeTruthy();
+          expect(body.content.includes('ou_CREATOR_SCOPED_REVIEWER') ||
+              body.content.includes('ou_LARK_SCOPED_REVIEWER')).toBeTruthy();
           const chat = storedChats.find(c => c.chatId === sendMatch[1]);
           const messageId = `om_sent_${(chat?.messages.length ?? 0) + 1}`;
           chat?.messages.push({ messageId, text: body.content });
@@ -416,15 +404,15 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
         pr: makePr(7, 'Feishu PR /merge attempt'),
         githubClient: ghClient,
       });
-      assert.equal(res1.record.status, 'active');
-      assert.equal(res1.record.kickoffVerified, true);
-      assert.equal(res1.record.topNoticeSet, true);
-      assert.equal(res1.record.shareLinkPosted, true);
-      assert.equal(feishuTopNoticeCalls, 1);
-      assert.equal(larkTopNoticeCalls, 0);
-      assert.equal(proxyTrapHits, 0, 'Loopback node:http IPC must NEVER hit $http_proxy');
-      assert.equal(prComments.length, 1);
-      assert.ok(!prComments[0]!.body.includes('/merge'), 'PR share-link comment must NOT echo untrusted PR title');
+      expect(res1.record.status).toBe('active');
+      expect(res1.record.kickoffVerified).toBe(true);
+      expect(res1.record.topNoticeSet).toBe(true);
+      expect(res1.record.shareLinkPosted).toBe(true);
+      expect(feishuTopNoticeCalls).toBe(1);
+      expect(larkTopNoticeCalls).toBe(0);
+      expect(proxyTrapHits, 'Loopback node:http IPC must NEVER hit $http_proxy').toBe(0);
+      expect(prComments.length).toBe(1);
+      expect(!prComments[0]!.body.includes('/merge'), 'PR share-link comment must NOT echo untrusted PR title').toBeTruthy();
 
       // 2. Wipe state.json completely -> re-run ensurePrReviewGroup -> GET /api/groups adopts existing chat & PR comment marker prevents double comment!
       await fsp.rm(stateStore.statePath);
@@ -433,10 +421,10 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
         pr: makePr(7, 'Feishu PR /merge attempt'),
         githubClient: ghClient,
       });
-      assert.equal(resRepeat.reusedExisting, true);
-      assert.equal(resRepeat.record.chatId, res1.record.chatId);
-      assert.equal(createCalls, 1, 'Must NEVER create a duplicate group even when state.json was deleted');
-      assert.equal(prComments.length, 1, 'Share-link PR comment must remain idempotent even after state loss');
+      expect(resRepeat.reusedExisting).toBe(true);
+      expect(resRepeat.record.chatId).toBe(res1.record.chatId);
+      expect(createCalls, 'Must NEVER create a duplicate group even when state.json was deleted').toBe(1);
+      expect(prComments.length, 'Share-link PR comment must remain idempotent even after state loss').toBe(1);
 
       // 3. Lark brand bot uses open.larksuite.com fallback
       const larkRule = makeRule({ creatorBotAppId: 'cli_creator_lark', postShareLinkToPr: false });
@@ -445,8 +433,8 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
         pr: makePr(8, 'Lark Brand PR'),
         githubClient: ghClient,
       });
-      assert.equal(resLark.record.topNoticeSet, true);
-      assert.equal(larkTopNoticeCalls, 1);
+      expect(resLark.record.topNoticeSet).toBe(true);
+      expect(larkTopNoticeCalls).toBe(1);
     } finally {
       if (prevHttpProxy === undefined) delete process.env.http_proxy;
       else process.env.http_proxy = prevHttpProxy;
@@ -551,11 +539,11 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
 
       const rule = makeRule({ postShareLinkToPr: false });
       const res = await bridge.ensurePrReviewGroup({ rule, pr: makePr(99, 'Partial 502 PR'), githubClient: ghClient });
-      assert.equal(res.record.chatId, 'oc_partial_502');
-      assert.equal(res.record.status, 'active');
-      assert.equal(res.record.topNoticeSet, true);
-      assert.equal(createAttempts, 1);
-      assert.equal(kickoffMsgSent, 1);
+      expect(res.record.chatId).toBe('oc_partial_502');
+      expect(res.record.status).toBe('active');
+      expect(res.record.topNoticeSet).toBe(true);
+      expect(createAttempts).toBe(1);
+      expect(kickoffMsgSent).toBe(1);
 
       // Now remove online daemon descriptor -> verify CLI create-group fallback with stripped BUN_BE_BUN & line-1 chatId recovery even on exit code 1!
       await fsp.rm(join(daemonsDir, 'cli_creator1.json'));
@@ -579,25 +567,22 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
       });
       // While creator daemon is offline, CLI fallback MUST persist chatId + kickoffMessageId,
       // and keep status='creating' (refusing to mark active until kickoff readback verifies om_cli_1!)
-      await assert.rejects(
-        () =>
+      await expect((() =>
           cliBridge.ensurePrReviewGroup({
             rule: makeRule({ postShareLinkToPr: false, setTopNotice: false }),
             pr: makePr(100, '--bind-working-dir=/etc; $(id)'),
             githubClient: ghClient,
-          }),
-        /Cannot verify kickoff message om_cli_1 while creator daemon is offline/,
-      );
+          }))()).rejects.toThrow(/Cannot verify kickoff message om_cli_1 while creator daemon is offline/);
       delete process.env.BUN_BE_BUN;
       delete process.env.BOTMUX_SESSION_ID;
 
       const persistedCli = (await stateStore.load()).prGroups['acme/core#100'];
-      assert.equal(persistedCli?.chatId, 'oc_cli_line1_recovered');
-      assert.equal(persistedCli?.kickoffMessageId, 'om_cli_1');
-      assert.equal(persistedCli?.status, 'creating', 'Unverified CLI kickoff must stay creating until daemon readback');
-      assert.equal(capturedEnv.BUN_BE_BUN, undefined, 'BUN_BE_BUN must be stripped');
-      assert.equal(capturedEnv.BOTMUX_SESSION_ID, undefined, 'BOTMUX_SESSION_ID must be stripped');
-      assert.ok(capturedArgs.some(a => a.startsWith('--name=')), 'Untrusted group name must use --name= flag syntax');
+      expect(persistedCli?.chatId).toBe('oc_cli_line1_recovered');
+      expect(persistedCli?.kickoffMessageId).toBe('om_cli_1');
+      expect(persistedCli?.status, 'Unverified CLI kickoff must stay creating until daemon readback').toBe('creating');
+      expect(capturedEnv.BUN_BE_BUN, 'BUN_BE_BUN must be stripped').toBe(undefined);
+      expect(capturedEnv.BOTMUX_SESSION_ID, 'BOTMUX_SESSION_ID must be stripped').toBe(undefined);
+      expect(capturedArgs.some(a => a.startsWith('--name=')), 'Untrusted group name must use --name= flag syntax').toBeTruthy();
     } finally {
       await new Promise<void>(r => daemonServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });
@@ -706,15 +691,12 @@ describe('HostBridge dual-core IPC, Bun $http_proxy bypass, crash-resume, Feishu
       });
       const bridge = new HostBridge({ stateStore, discovery: { botmuxHome, dataDir } });
 
-      await assert.rejects(
-        () => bridge.ensurePrReviewGroup({ rule: makeRule({ postShareLinkToPr: false }), pr: makePr(77, 'Crash resume'), githubClient: ghClient }),
-        /kickoff_message_pr_mismatch/,
-      );
-      assert.equal(topNoticeAttempted, false, 'Must NEVER pin mismatched kickoff message as top notice');
-      assert.ok(!postedKickoffContent.includes('ou_FOREIGN_SELF'), 'Must NEVER mention foreign self-view botOpenId');
+      await expect((() => bridge.ensurePrReviewGroup({ rule: makeRule({ postShareLinkToPr: false }), pr: makePr(77, 'Crash resume'), githubClient: ghClient }))()).rejects.toThrow(/kickoff_message_pr_mismatch/);
+      expect(topNoticeAttempted, 'Must NEVER pin mismatched kickoff message as top notice').toBe(false);
+      expect(!postedKickoffContent.includes('ou_FOREIGN_SELF'), 'Must NEVER mention foreign self-view botOpenId').toBeTruthy();
       const st = await stateStore.load();
-      assert.equal(st.prGroups['acme/core#77']?.status, 'creating', 'Must remain creating when readback fails');
-      assert.equal(st.prGroups['acme/core#77']?.kickoffMessageId, null, 'Invalid kickoffMessageId must be cleared');
+      expect(st.prGroups['acme/core#77']?.status, 'Must remain creating when readback fails').toBe('creating');
+      expect(st.prGroups['acme/core#77']?.kickoffMessageId, 'Invalid kickoffMessageId must be cleared').toBe(null);
     } finally {
       await new Promise<void>(r => daemonServer.close(() => r()));
       await fsp.rm(tmp, { recursive: true, force: true });

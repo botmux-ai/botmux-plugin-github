@@ -295,12 +295,19 @@ When `webhook.enabled` is `true` and `webhook.secret` is at least 32 high-entrop
 
 ### Development
 
+Requires [Bun](https://bun.sh) 1.5.0 (the repo pins `packageManager`):
+
 ```bash
-npm ci
-npm run typecheck
-npm run build
-npm test
+bun install --frozen-lockfile
+bun run typecheck   # bun check
+bun run build       # Bun.build -> dist/
+bun run validate
+bun run test        # typecheck + build + validate + unit + integration
 ```
+
+The tarball packaging integration test shells out to `npm pack`/`npm install` and
+probes the standalone `dist/` under both Node 22+ and Bun, so Node 22+ and npm
+must also be available locally.
 
 ---
 
@@ -313,7 +320,7 @@ npm test
 核心特性：
 
 - **默认严格休眠**：虽配置 `service.mode: "auto"` 随 `botmux start` 自动拉起，但在启用至少一条仓库监控规则前严格休眠，**零 GitHub API 请求、零飞书/Lark 调用**。
-- **自包含零运行时依赖**：通过 `esbuild` 打包全部代码进 `dist/`，零 `node_modules`、零原生 `.node` addon、零 Bun 专属 SQLite 依赖，同时兼容 Node 22+ 与 Botmux 编译单文件 Bun 二进制。
+- **自包含零运行时依赖**：通过 Bun 原生 `Bun.build` 打包全部代码进 `dist/`，零 `node_modules`、零原生 `.node` addon、零 Bun 专属 SQLite 依赖，产物同时兼容 Node 22+ 与 Bun（含 Botmux 编译单文件 Bun 二进制）。
 - **GitHub 工程级可靠性**：
   - 支持 Fine-grained PAT、GitHub App Installation Token（纯 `node:crypto` RS256 JWT，支持自定义 `apiBaseUrl` 适配 GHES）及本机 `gh auth token` 内存回退。
   - `If-None-Match` ETag 条件轮询，`304 Not Modified` 零配额消耗。

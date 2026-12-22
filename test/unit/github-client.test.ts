@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -8,6 +7,7 @@ import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
+import { expectRejectsError } from '../helpers/expect-error.ts';
 import { GitHubClient, GitHubRateLimitPausedError } from '../../src/github/client.ts';
 import { RateLimitTracker } from '../../src/github/ratelimit.ts';
 import {
@@ -25,7 +25,8 @@ async function withMockServer(
   const server = http.createServer(handler);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
-  assert.ok(addr && typeof addr === 'object');
+  expect(addr && typeof addr === 'object').toBeTruthy();
+  if (!addr || typeof addr === 'string') throw new Error('mock server did not bind a TCP address');
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   try {
     await fn(baseUrl, addr.port);
@@ -47,9 +48,9 @@ describe('RateLimitTracker invariants', () => {
       'x-ratelimit-remaining': '499',
       'x-ratelimit-reset': String(resetSec),
     });
-    assert.equal(tracker.isCoreLow(), true);
-    assert.equal(tracker.shouldPause({ resource: 'core', priority: 'non_core' }).paused, true);
-    assert.equal(tracker.shouldPause({ resource: 'core', priority: 'core' }).paused, false);
+    expect(tracker.isCoreLow()).toBe(true);
+    expect(tracker.shouldPause({ resource: 'core', priority: 'non_core' }).paused).toBe(true);
+    expect(tracker.shouldPause({ resource: 'core', priority: 'core' }).paused).toBe(false);
 
     // Core exactly 500 / 5000 => 500*10 = 5000 (not < 5000) => healthy!
     tracker.noteHeaders({
@@ -58,7 +59,7 @@ describe('RateLimitTracker invariants', () => {
       'x-ratelimit-remaining': '500',
       'x-ratelimit-reset': String(resetSec),
     });
-    assert.equal(tracker.isCoreLow(), false);
+    expect(tracker.isCoreLow()).toBe(false);
 
     // Untracked graphql remaining=0 must NOT pollute core
     tracker.noteHeaders({
@@ -67,7 +68,7 @@ describe('RateLimitTracker invariants', () => {
       'x-ratelimit-remaining': '0',
       'x-ratelimit-reset': String(resetSec),
     });
-    assert.equal(tracker.isCoreLow(), false);
+    expect(tracker.isCoreLow()).toBe(false);
 
     // Search 2 / 30 (<10%) pauses search only, never core
     tracker.noteHeaders({
@@ -76,10 +77,10 @@ describe('RateLimitTracker invariants', () => {
       'x-ratelimit-remaining': '2',
       'x-ratelimit-reset': String(resetSec),
     });
-    assert.equal(tracker.isSearchLow(), true);
-    assert.equal(tracker.isCoreLow(), false);
-    assert.equal(tracker.shouldPause({ resource: 'search', priority: 'non_core' }).paused, true);
-    assert.equal(tracker.shouldPause({ resource: 'core', priority: 'non_core' }).paused, false);
+    expect(tracker.isSearchLow()).toBe(true);
+    expect(tracker.isCoreLow()).toBe(false);
+    expect(tracker.shouldPause({ resource: 'search', priority: 'non_core' }).paused).toBe(true);
+    expect(tracker.shouldPause({ resource: 'core', priority: 'non_core' }).paused).toBe(false);
   });
 
   it('enforces secondary 429/403 precedence (Retry-After -> core reset if remaining==0 -> 1m..1h monotonic backoff) without single-200 reset', () => {
@@ -97,12 +98,12 @@ describe('RateLimitTracker invariants', () => {
       },
       'You have exceeded a secondary rate limit',
     );
-    assert.equal(tracker.pauseRemainingMs(), 60_000, 'First secondary pause must be 1m');
+    expect(tracker.pauseRemainingMs(), 'First secondary pause must be 1m').toBe(60_000);
 
     // Concurrent hit during active pause coalesces without doubling
     nowMs += 10_000;
     tracker.notePause(429, {}, 'Too Many Requests');
-    assert.equal(tracker.pauseRemainingMs(), 50_000);
+    expect(tracker.pauseRemainingMs()).toBe(50_000);
 
     // Advance past 1m pause (within 1*pauseStep quiet window): even after a 200 OK header, next hit doubles to 2m!
     nowMs += 55_000; // now = T + 65s (< backoffUntil + 60s = T + 120s)
@@ -113,17 +114,17 @@ describe('RateLimitTracker invariants', () => {
       'x-ratelimit-reset': String(farResetSec),
     });
     tracker.notePause(429, {}, 'Too Many Requests');
-    assert.equal(tracker.pauseRemainingMs(), 120_000, 'Second secondary pause must double to 2m');
+    expect(tracker.pauseRemainingMs(), 'Second secondary pause must double to 2m').toBe(120_000);
 
     // Advance far past quiet window (now >= backoffUntil + pauseStep): resets cleanly to 1m
     nowMs += 120_000 + 120_001;
     tracker.notePause(429, {}, 'Too Many Requests');
-    assert.equal(tracker.pauseRemainingMs(), 60_000, 'Backoff resets to 1m only after quiet window');
+    expect(tracker.pauseRemainingMs(), 'Backoff resets to 1m only after quiet window').toBe(60_000);
 
     // Explicit Retry-After respects exact seconds and NEVER shortens active pause or mutates pauseStep
     nowMs += 60_000 + 60_001; // quiet reset
     tracker.notePause(429, { 'retry-after': '180' }, 'Too Many Requests');
-    assert.equal(tracker.pauseRemainingMs(), 180_000);
+    expect(tracker.pauseRemainingMs()).toBe(180_000);
 
     // Non-core quota exhaustion (search remaining=0, no Retry-After) must NOT trigger global pause
     nowMs += 200_000;
@@ -136,14 +137,14 @@ describe('RateLimitTracker invariants', () => {
       },
       'API rate limit exceeded',
     );
-    assert.equal(tracker.isGloballyPaused(), false);
+    expect(tracker.isGloballyPaused()).toBe(false);
 
     // Monotonic 1m -> 2m -> 4m -> 8m -> 16m -> 32m -> 1h -> 1h cap
     const capTracker = new RateLimitTracker({ now: () => nowMs });
     const expectedMins = [1, 2, 4, 8, 16, 32, 60, 60];
     for (const m of expectedMins) {
       capTracker.notePause(429, {}, 'Too Many Requests');
-      assert.equal(capTracker.pauseRemainingMs(), m * 60_000);
+      expect(capTracker.pauseRemainingMs()).toBe(m * 60_000);
       nowMs += m * 60_000 + 1000; // past pause, within 1*pauseStep quiet window
     }
 
@@ -151,7 +152,7 @@ describe('RateLimitTracker invariants', () => {
     const dateTracker = new RateLimitTracker({ now: () => nowMs });
     const futureDate = new Date(nowMs + 95_000).toUTCString();
     dateTracker.notePause(429, { 'retry-after': futureDate }, 'Too Many Requests');
-    assert.ok(dateTracker.pauseRemainingMs() >= 90_000 && dateTracker.pauseRemainingMs() <= 96_000);
+    expect(dateTracker.pauseRemainingMs() >= 90_000 && dateTracker.pauseRemainingMs() <= 96_000).toBeTruthy();
 
     nowMs += 120_000;
     const coreResetSec = Math.floor((nowMs + 240_000) / 1000);
@@ -160,7 +161,7 @@ describe('RateLimitTracker invariants', () => {
       { 'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(coreResetSec) },
       'API rate limit exceeded',
     );
-    assert.ok(dateTracker.pauseRemainingMs() >= 235_000 && dateTracker.pauseRemainingMs() <= 241_000);
+    expect(dateTracker.pauseRemainingMs() >= 235_000 && dateTracker.pauseRemainingMs() <= 241_000).toBeTruthy();
   });
 });
 
@@ -224,16 +225,16 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         });
 
         const first = await clientA.listOpenPullRequests('acme', 'repo');
-        assert.equal(first.notModified, false);
-        assert.equal(first.pulls.length, 1);
-        assert.equal(first.etag, '"etag-v1"');
+        expect(first.notModified).toBe(false);
+        expect(first.pulls.length).toBe(1);
+        expect(first.etag).toBe('"etag-v1"');
 
         const second = await clientA.listOpenPullRequests('acme', 'repo', {
           persistedEtag: first.etag,
           persistedEtagKey: first.etagKey,
         });
-        assert.equal(second.notModified, true);
-        assert.equal(seenEtags[1], '"etag-v1"');
+        expect(second.notModified).toBe(true);
+        expect(seenEtags[1]).toBe('"etag-v1"');
 
         // Different PAT credential must NOT reuse clientA's persisted ETag!
         const clientB = new GitHubClient({
@@ -249,9 +250,9 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
           persistedEtag: first.etag,
           persistedEtagKey: first.etagKey,
         });
-        assert.equal(third.notModified, false);
-        assert.equal(seenEtags[2], undefined);
-        assert.equal(reqCount, 3);
+        expect(third.notModified).toBe(false);
+        expect(seenEtags[2]).toBe(undefined);
+        expect(reqCount).toBe(3);
       },
     );
   });
@@ -269,7 +270,7 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         if (req.method === 'POST' && req.url === '/api/v3/app/installations/999/access_tokens') {
           tokenExchanges++;
           const auth = req.headers.authorization ?? '';
-          assert.ok(auth.startsWith('Bearer eyJ'), 'Must authenticate exchange with RS256 JWT');
+          expect(auth.startsWith('Bearer eyJ'), 'Must authenticate exchange with RS256 JWT').toBeTruthy();
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -280,7 +281,7 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
           return;
         }
         if (req.method === 'GET' && req.url === '/api/v3/installation/repositories?per_page=1') {
-          assert.equal(req.headers.authorization, 'Bearer ghs_installToken1234567890abcdef1234');
+          expect(req.headers.authorization).toBe('Bearer ghs_installToken1234567890abcdef1234');
           res.writeHead(200, {
             'Content-Type': 'application/json',
             'X-RateLimit-Resource': 'core',
@@ -309,15 +310,15 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         });
 
         const r1 = await client.testAuth();
-        assert.equal(r1.ok, true);
-        assert.equal(r1.resolvedMethod, 'github_app');
-        assert.ok(r1.identity?.includes('app:12345/installation:999'));
-        assert.equal(r1.rateLimit?.remaining, 4950);
+        expect(r1.ok).toBe(true);
+        expect(r1.resolvedMethod).toBe('github_app');
+        expect(r1.identity?.includes('app:12345/installation:999')).toBeTruthy();
+        expect(r1.rateLimit?.remaining).toBe(4950);
 
         // Second call reuses cached installation token (still 1 exchange)
         const r2 = await client.testAuth();
-        assert.equal(r2.ok, true);
-        assert.equal(tokenExchanges, 1);
+        expect(r2.ok).toBe(true);
+        expect(tokenExchanges).toBe(1);
       },
     );
   });
@@ -356,10 +357,10 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         });
 
         const res = await client.testAuth();
-        assert.equal(res.ok, true);
-        assert.equal(res.resolvedMethod, 'gh_cli');
-        assert.equal(res.identity, '@dev-user');
-        assert.equal(ghCalls, 2);
+        expect(res.ok).toBe(true);
+        expect(res.resolvedMethod).toBe('gh_cli');
+        expect(res.identity).toBe('@dev-user');
+        expect(ghCalls).toBe(2);
       },
     );
   });
@@ -389,16 +390,16 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
             proxy: { url: badProxy },
             allowInsecureLocalForTests: true,
           });
-          await assert.rejects(
-            () => client.request({ method: 'GET', path: '/user' }),
-            (err: unknown) => {
-              assert.ok(err instanceof ProxyConfigError);
-              assert.ok(!err.message.includes('s3cr3t'), 'Proxy password must be redacted');
-              return true;
-            },
+          const proxyErr = await expectRejectsError(() =>
+            client.request({ method: 'GET', path: '/user' }),
           );
+          expect(proxyErr).toBeInstanceOf(ProxyConfigError);
+          expect(
+            !(proxyErr as Error).message.includes('s3cr3t'),
+            'Proxy password must be redacted',
+          ).toBeTruthy();
         }
-        assert.equal(directHits, 0, 'Fail-closed proxy must NEVER fall back to direct connection');
+        expect(directHits, 'Fail-closed proxy must NEVER fall back to direct connection').toBe(0);
       },
     );
 
@@ -418,12 +419,13 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
           },
           allowInsecureLocalForTests: true,
         });
-        await assert.rejects(
-          () => client.request({ method: 'GET', path: '/user' }),
-          (err: unknown) =>
-            err instanceof CrossOriginRedirectError ||
-            (err instanceof Error && err.message.includes('cross-origin redirect')),
+        const redirectErr = await expectRejectsError(() =>
+          client.request({ method: 'GET', path: '/user' }),
         );
+        expect(
+          redirectErr instanceof CrossOriginRedirectError ||
+            (redirectErr instanceof Error && redirectErr.message.includes('cross-origin redirect')),
+        ).toBe(true);
       },
     );
 
@@ -441,13 +443,10 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         'https://localhost./api/v3',
         'https://metadata.google.internal./api/v3',
       ]) {
-        assert.throws(
-          () => validateGitHubApiBaseUrl(badBase, { allowInsecureLocalForTests: false }),
-          SsrfBlockedError,
-        );
+        expect(() => validateGitHubApiBaseUrl(badBase, { allowInsecureLocalForTests: false })).toThrow(SsrfBlockedError);
       }
-      assert.equal(isIpAddressBlocked('0:0:0:0:0:0:0:1', { allowPrivateIntranet: true }), true);
-      assert.equal(isIpAddressBlocked('fd00:0ec2::254', { allowPrivateIntranet: true }), true);
+      expect(isIpAddressBlocked('0:0:0:0:0:0:0:1', { allowPrivateIntranet: true })).toBe(true);
+      expect(isIpAddressBlocked('fd00:0ec2::254', { allowPrivateIntranet: true })).toBe(true);
     } finally {
       if (prevEnv !== undefined) process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = prevEnv;
     }
@@ -468,10 +467,10 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
           },
           allowInsecureLocalForTests: true,
         });
-        await assert.rejects(
-          () => client.request({ method: 'GET', path: '/user' }),
-          (err: unknown) => err instanceof Error && err.message.includes('outside allowed path prefix'),
+        const prefixErr = await expectRejectsError(() =>
+          client.request({ method: 'GET', path: '/user' }),
         );
+        expect(prefixErr instanceof Error && prefixErr.message.includes('outside allowed path prefix')).toBe(true);
       },
     );
   });
@@ -507,7 +506,7 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
     let targetHits = 0;
     const tlsTarget = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
       targetHits++;
-      assert.equal(req.headers.authorization, 'Bearer github_pat_connectTunnelToken12345678');
+      expect(req.headers.authorization).toBe('Bearer github_pat_connectTunnelToken12345678');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ login: 'proxied-user' }));
     });
@@ -520,11 +519,8 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
     });
     proxyServer.on('connect', (req, clientSocket, head) => {
       connectCount++;
-      assert.equal(req.headers.authorization, undefined, 'Target GitHub Authorization MUST NOT be sent on CONNECT');
-      assert.ok(
-        String(req.headers['proxy-authorization'] ?? '').startsWith('Basic '),
-        'Proxy-Authorization must be sent on CONNECT',
-      );
+      expect(req.headers.authorization, 'Target GitHub Authorization MUST NOT be sent on CONNECT').toBe(undefined);
+      expect(String(req.headers['proxy-authorization'] ?? '').startsWith('Basic '), 'Proxy-Authorization must be sent on CONNECT').toBeTruthy();
       if (rejectWith407) {
         clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n');
         return;
@@ -567,16 +563,16 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
       });
 
       const okRes = await client.testAuth();
-      assert.equal(okRes.ok, true, `CONNECT testAuth failed: ${okRes.error}`);
-      assert.equal(okRes.identity, '@proxied-user');
-      assert.equal(connectCount, 1);
-      assert.equal(targetHits, 1);
+      expect(okRes.ok, `CONNECT testAuth failed: ${okRes.error}`).toBe(true);
+      expect(okRes.identity).toBe('@proxied-user');
+      expect(connectCount).toBe(1);
+      expect(targetHits).toBe(1);
 
       // Proxy 407 fails closed with zero direct fallback
       rejectWith407 = true;
       const failRes = await client.testAuth();
-      assert.equal(failRes.ok, false);
-      assert.equal(targetHits, 1, 'Failed CONNECT proxy must NEVER fall back direct');
+      expect(failRes.ok).toBe(false);
+      expect(targetHits, 'Failed CONNECT proxy must NEVER fall back direct').toBe(1);
     } finally {
       await Promise.all([
         new Promise<void>(r => tlsTarget.close(() => r())),
@@ -643,18 +639,18 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
           allowInsecureLocalForTests: true,
         });
 
-        await assert.rejects(() => client.listOpenPullRequests('acme', 'big'));
+        await expect((() => client.listOpenPullRequests('acme', 'big'))()).rejects.toThrow();
         // Next poll MUST NOT get 304 because failed page 2 must NOT have cached page-1 ETag!
         page2Fail = false;
         const ok = await client.listOpenPullRequests('acme', 'big');
-        assert.equal(ok.notModified, false);
-        assert.equal(ok.pulls.length, 100);
+        expect(ok.notModified).toBe(false);
+        expect(ok.pulls.length).toBe(100);
 
         // Now cached -> normal poll gets 304, while bypassEtag: true gets fresh 200
         const cached304 = await client.listOpenPullRequests('acme', 'big');
-        assert.equal(cached304.notModified, true);
+        expect(cached304.notModified).toBe(true);
         const bypassed = await client.listOpenPullRequests('acme', 'big', { bypassEtag: true });
-        assert.equal(bypassed.notModified, false);
+        expect(bypassed.notModified).toBe(false);
       },
     );
   });
@@ -688,18 +684,11 @@ describe('GitHubClient (ETag 304, auth modes, fail-closed proxy, SSRF & redirect
         });
 
         await client.request({ method: 'GET', path: '/core-check', priority: 'core' });
-        await assert.rejects(
-          () => client.request({ method: 'GET', path: '/non-core-check', priority: 'non_core' }),
-          GitHubRateLimitPausedError,
-        );
+        await expect((() => client.request({ method: 'GET', path: '/non-core-check', priority: 'non_core' }))()).rejects.toThrow(GitHubRateLimitPausedError);
 
-        await assert.rejects(() =>
-          client.request({ method: 'GET', path: '/trigger-429', priority: 'core' }),
-        );
-        await assert.rejects(
-          () => client.request({ method: 'GET', path: '/after-429', priority: 'core' }),
-          GitHubRateLimitPausedError,
-        );
+        await expect((() =>
+          client.request({ method: 'GET', path: '/trigger-429', priority: 'core' }))()).rejects.toThrow();
+        await expect((() => client.request({ method: 'GET', path: '/after-429', priority: 'core' }))()).rejects.toThrow(GitHubRateLimitPausedError);
       },
     );
   });

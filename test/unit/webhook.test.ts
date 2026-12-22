@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import { promises as fsp } from 'node:fs';
@@ -57,21 +56,21 @@ function makeWebhookPrBody(repo = 'acme/example', prNumber = 12, action = 'opene
 
 describe('Webhook cryptographic verification, secret strength & delivery dedup', () => {
   it('enforces >= 32 UTF-8 bytes and >= 8 distinct characters for webhook secrets', () => {
-    assert.equal(isWebhookSecretAcceptable(''), false);
-    assert.equal(isWebhookSecretAcceptable('short-secret-31-bytes-123456789'), false);
-    assert.equal(isWebhookSecretAcceptable('a'.repeat(40)), false);
-    assert.equal(isWebhookSecretAcceptable(' '.repeat(40)), false);
-    assert.equal(isWebhookSecretAcceptable(STRONG_SECRET), true);
+    expect(isWebhookSecretAcceptable('')).toBe(false);
+    expect(isWebhookSecretAcceptable('short-secret-31-bytes-123456789')).toBe(false);
+    expect(isWebhookSecretAcceptable('a'.repeat(40))).toBe(false);
+    expect(isWebhookSecretAcceptable(' '.repeat(40))).toBe(false);
+    expect(isWebhookSecretAcceptable(STRONG_SECRET)).toBe(true);
   });
 
   it('verifies exact raw-byte HMAC-SHA256 via timingSafeEqual BEFORE JSON.parse', () => {
     const raw = makeWebhookPrBody();
-    assert.equal(verifyGitHubWebhookSignature(raw, sign(raw), STRONG_SECRET), true);
+    expect(verifyGitHubWebhookSignature(raw, sign(raw), STRONG_SECRET)).toBe(true);
 
     // 1-byte mutation fails
     const mutated = Buffer.from(raw);
     mutated[mutated.length - 1] = mutated[mutated.length - 1]! ^ 0x01;
-    assert.equal(verifyGitHubWebhookSignature(mutated, sign(raw), STRONG_SECRET), false);
+    expect(verifyGitHubWebhookSignature(mutated, sign(raw), STRONG_SECRET)).toBe(false);
 
     // Malformed JSON with invalid signature MUST return 401 (NOT 400 JSON error)
     const dedup = new DeliveryDedupCache();
@@ -88,13 +87,13 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       allowedRepoKeys: new Set(['acme/example']),
       dedupCache: dedup,
     });
-    assert.equal(res.status, 401);
-    assert.equal(res.reason, 'invalid_signature');
+    expect(res.status).toBe(401);
+    expect(res.reason).toBe('invalid_signature');
 
     // Duplicate header array rejected
-    assert.equal(verifyGitHubWebhookSignature(raw, [sign(raw), sign(raw)], STRONG_SECRET), false);
+    expect(verifyGitHubWebhookSignature(raw, [sign(raw), sign(raw)], STRONG_SECRET)).toBe(false);
     // Uppercase hex rejected
-    assert.equal(verifyGitHubWebhookSignature(raw, sign(raw).toUpperCase(), STRONG_SECRET), false);
+    expect(verifyGitHubWebhookSignature(raw, sign(raw).toUpperCase(), STRONG_SECRET)).toBe(false);
   });
 
   it('does not pollute delivery dedup cache on unauthenticated or non-allowlisted repo deliveries and deduplicates replays', () => {
@@ -117,9 +116,9 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
         allowedRepoKeys: allowed,
         dedupCache: dedup,
       });
-      assert.equal(r.status, 401);
+      expect(r.status).toBe(401);
     }
-    assert.equal(dedup.size(), 0);
+    expect(dedup.size()).toBe(0);
 
     // Signed delivery for non-allowlisted repo rejected 403 and NOT recorded in dedup
     const otherBody = makeWebhookPrBody('evil/other-repo', 1);
@@ -136,8 +135,8 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       allowedRepoKeys: allowed,
       dedupCache: dedup,
     });
-    assert.equal(otherRes.status, 403);
-    assert.equal(dedup.size(), 0);
+    expect(otherRes.status).toBe(403);
+    expect(dedup.size()).toBe(0);
 
     // Valid allowlisted delivery accepted 202, replay returns 200 duplicate
     const first = verifyAndParseWebhookPayload({
@@ -153,8 +152,8 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       allowedRepoKeys: allowed,
       dedupCache: dedup,
     });
-    assert.equal(first.status, 202);
-    assert.equal(first.duplicate, false);
+    expect(first.status).toBe(202);
+    expect(first.duplicate).toBe(false);
     dedup.commit('good-deliv-1');
 
     const replay = verifyAndParseWebhookPayload({
@@ -170,8 +169,8 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       allowedRepoKeys: allowed,
       dedupCache: dedup,
     });
-    assert.equal(replay.status, 200);
-    assert.equal(replay.duplicate, true);
+    expect(replay.status).toBe(200);
+    expect(replay.duplicate).toBe(true);
 
     // Prototype keys like __proto__ must be rejected in X-GitHub-Delivery
     const protoRes = verifyAndParseWebhookPayload({
@@ -187,7 +186,7 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       allowedRepoKeys: allowed,
       dedupCache: dedup,
     });
-    assert.equal(protoRes.status, 400);
+    expect(protoRes.status).toBe(400);
   });
 
   it('PerPrSerialQueue executes same-PR tasks strictly FIFO without dropping callbacks or deadlocking on drain', async () => {
@@ -211,8 +210,8 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
       return 3;
     });
 
-    assert.deepEqual(await Promise.all([p1, p2, p3]), [1, 2, 3]);
-    assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2', 'start-3', 'end-3']);
+    expect(await Promise.all([p1, p2, p3])).toEqual([1, 2, 3]);
+    expect(order).toEqual(['start-1', 'end-1', 'start-2', 'end-2', 'start-3', 'end-3']);
 
     // Draining rejects queued unstarted tasks cleanly rather than hanging forever
     const slow = queue.enqueue('acme/repo#2', async () => {
@@ -221,8 +220,8 @@ describe('Webhook cryptographic verification, secret strength & delivery dedup',
     });
     const queued = queue.enqueue('acme/repo#2', async () => 'never');
     const drainPromise = queue.drain(2000);
-    await assert.rejects(() => queued, QueueDrainingError);
-    assert.equal(await slow, 'done');
+    await expect((() => queued)()).rejects.toThrow(QueueDrainingError);
+    expect(await slow).toBe('done');
     await drainPromise;
   });
 });
@@ -263,7 +262,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
         },
         body: huge,
       });
-      assert.equal(res413.status, 413);
+      expect(res413.status).toBe(413);
 
       // 2. Chunked Transfer-Encoding exceeding 1 MiB aborts immediately with 413 or socket destroy
       const chunkedResult = await new Promise<{ status?: number; destroyed?: boolean }>(resolve => {
@@ -294,7 +293,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
         }
         if (!req.destroyed) req.end();
       });
-      assert.ok(chunkedResult.status === 413 || chunkedResult.destroyed === true);
+      expect(chunkedResult.status === 413 || chunkedResult.destroyed === true).toBeTruthy();
 
       // 3. Control API anti-CSRF & DNS rebinding checks
       const badHost = await loopbackRequest({
@@ -306,7 +305,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
           'X-Botmux-Github-Token': svc.controlToken,
         },
       });
-      assert.equal(badHost.status, 403);
+      expect(badHost.status).toBe(403);
 
       const badOrigin = await loopbackRequest({
         port: svc.port,
@@ -318,7 +317,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
           'X-Botmux-Github-Token': svc.controlToken,
         },
       });
-      assert.equal(badOrigin.status, 403);
+      expect(badOrigin.status).toBe(403);
 
       const unauth = await loopbackRequest({
         port: svc.port,
@@ -326,7 +325,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
         path: '/api/status',
         headers: { Host: `127.0.0.1:${svc.port}` },
       });
-      assert.equal(unauth.status, 401);
+      expect(unauth.status).toBe(401);
 
       const missingCtrlHeader = await loopbackRequest({
         port: svc.port,
@@ -339,7 +338,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
         },
         body: '{}',
       });
-      assert.equal(missingCtrlHeader.status, 403);
+      expect(missingCtrlHeader.status).toBe(403);
 
       // Valid control token succeeds
       const okToken = await loopbackRequest({
@@ -351,7 +350,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
           'X-Botmux-Github-Token': svc.controlToken,
         },
       });
-      assert.equal(okToken.status, 200);
+      expect(okToken.status).toBe(200);
 
       // Valid .dashboard-secret HMAC also succeeds
       const hmacHeaders = signDaemonIpcHeaders(dashSecret, 'GET', '/api/status', svc.port);
@@ -364,7 +363,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
           ...hmacHeaders,
         },
       });
-      assert.equal(okHmac.status, 200);
+      expect(okHmac.status).toBe(200);
 
       // Replaying the same HMAC nonce must be rejected!
       const replayHmac = await loopbackRequest({
@@ -376,7 +375,7 @@ describe('Loopback HTTP webhook size limits (1 MiB) and Control API Anti-CSRF / 
           ...hmacHeaders,
         },
       });
-      assert.equal(replayHmac.status, 401);
+      expect(replayHmac.status).toBe(401);
     } finally {
       await svc.close();
       await fsp.rm(tmp, { recursive: true, force: true });

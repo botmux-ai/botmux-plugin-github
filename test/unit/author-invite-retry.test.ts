@@ -1,5 +1,4 @@
-import { describe, it } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, it, expect } from 'bun:test';
 import type { AuthorInviteConfig, PullRequestInfo, RepoRule } from '../../src/types.ts';
 import {
   AuthorInviteService,
@@ -149,9 +148,9 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
     const svc = new AuthorInviteService({ larkCliExec: exec, sleep: async ms => { sleeps.push(ms); } });
 
     const result = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(result.status, 'found');
-    assert.equal(calls, 3);
-    assert.deepEqual(sleeps, [500, 1500]);
+    expect(result.status).toBe('found');
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([500, 1500]);
   });
 
   it('preserves the structured stderr error code/message after exhausting three attempts', async () => {
@@ -166,15 +165,15 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
     });
 
     const result = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(result.status, 'error');
+    expect(result.status).toBe('error');
     if (result.status === 'error') {
-      assert.equal(result.code, 'NETWORK_EOF');
-      assert.match(result.message, /unexpected EOF while reading response/);
-      assert.match(result.message, /network\/unexpected_eof/);
-      assert.doesNotMatch(result.message, /synthetic update notice/);
+      expect(result.code).toBe('NETWORK_EOF');
+      expect(result.message).toMatch(/unexpected EOF while reading response/);
+      expect(result.message).toMatch(/network\/unexpected_eof/);
+      expect(result.message).not.toMatch(/synthetic update notice/);
     }
-    assert.equal(calls, 3);
-    assert.deepEqual(sleeps, [500, 1500]);
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([500, 1500]);
   });
 
   it('retries a raw stderr HTTP 503 envelope and never retries permanent HTTP 400', async () => {
@@ -194,12 +193,9 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
       },
       sleep: async ms => { transientSleeps.push(ms); },
     });
-    assert.equal(
-      (await transientSvc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status,
-      'found',
-    );
-    assert.equal(transientCalls, 2);
-    assert.deepEqual(transientSleeps, [500]);
+    expect((await transientSvc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status).toBe('found');
+    expect(transientCalls).toBe(2);
+    expect(transientSleeps).toEqual([500]);
 
     let permanentCalls = 0;
     const permanentSvc = new AuthorInviteService({
@@ -217,9 +213,9 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
       sleep: async () => { throw new Error('permanent error must not sleep'); },
     });
     const permanent = await permanentSvc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(permanent.status, 'error');
-    if (permanent.status === 'error') assert.equal(permanent.code, '400');
-    assert.equal(permanentCalls, 1);
+    expect(permanent.status).toBe('error');
+    if (permanent.status === 'error') expect(permanent.code).toBe('400');
+    expect(permanentCalls).toBe(1);
   });
 
   it('classifies network tokens from code alone without weakening numeric 4xx precedence', () => {
@@ -231,17 +227,9 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
       'NETWORK_EOF',
       'unexpected-eof',
     ]) {
-      assert.equal(
-        isTransientAuthorInviteError({ code, message: 'request failed' }),
-        true,
-        `${code} must be retryable even without a descriptive network message`,
-      );
+      expect(isTransientAuthorInviteError({ code, message: 'request failed' }), `${code} must be retryable even without a descriptive network message`).toBe(true);
     }
-    assert.equal(
-      isTransientAuthorInviteError({ code: 400, message: 'HTTP 503 service unavailable' }),
-      false,
-      'a permanent numeric code must win over transient-looking message text',
-    );
+    expect(isTransientAuthorInviteError({ code: 400, message: 'HTTP 503 service unavailable' }), 'a permanent numeric code must win over transient-looking message text').toBe(false);
   });
 
   it('retains lark_user_unavailable semantics for stderr JSON without retrying', async () => {
@@ -267,12 +255,12 @@ describe('lark-cli stderr errors and bounded transient retries', () => {
     });
 
     const result = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(result.status, 'error');
+    expect(result.status).toBe('error');
     if (result.status === 'error') {
-      assert.equal(result.code, 'lark_user_unavailable');
-      assert.match(result.message, /no user token/);
+      expect(result.code).toBe('lark_user_unavailable');
+      expect(result.message).toMatch(/no user token/);
     }
-    assert.equal(calls, 1);
+    expect(calls).toBe(1);
   });
 });
 
@@ -291,29 +279,29 @@ describe('Docx roster stale-on-error cache boundaries', () => {
       sleep: async () => {},
     });
 
-    assert.equal((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status, 'found');
-    assert.equal(calls, 1);
+    expect((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status).toBe('found');
+    expect(calls).toBe(1);
 
     now += 300_001;
     mode = 'eof';
     const stale = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(stale.status, 'found');
-    if (stale.status === 'found') assert.equal(stale.memberId, 'ou_test_alice');
-    assert.equal(calls, 4, 'stale fallback happens only after bounded retries are exhausted');
+    expect(stale.status).toBe('found');
+    if (stale.status === 'found') expect(stale.memberId).toBe('ou_test_alice');
+    expect(calls, 'stale fallback happens only after bounded retries are exhausted').toBe(4);
 
     // A stale fallback must not refresh fetchedAtMs; the immediately following call retries I/O.
     mode = 'success';
     openId = 'ou_test_alice_refreshed';
     const refreshed = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(refreshed.status, 'found');
-    if (refreshed.status === 'found') assert.equal(refreshed.memberId, openId);
-    assert.equal(calls, 5);
+    expect(refreshed.status).toBe('found');
+    if (refreshed.status === 'found') expect(refreshed.memberId).toBe(openId);
+    expect(calls).toBe(5);
 
     now += DOCX_ROSTER_MAX_STALE_MS + 1;
     mode = 'eof';
     const tooOld = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(tooOld.status, 'error');
-    if (tooOld.status === 'error') assert.equal(tooOld.code, 'NETWORK_EOF');
+    expect(tooOld.status).toBe('error');
+    if (tooOld.status === 'error') expect(tooOld.code).toBe('NETWORK_EOF');
   });
 
   it('never hides permanent failures behind stale cache', async () => {
@@ -335,12 +323,12 @@ describe('Docx roster stale-on-error cache boundaries', () => {
       },
       sleep: async () => { throw new Error('permanent failure must not retry'); },
     });
-    assert.equal((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status, 'found');
+    expect((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status).toBe('found');
     now += 300_001;
     const result = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(result.status, 'error');
-    if (result.status === 'error') assert.equal(result.code, '403');
-    assert.equal(calls, 2);
+    expect(result.status).toBe('error');
+    if (result.status === 'error') expect(result.code).toBe('403');
+    expect(calls).toBe(2);
   });
 
   it('does not turn an ordinary transient refresh into cached conflict or not_in_roster', async () => {
@@ -357,26 +345,22 @@ describe('Docx roster stale-on-error cache boundaries', () => {
       },
       sleep: async () => {},
     });
-    assert.equal((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status, 'found');
-    assert.equal(
-      (await svc.resolveAuthor(docxConfig, makePr('ConflictUser'), 'oc_test_retry')).status,
-      'conflict',
-      'the seed cache must actually contain a conflict entry for this probe',
-    );
+    expect((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status).toBe('found');
+    expect((await svc.resolveAuthor(docxConfig, makePr('ConflictUser'), 'oc_test_retry')).status, 'the seed cache must actually contain a conflict entry for this probe').toBe('conflict');
     now += 300_001;
     mode = 'eof';
 
     const absent = await svc.resolveAuthor(docxConfig, makePr('NotCachedUser'), 'oc_test_retry');
-    assert.equal(absent.status, 'error');
-    if (absent.status === 'error') assert.equal(absent.code, 'NETWORK_EOF');
+    expect(absent.status).toBe('error');
+    if (absent.status === 'error') expect(absent.code).toBe('NETWORK_EOF');
 
     const conflict = await svc.resolveAuthor(docxConfig, makePr('ConflictUser'), 'oc_test_retry');
-    assert.equal(conflict.status, 'error', 'cached conflict must not hide a transient refresh error');
-    if (conflict.status === 'error') assert.equal(conflict.code, 'NETWORK_EOF');
+    expect(conflict.status, 'cached conflict must not hide a transient refresh error').toBe('error');
+    if (conflict.status === 'error') expect(conflict.code).toBe('NETWORK_EOF');
 
     const valid = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry');
-    assert.equal(valid.status, 'found', 'a valid target entry may still use the same stale cache');
-    assert.equal(calls, 10);
+    expect(valid.status, 'a valid target entry may still use the same stale cache').toBe('found');
+    expect(calls).toBe(10);
   });
 
   it('forceRefresh falls back only for an author already present in cache and never invents not_in_roster', async () => {
@@ -391,7 +375,7 @@ describe('Docx roster stale-on-error cache boundaries', () => {
       },
       sleep: async () => {},
     });
-    assert.equal((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status, 'found');
+    expect((await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry')).status).toBe('found');
     now += 300_001;
     mode = 'eof';
 
@@ -401,14 +385,14 @@ describe('Docx roster stale-on-error cache boundaries', () => {
       'oc_test_retry',
       { forceRefresh: true },
     );
-    assert.equal(absent.status, 'error', 'transient refresh failure must not become not_in_roster');
-    if (absent.status === 'error') assert.equal(absent.code, 'NETWORK_EOF');
+    expect(absent.status, 'transient refresh failure must not become not_in_roster').toBe('error');
+    if (absent.status === 'error') expect(absent.code).toBe('NETWORK_EOF');
 
     const present = await svc.resolveAuthor(docxConfig, makePr(), 'oc_test_retry', {
       forceRefresh: true,
     });
-    assert.equal(present.status, 'found');
-    assert.equal(calls, 7);
+    expect(present.status).toBe('found');
+    expect(calls).toBe(7);
   });
 });
 
@@ -462,23 +446,23 @@ describe('single-author POST retry readback safety', () => {
       chatId: 'oc_test_retry',
       larkClient: {} as LarkOpenApiClient,
     });
-    assert.equal(outcome.status, 'invited');
-    assert.equal(members.size, 1);
+    expect(outcome.status).toBe('invited');
+    expect(members.size).toBe(1);
     for (const rawBody of postBodies) {
-      assert.deepEqual(rawBody, { id_list: ['ou_test_alice'] });
+      expect(rawBody).toEqual({ id_list: ['ou_test_alice'] });
     }
     return { postCalls, sleeps };
   }
 
   it('does not repeat an applied POST after response EOF when readback finds the author', async () => {
     const result = await runInvite(true);
-    assert.equal(result.postCalls, 1);
-    assert.deepEqual(result.sleeps, []);
+    expect(result.postCalls).toBe(1);
+    expect(result.sleeps).toEqual([]);
   });
 
   it('retries an unconfirmed POST only after a fresh readback proves the author absent', async () => {
     const result = await runInvite(false);
-    assert.equal(result.postCalls, 2);
-    assert.deepEqual(result.sleeps, [500]);
+    expect(result.postCalls).toBe(2);
+    expect(result.sleeps).toEqual([500]);
   });
 });
