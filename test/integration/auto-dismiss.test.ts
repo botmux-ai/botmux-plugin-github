@@ -475,6 +475,87 @@ describe('PR group automatic dismiss lifecycle', () => {
     }
   });
 
+  it('reuses a retained chat on reopen even when the daemon group listing is empty', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 3,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      // The mock daemon's GET /api/groups handler returns an empty list, which
+      // must not override the persisted chatId of a retained chat.
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+      );
+      fixture.enqueue(watcher, 'close-retain-before-reopen', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      fixture.enqueue(watcher, 'reopen-retained-chat', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return (
+          group?.status === 'active' &&
+          group.chatId === 'oc_pr_42' &&
+          group.lifecycleGeneration === 2 &&
+          !group.dismissedAt &&
+          !group.dismissOutcome
+        );
+      });
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.chatId).toBe('oc_pr_42');
+      expect(group.status).toBe('active');
+      expect(group.lifecycleGeneration).toBe(2);
+      expect(group.dismissedAt).toBeUndefined();
+      expect(group.dismissOutcome).toBeUndefined();
+      expect(fixture.createCalls, 'retained chat must not be recreated').toHaveLength(0);
+      expect(fixture.dismissCalls).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('records disband_failed when keepChatOnDismiss is requested but the daemon confirms disbandment', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'dismissed',
+          closedSessionCount: 2,
+          disbanded: true,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+        60_000,
+      );
+      fixture.enqueue(watcher, 'close-keep-but-disbanded', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'disband_failed');
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(fixture.dismissCalls[0]?.body.disbandChat).toBe(false);
+      expect(group.dismissedAt).toBeUndefined();
+      expect(group.dismissOutcome?.chatDisbanded).toBe(true);
+      expect(group.pendingDismissAt).toBeTruthy();
+      expect(group.dismissNextAttemptAt).toBeTruthy();
+      expect(Date.parse(group.dismissNextAttemptAt!)).toBeGreaterThan(Date.now());
+      expect(fixture.dismissCalls.length).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it('does not treat status closed without disbanded confirmation as success when chat deletion was requested', async () => {
     const fixture = await createFixture({
       dismissResponse: () => ({

@@ -299,6 +299,33 @@ function resetDismissedChatRecord(record: PrGroupRecord): void {
   clearPendingDismiss(record);
 }
 
+/**
+ * A retained-chat dismiss still closes local sessions but deliberately keeps the
+ * Feishu/Lark chat. Its terminal outcome is distinguished from a disbanded chat so
+ * reopen can resume the same chat instead of discarding its chatId and creating a
+ * duplicate group.
+ */
+export function isRetainedChatDismissal(record: PrGroupRecord): boolean {
+  return (
+    Boolean(record.dismissedAt) &&
+    (record.dismissOutcome?.chatDisbanded === false ||
+      record.dismissOutcome?.status === 'closed')
+  );
+}
+
+function resumeRetainedDismissedChat(record: PrGroupRecord): void {
+  delete record.dismissedAt;
+  delete record.dismissOutcome;
+  delete record.dismissAttemptCount;
+  delete record.dismissLastAttemptAt;
+  clearPendingDismiss(record);
+  record.lastError = undefined;
+}
+
+export function isDisbandedChatDismissal(record: PrGroupRecord): boolean {
+  return Boolean(record.dismissedAt) && !isRetainedChatDismissal(record);
+}
+
 function normalizeDismissFailureStatus(raw: unknown): DismissOutcomeStatus | null {
   if (typeof raw !== 'string') return null;
   const normalized = raw.trim().toLowerCase();
@@ -1661,19 +1688,26 @@ export class HostBridge {
       if (existing) {
         existing.updatedAt = nowIso;
         existing.lastHeadSha = pr.headSha;
-        const wasDismissed = Boolean(existing.dismissedAt);
+        const chatWasDisbanded = isDisbandedChatDismissal(existing);
+        const chatWasRetained = isRetainedChatDismissal(existing);
+        const dismissCompleted = Boolean(existing.dismissedAt);
         if (existing.status === 'closed') {
           existing.lifecycleGeneration = (existing.lifecycleGeneration ?? 1) + 1;
           existing.status = 'creating';
-        } else if (!wasDismissed && !isPrGroupComplete(existing, rule)) {
+        } else if (!dismissCompleted && !isPrGroupComplete(existing, rule)) {
           existing.status = 'creating';
         }
-        if (wasDismissed) {
+        if (chatWasDisbanded) {
           // A disbanded chat can never be reactivated. Keep the PR identity and
-          // lifecycle generation, but create a fresh chat and redo all chat-scoped setup.
+          // lifecycle generation, but create a fresh chat and redo chat-scoped setup.
           resetDismissedChatRecord(existing);
           existing.status = 'creating';
           existing.groupName = groupName;
+        } else if (chatWasRetained) {
+          // The chat still exists and has its history. Reuse its chatId and resume
+          // setup instead of querying/recreating based on a possibly stale group list.
+          resumeRetainedDismissedChat(existing);
+          existing.status = 'creating';
         }
         return { ...existing };
       }

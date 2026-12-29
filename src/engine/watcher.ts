@@ -42,7 +42,9 @@ import {
   DEFAULT_DISMISS_RETRY_BASE_MS,
   HostBridge,
   groupNameMatchesPr,
+  isDisbandedChatDismissal,
   isPrGroupComplete,
+  isRetainedChatDismissal,
   type CliExecFn,
   type DaemonGroupItem,
   type DismissPrGroupResult,
@@ -1233,10 +1235,12 @@ export class GitHubWatcher {
       }
 
       const nextGen = (existingGroup.lifecycleGeneration ?? 1) + 1;
-      const wasDismissed = Boolean(existingGroup.dismissedAt);
+      const chatWasDisbanded = isDisbandedChatDismissal(existingGroup);
+      const chatWasRetained = isRetainedChatDismissal(existingGroup);
+      const dismissCompleted = Boolean(existingGroup.dismissedAt);
       const hadPendingDismiss = Boolean(existingGroup.pendingDismissAt);
       const needsCompletion =
-        wasDismissed ||
+        dismissCompleted ||
         !isPrGroupComplete(
           { ...existingGroup, status: 'active' },
           rule,
@@ -1254,7 +1258,9 @@ export class GitHubWatcher {
             g.lastHeadSha = pr.headSha;
             clearPendingDismissFields(g);
             resetAuthorInviteRetryForReopen(g);
-            if (!wasDismissed) {
+            // The bridge needs the terminal outcome to distinguish a retained chat
+            // from a disbanded one; clear it only after that classification succeeds.
+            if (!dismissCompleted) {
               delete g.dismissOutcome;
               delete g.dismissAttemptCount;
               delete g.dismissLastAttemptAt;
@@ -1283,7 +1289,11 @@ export class GitHubWatcher {
           repo: rule.repo,
           prNumber: pr.number,
           action: 'resume_group',
-          reason: wasDismissed ? 'reopened_recreating_dismissed_group' : 'reopened_resumed_incomplete',
+          reason: chatWasDisbanded
+            ? 'reopened_recreating_dismissed_group'
+            : chatWasRetained
+              ? 'reopened_resuming_retained_chat'
+              : 'reopened_resumed_incomplete',
           chatId: res.record.chatId,
           groupName: res.record.groupName,
         };
