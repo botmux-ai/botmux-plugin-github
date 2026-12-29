@@ -316,10 +316,10 @@ export function isRetainedChatDismissal(record: PrGroupRecord): boolean {
     outcome?.disbandChatRequested === true &&
     outcome.sessionCloseConfirmed === true &&
     outcome.chatDisbanded === false;
-  const unknownAfterRequest =
-    outcome?.dismissRequestSent === true &&
-    ((record.dismissTargetSessionIds?.length ?? 0) > 0 ||
-      (outcome.targetSessionIds?.length ?? 0) > 0);
+  // An unknown result after the dismiss request was sent must still reconcile
+  // the retained chat. An empty target snapshot simply means there are no known
+  // sessions to resume; it must not skip presence verification/kickoff.
+  const unknownAfterRequest = outcome?.dismissRequestSent === true;
   return successRetained || confirmedCloseWithoutDisband || unknownAfterRequest;
 }
 
@@ -3319,6 +3319,11 @@ export class HostBridge {
   }): Promise<{ resumed: number; active: number }> {
     const { chatId, targetSessionIds, daemons, secret } = opts;
     const targetIds = new Set(targetSessionIds);
+    if (targetIds.size === 0) {
+      // No known targets to reconcile. Do not scan/guess historical sessions;
+      // the generation-scoped kickoff below still wakes the retained chat.
+      return { resumed: 0, active: 0 };
+    }
     const seenTargetIds = new Set<string>();
     let resumed = 0;
     let active = 0;

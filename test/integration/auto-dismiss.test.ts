@@ -95,6 +95,7 @@ interface FixtureOptions {
   onlineBot?: 'creator' | 'member' | 'none';
   dismissResponse?: () => { status: number; body: unknown };
   sessionDelayMs?: number;
+  sessionListStatus?: number;
 }
 
 async function createFixture(opts: FixtureOptions = {}) {
@@ -174,6 +175,11 @@ async function createFixture(opts: FixtureOptions = {}) {
         sessionRequests.push(Date.now());
         if (opts.sessionDelayMs) {
           await new Promise(resolve => setTimeout(resolve, opts.sessionDelayMs));
+        }
+        if (opts.sessionListStatus && opts.sessionListStatus !== 200) {
+          res.writeHead(opts.sessionListStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'sessions_unavailable' }));
+          return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ sessions: sessionRows }));
@@ -990,6 +996,34 @@ describe('PR group automatic dismiss lifecycle', () => {
           url: '/api/sessions/session-unknown-request/resume?wake=1',
         },
       ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('reconciles an unknown retained request when the session snapshot is empty', async () => {
+    const fixture = await createFixture({
+      sessionListStatus: 502,
+      dismissResponse: () => ({ status: 502, body: { ok: false, error: 'unavailable' } }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ keepChatOnDismiss: true }), 60_000);
+      fixture.enqueue(watcher, 'close-empty-snapshot-unknown', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.status === 'unavailable' && outcome.dismissRequestSent === true;
+      });
+
+      fixture.enqueue(watcher, 'reopen-empty-snapshot-unknown', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42';
+      });
+      expect(fixture.resumeCalls).toHaveLength(0);
+      expect(fixture.createCalls).toHaveLength(0);
+      expect(fixture.postedMessages.length).toBe(1);
+      expect(fixture.postedMessages[0]?.requestId).toContain('gh_');
     } finally {
       await fixture.close();
     }

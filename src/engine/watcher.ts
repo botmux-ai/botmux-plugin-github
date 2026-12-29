@@ -155,7 +155,7 @@ function matchIgnoredCommitAuthor(
   return undefined;
 }
 
-function clearPendingDismissFields(group: PrGroupRecord): void {
+export function clearPendingDismissFields(group: PrGroupRecord): void {
   delete group.pendingDismissAt;
   delete group.pendingDismissGeneration;
   delete group.dismissNextAttemptAt;
