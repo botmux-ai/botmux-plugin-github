@@ -286,6 +286,7 @@ export interface PrGroupRecord {
   dismissNextAttemptAt?: string;
   dismissedAt?: string;
   dismissOutcome?: PrGroupDismissOutcome;
+  reopenWakeGeneration?: number;
   createAttempt?: GroupCreateAttempt;
   lastHeadSha: string;
   createdAt: string;

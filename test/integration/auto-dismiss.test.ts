@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -131,7 +132,10 @@ async function createFixture(opts: FixtureOptions = {}) {
 
   const order: string[] = [];
   const dismissCalls: DismissCall[] = [];
-  const postedMessages: Array<{ content: string }> = [];
+  const postedMessages: Array<{ messageId: string; content: string; requestId?: string }> = [];
+  const resumeCalls: Array<{ sessionId: string; url: string }> = [];
+  const goneChatIds: string[] = [];
+  const unavailableChatIds: string[] = [];
   const sessionRows: Array<{
     sessionId: string;
     chatId: string;
@@ -165,6 +169,20 @@ async function createFixture(opts: FixtureOptions = {}) {
         res.end(JSON.stringify({ sessions: sessionRows }));
         return;
       }
+      const resumeSession = /^\/api\/sessions\/([^/]+)\/resume(?:\?.*)?$/.exec(req.url ?? '');
+      if (req.method === 'POST' && resumeSession) {
+        resumeCalls.push({ sessionId: resumeSession[1]!, url: req.url ?? '' });
+        const session = sessionRows.find(row => row.sessionId === resumeSession[1]);
+        if (!session) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+          return;
+        }
+        session.status = 'active';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, sessionId: session.sessionId, woke: true }));
+        return;
+      }
       if (req.method === 'GET' && (req.url === '/api/groups' || req.url?.startsWith('/api/groups?'))) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, chats: [] }));
@@ -181,28 +199,41 @@ async function createFixture(opts: FixtureOptions = {}) {
       }
       const readMessage = /^\/api\/groups\/(oc_[^/]+)\/messages\/(om_[^/]+)$/.exec(req.url ?? '');
       if (req.method === 'GET' && readMessage) {
-        const created = createCalls.find(call => call.chatId === readMessage[1]);
+        const chatId = readMessage[1]!;
+        if (goneChatIds.includes(chatId)) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+          return;
+        }
+        if (unavailableChatIds.includes(chatId)) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'read_failed' }));
+          return;
+        }
+        const created = createCalls.find(call => call.chatId === chatId);
+        const posted = postedMessages.find(message => message.messageId === readMessage[2]);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             ok: true,
             messageId: readMessage[2],
-            chatId: readMessage[1],
+            chatId,
             deleted: false,
-            text: created?.kickoffPrompt ?? '',
+            text: posted?.content ?? created?.kickoffPrompt ?? '',
           }),
         );
         return;
       }
       if (req.method === 'POST' && req.url === '/api/groups/oc_pr_42/messages') {
-        postedMessages.push({ content: body.content });
+        const messageId = `om_close_${++messageCounter}`;
+        postedMessages.push({ messageId, content: body.content, requestId: body.requestId });
         order.push('message');
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             ok: true,
             chatId: 'oc_pr_42',
-            messageId: `om_close_${++messageCounter}`,
+            messageId,
             requestId: body.requestId,
             replayed: false,
           }),
@@ -357,6 +388,9 @@ async function createFixture(opts: FixtureOptions = {}) {
     order,
     dismissCalls,
     postedMessages,
+    resumeCalls,
+    goneChatIds,
+    unavailableChatIds,
     sessionRows,
     createCalls,
     async close() {
@@ -497,6 +531,12 @@ describe('PR group automatic dismiss lifecycle', () => {
       fixture.enqueue(watcher, 'close-retain-before-reopen', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
 
+      fixture.sessionRows.push({
+        sessionId: 'session-retained-1',
+        chatId: 'oc_pr_42',
+        status: 'closed',
+        workingDir: '/tmp/retained-worktree',
+      });
       fixture.enqueue(watcher, 'reopen-retained-chat', 'reopened', 'open');
       await waitFor(async () => {
         const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
@@ -517,6 +557,20 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(group.dismissOutcome).toBeUndefined();
       expect(fixture.createCalls, 'retained chat must not be recreated').toHaveLength(0);
       expect(fixture.dismissCalls).toHaveLength(1);
+      expect(fixture.resumeCalls).toEqual([
+        { sessionId: 'session-retained-1', url: '/api/sessions/session-retained-1/resume?wake=1' },
+      ]);
+      const expectedReopenRequestId = `gh_${createHash('sha256')
+        .update(`${PR_KEY}:oc_pr_42:reopen-kickoff:g2`)
+        .digest('hex')
+        .slice(0, 32)}`;
+      const reopenMessage = fixture.postedMessages.find(
+        message => message.requestId === expectedReopenRequestId,
+      );
+      expect(reopenMessage, 'reopen must send a generation-scoped wake message').toBeTruthy();
+      expect(reopenMessage?.messageId).toBeTruthy();
+      expect(group.kickoffMessageId).toBe(reopenMessage?.messageId);
+      expect(reopenMessage?.content).toContain(REPO);
     } finally {
       await fixture.close();
     }
@@ -551,6 +605,118 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(group.dismissNextAttemptAt).toBeTruthy();
       expect(Date.parse(group.dismissNextAttemptAt!)).toBeGreaterThan(Date.now());
       expect(fixture.dismissCalls.length).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('recreates the group when a reopen follows a confirmed disband mismatch without dismissedAt', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'dismissed',
+          closedSessionCount: 2,
+          disbanded: true,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+        60_000,
+      );
+      fixture.enqueue(watcher, 'close-keep-mismatch-before-reopen', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'disband_failed');
+
+      fixture.enqueue(watcher, 'reopen-after-disband-mismatch', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_new_1' && group.lifecycleGeneration === 2;
+      });
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.chatId).toBe('oc_new_1');
+      expect(group.dismissOutcome).toBeUndefined();
+      expect(fixture.createCalls).toHaveLength(1);
+      expect(fixture.createCalls[0]?.chatId).toBe('oc_new_1');
+      expect(fixture.dismissCalls).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('recreates a retained chat after explicit chat-not-found on reopen', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 3,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+      );
+      fixture.enqueue(watcher, 'close-retain-gone-chat', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      fixture.goneChatIds.push('oc_pr_42');
+      fixture.enqueue(watcher, 'reopen-gone-chat', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_new_1';
+      });
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.chatId).toBe('oc_new_1');
+      expect(fixture.createCalls).toHaveLength(1);
+      expect(fixture.resumeCalls).toHaveLength(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('keeps a retained reopen in creating when chat existence is uncertain', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 3,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+      );
+      fixture.enqueue(watcher, 'close-retain-uncertain-chat', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      fixture.unavailableChatIds.push('oc_pr_42');
+      fixture.enqueue(watcher, 'reopen-uncertain-chat', 'reopened', 'open');
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(20)).some(
+          event => event.kind === 'webhook_process_error',
+        ),
+      );
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.status).toBe('creating');
+      expect(group.chatId).toBe('oc_pr_42');
+      expect(fixture.createCalls).toHaveLength(0);
+      expect(fixture.resumeCalls).toHaveLength(0);
     } finally {
       await fixture.close();
     }

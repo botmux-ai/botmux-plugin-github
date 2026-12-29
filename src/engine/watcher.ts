@@ -1237,7 +1237,8 @@ export class GitHubWatcher {
       const nextGen = (existingGroup.lifecycleGeneration ?? 1) + 1;
       const chatWasDisbanded = isDisbandedChatDismissal(existingGroup);
       const chatWasRetained = isRetainedChatDismissal(existingGroup);
-      const dismissCompleted = Boolean(existingGroup.dismissedAt);
+      const dismissCompleted =
+        Boolean(existingGroup.dismissedAt) || chatWasDisbanded || chatWasRetained;
       const hadPendingDismiss = Boolean(existingGroup.pendingDismissAt);
       const needsCompletion =
         dismissCompleted ||
