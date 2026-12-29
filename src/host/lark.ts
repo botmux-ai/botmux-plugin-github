@@ -63,6 +63,13 @@ interface CachedTenantToken {
   expiresAtMs: number;
 }
 
+/** Authoritative chat presence result; unknown is never treated as absent. */
+export type LarkChatPresence =
+  | { status: 'exists'; inChat: true }
+  | { status: 'dissolved' }
+  | { status: 'bot_removed' }
+  | { status: 'unknown'; reason: string };
+
 /**
  * Brand-aware Feishu / Lark Open Platform client used exclusively as a fallback
  * when the Botmux daemon IPC does not yet expose POST /api/groups/:chatId/top-notice.
@@ -147,6 +154,94 @@ export class LarkOpenApiClient {
       expiresAtMs: this.now() + expireSec * 1000,
     });
     return parsed.tenant_access_token;
+  }
+
+  /**
+   * Authoritative chat presence probe. Unlike the daemon's boolean membership
+   * wrapper, this never collapses network/rate-limit failures into "not in chat".
+   */
+  async getChatPresence(opts: {
+    appId: string;
+    appSecret: string;
+    brand: LarkBrand;
+    chatId: string;
+  }): Promise<LarkChatPresence> {
+    if (!CHAT_ID_RE.test(opts.chatId)) {
+      return { status: 'unknown', reason: 'invalid_chat_id' };
+    }
+    try {
+      const tenantToken = await this.getTenantAccessToken(
+        opts.appId,
+        opts.appSecret,
+        opts.brand,
+      );
+      const origin = getLarkOpenApiOrigin(opts.brand, this.testOriginOverrides);
+      const isLocalTest = Boolean(this.testOriginOverrides?.[opts.brand]);
+      const request = async (url: URL) =>
+        secureOutboundRequest({
+          url,
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${tenantToken}`,
+            'User-Agent': 'botmux-plugin-github',
+          },
+          proxy: isLocalTest ? { kind: 'direct' } : this.proxyState,
+          allowPrivateIntranet: isLocalTest,
+          allowedOrigin: url.origin,
+          skipIpBlockCheck: isLocalTest,
+          timeoutMs: 15_000,
+          maxResponseBytes: 1024 * 1024,
+        });
+
+      const chatUrl = new URL(
+        `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}`,
+      );
+      const chatRes = await request(chatUrl);
+      if (chatRes.status >= 400) {
+        if (chatRes.status === 404) return { status: 'dissolved' };
+        return { status: 'unknown', reason: `chat_http_${chatRes.status}` };
+      }
+      const chat = JSON.parse(chatRes.body.toString('utf8')) as {
+        code?: number;
+        data?: { chat_status?: string };
+      };
+      if (chat.code === 232009) return { status: 'dissolved' };
+      if (chat.code === 230002) return { status: 'bot_removed' };
+      if (chat.code !== 0) {
+        return { status: 'unknown', reason: `chat_code_${chat.code ?? 'unknown'}` };
+      }
+      if (
+        chat.data?.chat_status === 'dissolved' ||
+        chat.data?.chat_status === 'dissolved_save'
+      ) {
+        return { status: 'dissolved' };
+      }
+
+      const membershipUrl = new URL(
+        `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/members/is_in_chat`,
+      );
+      const memberRes = await request(membershipUrl);
+      if (memberRes.status >= 400) {
+        return { status: 'unknown', reason: `membership_http_${memberRes.status}` };
+      }
+      const membership = JSON.parse(memberRes.body.toString('utf8')) as {
+        code?: number;
+        data?: { is_in_chat?: boolean };
+      };
+      if (membership.code === 232009) return { status: 'dissolved' };
+      if (membership.code === 230002) return { status: 'bot_removed' };
+      if (membership.code !== 0 || typeof membership.data?.is_in_chat !== 'boolean') {
+        return { status: 'unknown', reason: `membership_code_${membership.code ?? 'unknown'}` };
+      }
+      return membership.data.is_in_chat
+        ? { status: 'exists', inChat: true }
+        : { status: 'bot_removed' };
+    } catch (err) {
+      return {
+        status: 'unknown',
+        reason: err instanceof Error ? err.message : 'request_failed',
+      };
+    }
   }
 
   /**

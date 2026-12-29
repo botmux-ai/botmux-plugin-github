@@ -307,11 +307,15 @@ function resetDismissedChatRecord(record: PrGroupRecord): void {
  * duplicate group.
  */
 export function isRetainedChatDismissal(record: PrGroupRecord): boolean {
-  return (
+  const outcome = record.dismissOutcome;
+  const successRetained =
     Boolean(record.dismissedAt) &&
-    (record.dismissOutcome?.chatDisbanded === false ||
-      record.dismissOutcome?.status === 'closed')
-  );
+    (outcome?.chatDisbanded === false || outcome?.status === 'closed');
+  const confirmedCloseWithoutDisband =
+    outcome?.disbandChatRequested === true &&
+    outcome.sessionCloseConfirmed === true &&
+    outcome.chatDisbanded === false;
+  return successRetained || confirmedCloseWithoutDisband;
 }
 
 export function isConfirmedDisbandedDismissal(record: PrGroupRecord): boolean {
@@ -1853,6 +1857,7 @@ export class HostBridge {
         generation: record.lifecycleGeneration ?? 1,
         daemons,
         secret: dashboardSecret,
+        botsConfig,
       });
       record = prepared.record;
       forceFreshKickoff = !prepared.chatGone;
@@ -2768,7 +2773,13 @@ export class HostBridge {
     const finishFailure = async (
       status: DismissOutcomeStatus,
       rawError: string,
-      details?: { daemonLarkAppId?: string; parsed?: ParsedDismissResponse },
+      details?: {
+        daemonLarkAppId?: string;
+        parsed?: ParsedDismissResponse;
+        sessionIds?: string[];
+        disbandChatRequested?: boolean;
+        sessionCloseConfirmed?: boolean;
+      },
     ): Promise<DismissPrGroupResult> => {
       const error = this.registry.redactString(rawError).slice(0, 300);
       const retryable = status !== 'unsupported' && attempt < maxAttempts;
@@ -2787,6 +2798,13 @@ export class HostBridge {
         ...(details?.daemonLarkAppId ? { daemonLarkAppId: details.daemonLarkAppId } : {}),
         closedSessionCount: parsed?.closedSessionCount ?? 0,
         chatDisbanded: parsed?.chatDisbanded ?? false,
+        ...(details?.disbandChatRequested !== undefined
+          ? { disbandChatRequested: details.disbandChatRequested }
+          : {}),
+        ...(details?.sessionCloseConfirmed !== undefined
+          ? { sessionCloseConfirmed: details.sessionCloseConfirmed }
+          : {}),
+        ...(details?.sessionIds?.length ? { targetSessionIds: details.sessionIds } : {}),
         worktreesRemoved: parsed?.worktreesRemoved ?? 0,
         worktreesSkipped: parsed?.worktreesSkipped ?? 0,
         ...(error ? { error } : {}),
@@ -2895,6 +2913,12 @@ export class HostBridge {
       if ((opts.isCurrent && !opts.isCurrent()) || !(await prLock.verifyOwned())) {
         return { ...attemptBase, status: 'cancelled', reason: 'watcher_generation_changed' };
       }
+      const targetSessionIds = await this.collectActiveChatSessionIds({
+        chatId,
+        candidateAppIds,
+        daemons,
+        secret: dashboardSecret,
+      });
 
       const path = `/api/groups/${encodeURIComponent(chatId)}/dismiss`;
       const disbandChat = rule.keepChatOnDismiss !== true;
@@ -2943,16 +2967,27 @@ export class HostBridge {
         !failureStatus
       ) {
         if (disbandChat && !parsed.chatDisbanded) {
+          const sessionCloseConfirmed =
+            resp.status === 200 && body.ok === true && body.status === 'closed';
           return await finishFailure('disband_failed', 'Daemon did not confirm chat disbandment', {
             daemonLarkAppId: daemon.larkAppId,
             parsed,
+            sessionIds: targetSessionIds,
+            disbandChatRequested: true,
+            sessionCloseConfirmed,
           });
         }
         if (!disbandChat && parsed.chatDisbanded) {
           return await finishFailure(
             'disband_failed',
             'Daemon disbanded the chat despite keepChatOnDismiss',
-            { daemonLarkAppId: daemon.larkAppId, parsed },
+            {
+              daemonLarkAppId: daemon.larkAppId,
+              parsed,
+              sessionIds: targetSessionIds,
+              disbandChatRequested: false,
+              sessionCloseConfirmed: false,
+            },
           );
         }
         const terminalStatus: DismissOutcomeStatus = parsed.chatDisbanded
@@ -2964,6 +2999,9 @@ export class HostBridge {
           generation: expectedGeneration,
           attempts: attempt,
           daemonLarkAppId: daemon.larkAppId,
+          disbandChatRequested: disbandChat,
+          sessionCloseConfirmed: !parsed.chatDisbanded,
+          ...(targetSessionIds.length ? { targetSessionIds } : {}),
           ...parsed,
         };
         let stateApplied = false;
@@ -3037,8 +3075,9 @@ export class HostBridge {
     generation: number;
     daemons: Map<string, DaemonDescriptor>;
     secret: string;
+    botsConfig: Awaited<ReturnType<typeof loadBotsConfig>>;
   }): Promise<{ record: PrGroupRecord; chatGone: boolean }> {
-    const { rule, prKey, record, generation, daemons, secret } = opts;
+    const { rule, prKey, record, generation, daemons, secret, botsConfig } = opts;
     const chatId = record.chatId;
     if (!chatId) throw new Error('Retained chat reopen is missing chatId');
 
@@ -3057,55 +3096,60 @@ export class HostBridge {
     }
 
     let chatExists = false;
-    let chatNotFound = true;
+    let definitiveGone = false;
     let unknownStatus = false;
-    for (const daemon of onlineDaemons) {
-      const path = record.kickoffMessageId
-        ? `/api/groups/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(record.kickoffMessageId)}`
-        : `/api/groups/${encodeURIComponent(chatId)}/messages`;
-      const resp = await this.daemonRequest({
-        ipcPort: daemon.ipcPort,
-        secret,
-        method: 'GET',
-        path,
-        timeoutMs: 15_000,
+    let authoritativeProbe = false;
+    for (const appId of candidateAppIds) {
+      const bot = botsConfig.find(entry => entry.larkAppId === appId);
+      if (!bot?.larkAppSecret || !bot.brand) continue;
+      authoritativeProbe = true;
+      const presence = await this.larkClient.getChatPresence({
+        appId,
+        appSecret: bot.larkAppSecret,
+        brand: bot.brand,
+        chatId,
       });
-      if (resp.status === 200) {
+      if (presence.status === 'exists') {
         chatExists = true;
         break;
       }
-      if (resp.status === 404 && record.kickoffMessageId) {
-        // A recalled/deleted kickoff message can 404 even when the chat is alive.
-        // Confirm with the chat-scoped message list before declaring the group gone.
-        const listResp = await this.daemonRequest({
-          ipcPort: daemon.ipcPort,
-          secret,
-          method: 'GET',
-          path: `/api/groups/${encodeURIComponent(chatId)}/messages`,
-          timeoutMs: 15_000,
-        });
-        if (listResp.status === 200) {
-          chatExists = true;
-          break;
-        }
-        if (listResp.status === 404) {
-          chatNotFound = true;
-          continue;
-        }
-        unknownStatus = true;
-        continue;
-      }
-      if (resp.status === 404) {
-        chatNotFound = true;
+      if (presence.status === 'dissolved' || presence.status === 'bot_removed') {
+        definitiveGone = true;
         continue;
       }
       unknownStatus = true;
     }
 
+    if (!authoritativeProbe) unknownStatus = true;
+
+    // A successful daemon message read is positive evidence that the chat is
+    // alive. Daemon 403/404 are not used as negative evidence because the
+    // daemon's boolean membership wrapper can collapse transient API errors.
+    if (!chatExists && !definitiveGone) {
+      for (const daemon of onlineDaemons) {
+        try {
+          const resp = await this.daemonRequest({
+            ipcPort: daemon.ipcPort,
+            secret,
+            method: 'GET',
+            path: `/api/groups/${encodeURIComponent(chatId)}/messages`,
+            timeoutMs: 15_000,
+          });
+          if (resp.status === 200) {
+            chatExists = true;
+            break;
+          }
+          unknownStatus = true;
+        } catch {
+          unknownStatus = true;
+        }
+      }
+    }
+
     if (!chatExists && unknownStatus) {
       throw new Error('Retained chat existence is uncertain; keeping reopen in creating state');
     }
-    if (!chatExists && chatNotFound) {
+    if (!chatExists && definitiveGone) {
       const reset = await this.stateStore.update(state => {
         const cur = state.prGroups[prKey];
         if (!cur || cur.chatId !== chatId) return null;
@@ -3117,7 +3161,12 @@ export class HostBridge {
       return { record: reset, chatGone: true };
     }
 
-    await this.resumeRetainedChatSessions({ chatId, daemons: onlineDaemons, secret });
+    await this.resumeRetainedChatSessions({
+      chatId,
+      targetSessionIds: record.dismissOutcome?.targetSessionIds ?? [],
+      daemons: onlineDaemons,
+      secret,
+    });
 
     const updated = await this.stateStore.update(state => {
       const cur = state.prGroups[prKey];
@@ -3131,6 +3180,7 @@ export class HostBridge {
       // message through findExistingKickoffMessage or replaying its requestId.
       delete cur.kickoffMessageId;
       cur.kickoffVerified = false;
+      cur.topNoticeSet = false;
       cur.reopenWakeGeneration = generation;
       cur.status = 'creating';
       cur.updatedAt = new Date(this.now()).toISOString();
@@ -3140,12 +3190,57 @@ export class HostBridge {
     return { record: updated, chatGone: false };
   }
 
+  private async collectActiveChatSessionIds(opts: {
+    chatId: string;
+    candidateAppIds: string[];
+    daemons: Map<string, DaemonDescriptor>;
+    secret: string;
+  }): Promise<string[]> {
+    const { chatId, candidateAppIds, daemons, secret } = opts;
+    const ids = new Set<string>();
+    const onlineDaemons = candidateAppIds
+      .map(appId => daemons.get(appId))
+      .filter((daemon): daemon is DaemonDescriptor => daemon !== undefined);
+    await Promise.all(
+      onlineDaemons.map(async daemon => {
+        try {
+          const resp = await this.daemonRequest({
+            ipcPort: daemon.ipcPort,
+            secret,
+            method: 'GET',
+            path: '/api/sessions',
+            timeoutMs: 10_000,
+          });
+          if (resp.status !== 200) return;
+          const rows = asUnknownRecord(resp.json)?.sessions;
+          if (!Array.isArray(rows)) return;
+          for (const raw of rows) {
+            const row = asUnknownRecord(raw) as DaemonSessionPreviewRow | null;
+            if (
+              row?.chatId === chatId &&
+              row.status === 'active' &&
+              typeof row.sessionId === 'string'
+            ) {
+              ids.add(row.sessionId);
+            }
+          }
+        } catch {
+          // The dismiss route remains authoritative. Reopen can fall back to
+          // generation-scoped kickoff if session inventory is unavailable.
+        }
+      }),
+    );
+    return [...ids];
+  }
+
   private async resumeRetainedChatSessions(opts: {
     chatId: string;
+    targetSessionIds: string[];
     daemons: DaemonDescriptor[];
     secret: string;
   }): Promise<{ resumed: number; active: number }> {
-    const { chatId, daemons, secret } = opts;
+    const { chatId, targetSessionIds, daemons, secret } = opts;
+    const targetIds = new Set(targetSessionIds);
     let resumed = 0;
     let active = 0;
     for (const daemon of daemons) {
@@ -3164,6 +3259,15 @@ export class HostBridge {
       for (const raw of rows) {
         const row = asUnknownRecord(raw) as DaemonSessionPreviewRow | null;
         if (!row || row.chatId !== chatId || typeof row.sessionId !== 'string') continue;
+        if (targetIds.size === 0) {
+          // Without a pre-dismiss target snapshot, do not guess which closed
+          // sessions belong to this dismiss. Active sessions are already alive.
+          if (row.status === 'active') active += 1;
+          continue;
+        }
+        // Never resume pre-existing/historical closed sessions. Only IDs captured
+        // immediately before this dismiss are eligible.
+        if (!targetIds.has(row.sessionId)) continue;
         if (row.status === 'active') {
           active += 1;
           continue;
@@ -3182,12 +3286,13 @@ export class HostBridge {
           continue;
         }
         // Older daemons without resume route can still be woken by the new
-        // generation-scoped kickoff message; an occupied anchor is already active.
+        // generation-scoped kickoff message.
         if (resumeResp.status === 404 || resumeResp.status === 405 || resumeResp.status === 501) continue;
-        const body = asUnknownRecord(resumeResp.json);
-        if (resumeResp.status === 409 && body?.error === 'anchor_occupied') {
-          active += 1;
-          continue;
+        if (resumeResp.status === 409) {
+          const body = asUnknownRecord(resumeResp.json);
+          throw new Error(
+            `Session resume anchor occupied for ${row.sessionId}: ${String(body?.error ?? 'conflict')}`,
+          );
         }
         throw new Error(
           `Failed to resume session ${row.sessionId} for retained chat (HTTP ${resumeResp.status})`,

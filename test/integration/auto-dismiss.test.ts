@@ -12,6 +12,7 @@ import { GitHubWatcher } from '../../src/engine/watcher.ts';
 import { verifyDaemonIpcHeaders } from '../../src/host/discovery.ts';
 import { StateStore } from '../../src/state/store.ts';
 import commands from '../../src/cli/index.ts';
+import type { LarkOpenApiClient } from '../../src/host/lark.ts';
 
 const REPO = 'acme/dismiss';
 const PR_NUMBER = 42;
@@ -135,7 +136,10 @@ async function createFixture(opts: FixtureOptions = {}) {
   const postedMessages: Array<{ messageId: string; content: string; requestId?: string }> = [];
   const resumeCalls: Array<{ sessionId: string; url: string }> = [];
   const goneChatIds: string[] = [];
+  const removedChatIds: string[] = [];
   const unavailableChatIds: string[] = [];
+  const conflictResumeSessionIds: string[] = [];
+  const topNoticeCalls: Array<{ chatId: string; messageId: string }> = [];
   const sessionRows: Array<{
     sessionId: string;
     chatId: string;
@@ -172,6 +176,15 @@ async function createFixture(opts: FixtureOptions = {}) {
       const resumeSession = /^\/api\/sessions\/([^/]+)\/resume(?:\?.*)?$/.exec(req.url ?? '');
       if (req.method === 'POST' && resumeSession) {
         resumeCalls.push({ sessionId: resumeSession[1]!, url: req.url ?? '' });
+        if (conflictResumeSessionIds.includes(resumeSession[1]!)) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: false,
+            error: 'anchor_occupied',
+            activeSessionId: 'session-other-anchor',
+          }));
+          return;
+        }
         const session = sessionRows.find(row => row.sessionId === resumeSession[1]);
         if (!session) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -238,6 +251,12 @@ async function createFixture(opts: FixtureOptions = {}) {
             replayed: false,
           }),
         );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/groups/oc_pr_42/top-notice') {
+        topNoticeCalls.push({ chatId: 'oc_pr_42', messageId: body.messageId });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
       if (req.method === 'POST' && req.url === '/api/groups/oc_pr_42/dismiss') {
@@ -325,6 +344,16 @@ async function createFixture(opts: FixtureOptions = {}) {
       allowInsecureLocalApiForTests: true,
       ...(dismissRetryBaseMs !== undefined ? { dismissRetryBaseMs } : {}),
       ...(maxGlobalPending !== undefined ? { maxGlobalPending } : {}),
+      larkClient: {
+        getChatPresence: async ({ chatId }: { chatId: string }) => {
+          if (goneChatIds.includes(chatId)) return { status: 'dissolved' as const };
+          if (removedChatIds.includes(chatId)) return { status: 'bot_removed' as const };
+          if (unavailableChatIds.includes(chatId)) {
+            return { status: 'unknown' as const, reason: 'transient_failure' };
+          }
+          return { status: 'exists' as const, inChat: true as const };
+        },
+      } as unknown as LarkOpenApiClient,
     });
     watchers.push(watcher);
     return watcher;
@@ -390,7 +419,10 @@ async function createFixture(opts: FixtureOptions = {}) {
     postedMessages,
     resumeCalls,
     goneChatIds,
+    removedChatIds,
     unavailableChatIds,
+    conflictResumeSessionIds,
+    topNoticeCalls,
     sessionRows,
     createCalls,
     async close() {
@@ -526,17 +558,29 @@ describe('PR group automatic dismiss lifecycle', () => {
       // must not override the persisted chatId of a retained chat.
       await fixture.seedGroup();
       const watcher = fixture.makeWatcher(
-        fixture.makeConfig({ keepChatOnDismiss: true }),
+        fixture.makeConfig({ keepChatOnDismiss: true, setTopNotice: true }),
       );
+      const historicalSession = {
+        sessionId: 'session-historical',
+        chatId: 'oc_pr_42',
+        status: 'closed' as const,
+        workingDir: '/tmp/historical-worktree',
+      };
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+        workingDir?: string;
+      } = {
+        sessionId: 'session-current',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+        workingDir: '/tmp/retained-worktree',
+      };
+      fixture.sessionRows.push(historicalSession, currentSession);
       fixture.enqueue(watcher, 'close-retain-before-reopen', 'closed', 'closed');
       await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
-
-      fixture.sessionRows.push({
-        sessionId: 'session-retained-1',
-        chatId: 'oc_pr_42',
-        status: 'closed',
-        workingDir: '/tmp/retained-worktree',
-      });
+      currentSession.status = 'closed';
       fixture.enqueue(watcher, 'reopen-retained-chat', 'reopened', 'open');
       await waitFor(async () => {
         const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
@@ -558,7 +602,7 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(fixture.createCalls, 'retained chat must not be recreated').toHaveLength(0);
       expect(fixture.dismissCalls).toHaveLength(1);
       expect(fixture.resumeCalls).toEqual([
-        { sessionId: 'session-retained-1', url: '/api/sessions/session-retained-1/resume?wake=1' },
+        { sessionId: 'session-current', url: '/api/sessions/session-current/resume?wake=1' },
       ]);
       const expectedReopenRequestId = `gh_${createHash('sha256')
         .update(`${PR_KEY}:oc_pr_42:reopen-kickoff:g2`)
@@ -571,6 +615,9 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(reopenMessage?.messageId).toBeTruthy();
       expect(group.kickoffMessageId).toBe(reopenMessage?.messageId);
       expect(reopenMessage?.content).toContain(REPO);
+      expect(fixture.topNoticeCalls).toHaveLength(1);
+      expect(fixture.topNoticeCalls[0]?.messageId).toBe(reopenMessage?.messageId);
+      expect(group.topNoticeSet).toBe(true);
     } finally {
       await fixture.close();
     }
@@ -648,6 +695,103 @@ describe('PR group automatic dismiss lifecycle', () => {
     }
   });
 
+  it('resumes sessions after a disband request is contradicted by a confirmed retained close', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 2,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = {
+        sessionId: 'session-mismatch-current',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+      };
+      fixture.sessionRows.push(currentSession);
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 60_000);
+      fixture.enqueue(watcher, 'close-disband-request-retained-close', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.status === 'disband_failed' && outcome.sessionCloseConfirmed === true;
+      });
+      currentSession.status = 'closed';
+
+      fixture.enqueue(watcher, 'reopen-after-retained-close-mismatch', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42' && group.lifecycleGeneration === 2;
+      });
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.dismissOutcome).toBeUndefined();
+      expect(fixture.createCalls).toHaveLength(0);
+      expect(fixture.resumeCalls).toEqual([
+        {
+          sessionId: 'session-mismatch-current',
+          url: '/api/sessions/session-mismatch-current/resume?wake=1',
+        },
+      ]);
+      expect(fixture.postedMessages.length).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('does not treat an unverified session resume 409 as success', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 1,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = {
+        sessionId: 'session-conflict',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+      };
+      fixture.sessionRows.push(currentSession);
+      fixture.conflictResumeSessionIds.push('session-conflict');
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ keepChatOnDismiss: true }));
+      fixture.enqueue(watcher, 'close-before-resume-conflict', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+      currentSession.status = 'closed';
+
+      fixture.enqueue(watcher, 'reopen-resume-conflict', 'reopened', 'open');
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(20)).some(event => event.kind === 'webhook_process_error'),
+      );
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.status).toBe('creating');
+      expect(group.chatId).toBe('oc_pr_42');
+      expect(fixture.createCalls).toHaveLength(0);
+      expect(fixture.resumeCalls).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it('recreates a retained chat after explicit chat-not-found on reopen', async () => {
     const fixture = await createFixture({
       dismissResponse: () => ({
@@ -679,6 +823,38 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(group.chatId).toBe('oc_new_1');
       expect(fixture.createCalls).toHaveLength(1);
       expect(fixture.resumeCalls).toHaveLength(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('recreates a retained chat after authoritative bot-removed signal', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 3,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({ keepChatOnDismiss: true }),
+      );
+      fixture.enqueue(watcher, 'close-retain-removed-chat', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      fixture.removedChatIds.push('oc_pr_42');
+      fixture.enqueue(watcher, 'reopen-removed-chat', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_new_1';
+      });
+      expect(fixture.createCalls).toHaveLength(1);
     } finally {
       await fixture.close();
     }

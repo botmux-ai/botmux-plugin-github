@@ -256,6 +256,9 @@ export interface PrGroupDismissOutcome {
   daemonLarkAppId?: string;
   closedSessionCount: number;
   chatDisbanded: boolean;
+  disbandChatRequested?: boolean;
+  sessionCloseConfirmed?: boolean;
+  targetSessionIds?: string[];
   worktreesRemoved: number;
   worktreesSkipped: number;
   error?: string;
