@@ -129,6 +129,7 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
   it('round-trips and validates automatic PR-group dismiss settings', () => {
     const preset = createPresetRuleDraft('cli_creator');
     expect(preset.autoDismissOnClose).toBe(false);
+    expect(preset.keepChatOnDismiss).toBe(false);
     expect(preset.dismissDelayMinutesText).toBe('0');
     expect(preset.cleanupWorktreesOnDismiss).toBe('none');
 
@@ -136,16 +137,18 @@ describe('Dashboard helpers: Bot selection, 2-step preset rule generation & cust
       ...preset,
       repo: 'acme/auto-dismiss',
       autoDismissOnClose: true,
+      keepChatOnDismiss: true,
       dismissDelayMinutesText: '5',
       cleanupWorktreesOnDismiss: 'clean-only' as const,
     };
     expect(validateRuleDraft(customized, [], null)).toBe(null);
     const rule = validateRepoRule(draftToRule(customized), 0);
     expect(rule.autoDismissOnClose).toBe(true);
+    expect(rule.keepChatOnDismiss).toBe(true);
     expect(rule.dismissDelayMinutes).toBe(5);
     expect(rule.cleanupWorktreesOnDismiss).toBe('clean-only');
     expect(validateRepoRule(draftToRule(ruleToDraft(rule)), 0)).toEqual(rule);
-    expect(countCustomizedAdvancedFields(customized)).toBe(3);
+    expect(countCustomizedAdvancedFields(customized)).toBe(4);
     expect(validateRuleDraft({ ...customized, dismissDelayMinutesText: '1.5' }, [], null)).toBeTruthy();
     expect(validateRuleDraft({ ...customized, dismissDelayMinutesText: '1441' }, [], null)).toBeTruthy();
   });

@@ -570,6 +570,16 @@ const commands = {
           lines.push(
             `  - ${item.repo}#${item.prNumber}: ${item.action}${item.chatId ? ` (chatId=${item.chatId})` : ''}${item.reason ? ` [${item.reason}]` : ''}`,
           );
+          if (item.action === 'would_dismiss' || item.action === 'dismissed') {
+            const retained = item.dismissOutcome
+              ? item.dismissOutcome.chatDisbanded === false
+              : item.keepChat === true;
+            lines.push(
+              retained
+                ? '    Chat handling: retain chat and history (disbandChat=false; 保留群聊与历史消息)'
+                : '    Chat handling: disband chat (disbandChat=true; 解散群聊并清空聊天记录)',
+            );
+          }
           const preview = item.worktreePreview;
           if (preview) {
             lines.push(`    Worktree cleanup policy: ${preview.policy}`);

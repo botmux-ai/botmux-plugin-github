@@ -2826,13 +2826,14 @@ export class HostBridge {
       }
 
       const path = `/api/groups/${encodeURIComponent(chatId)}/dismiss`;
+      const disbandChat = rule.keepChatOnDismiss !== true;
       const resp = await this.daemonRequest({
         ipcPort: daemon.ipcPort,
         secret: dashboardSecret,
         method: 'POST',
         path,
         body: {
-          disbandChat: true,
+          disbandChat,
           cleanupWorktrees: rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
           cardVisibility: 'private',
         },
@@ -2865,18 +2866,29 @@ export class HostBridge {
         (body.ok === true ||
           !body.status ||
           body.status === 'dismissed' ||
+          body.status === 'closed' ||
           body.status === 'success' ||
           body.status === 'ok') &&
         !failureStatus
       ) {
-        if (!parsed.chatDisbanded) {
+        if (disbandChat && !parsed.chatDisbanded) {
           return await finishFailure('disband_failed', 'Daemon did not confirm chat disbandment', {
             daemonLarkAppId: daemon.larkAppId,
             parsed,
           });
         }
+        if (!disbandChat && parsed.chatDisbanded) {
+          return await finishFailure(
+            'disband_failed',
+            'Daemon disbanded the chat despite keepChatOnDismiss',
+            { daemonLarkAppId: daemon.larkAppId, parsed },
+          );
+        }
+        const terminalStatus: DismissOutcomeStatus = parsed.chatDisbanded
+          ? 'dismissed'
+          : 'closed';
         const outcome: PrGroupDismissOutcome = {
-          status: 'dismissed',
+          status: terminalStatus,
           at: new Date(this.now()).toISOString(),
           generation: expectedGeneration,
           attempts: attempt,
@@ -2908,7 +2920,9 @@ export class HostBridge {
           repo: rule.repo,
           prNumber,
           chatId,
-          message: `Dismissed PR group ${chatId} via ${daemon.larkAppId}; closedSessions=${parsed.closedSessionCount}, worktreesRemoved=${parsed.worktreesRemoved}, worktreesSkipped=${parsed.worktreesSkipped}${stateApplied ? '' : '; state changed before success could be persisted'}`,
+          message: `${
+            parsed.chatDisbanded ? 'Dismissed' : 'Closed sessions and retained chat for'
+          } PR group ${chatId} via ${daemon.larkAppId}; closedSessions=${parsed.closedSessionCount}, chatDisbanded=${parsed.chatDisbanded}, worktreesRemoved=${parsed.worktreesRemoved}, worktreesSkipped=${parsed.worktreesSkipped}${stateApplied ? '' : '; state changed before success could be persisted'}`,
           details: {
             generation: expectedGeneration,
             attempts: attempt,
@@ -2920,7 +2934,7 @@ export class HostBridge {
             stateApplied,
           },
         });
-        return { ...attemptBase, status: 'dismissed', outcome };
+        return { ...attemptBase, status: terminalStatus, outcome };
       }
 
       const safeError = this.registry.redactString(

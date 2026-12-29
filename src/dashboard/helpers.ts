@@ -120,6 +120,7 @@ export interface RuleDraft {
   newCommitPromptTemplate: string;
   onPrClosed: boolean;
   autoDismissOnClose: boolean;
+  keepChatOnDismiss: boolean;
   dismissDelayMinutesText: string;
   cleanupWorktreesOnDismiss: WorktreeCleanupMode;
   postHooks: PostHookDraft[];
@@ -308,6 +309,7 @@ export function createPresetRuleDraft(defaultCreatorBotId = ''): RuleDraft {
     newCommitPromptTemplate: '',
     onPrClosed: false,
     autoDismissOnClose: false,
+    keepChatOnDismiss: false,
     dismissDelayMinutesText: String(DEFAULT_DISMISS_DELAY_MINUTES),
     cleanupWorktreesOnDismiss: DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
     postHooks: [],
@@ -373,6 +375,7 @@ export function ruleToDraft(rule: RepoRule): RuleDraft {
     newCommitPromptTemplate: rule.newCommitPromptTemplate ?? '',
     onPrClosed: rule.onPrClosed,
     autoDismissOnClose: rule.autoDismissOnClose === true,
+    keepChatOnDismiss: rule.keepChatOnDismiss === true,
     dismissDelayMinutesText: String(rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES),
     cleanupWorktreesOnDismiss:
       rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
@@ -531,6 +534,7 @@ export function draftToRule(draft: RuleDraft): RepoRule {
     ...(newCommitTpl ? { newCommitPromptTemplate: newCommitTpl } : {}),
     onPrClosed: draft.onPrClosed,
     autoDismissOnClose: draft.autoDismissOnClose,
+    keepChatOnDismiss: draft.keepChatOnDismiss === true,
     dismissDelayMinutes: parsedDismissDelay,
     cleanupWorktreesOnDismiss: draft.cleanupWorktreesOnDismiss,
     postHooks,
@@ -634,6 +638,7 @@ export function countCustomizedAdvancedFields(draft: RuleDraft): number {
   if (draft.newCommitPromptTemplate.trim().length > 0) count++;
   if (draft.onPrClosed !== false) count++;
   if (draft.autoDismissOnClose !== false) count++;
+  if (draft.keepChatOnDismiss === true) count++;
   if (draft.dismissDelayMinutesText.trim() !== String(DEFAULT_DISMISS_DELAY_MINUTES)) count++;
   if (draft.cleanupWorktreesOnDismiss !== DEFAULT_CLEANUP_WORKTREES_ON_DISMISS) count++;
   count += draft.postHooks.length;

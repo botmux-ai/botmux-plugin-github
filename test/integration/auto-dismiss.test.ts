@@ -421,6 +421,90 @@ describe('PR group automatic dismiss lifecycle', () => {
     }
   });
 
+  it('keeps the Feishu/Lark chat when keepChatOnDismiss is enabled and persists a terminal closed outcome', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 4,
+          disbanded: false,
+          worktreesRemoved: ['/tmp/clean-worktree'],
+          worktreesSkipped: ['/tmp/busy-worktree'],
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(
+        fixture.makeConfig({
+          keepChatOnDismiss: true,
+          cleanupWorktreesOnDismiss: 'clean-only',
+        }),
+      );
+      fixture.enqueue(watcher, 'close-keep-chat', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+
+      const state = await fixture.stateStore.load();
+      const group = state.prGroups[PR_KEY]!;
+      expect(fixture.dismissCalls.length).toBe(1);
+      expect(fixture.dismissCalls[0]?.body).toEqual({
+        disbandChat: false,
+        cleanupWorktrees: 'clean-only',
+        cardVisibility: 'private',
+      });
+      expect(group.dismissOutcome?.status).toBe('closed');
+      expect(group.dismissOutcome?.chatDisbanded).toBe(false);
+      expect(group.dismissOutcome?.closedSessionCount).toBe(4);
+      expect(group.dismissOutcome?.worktreesRemoved).toBe(1);
+      expect(group.dismissOutcome?.worktreesSkipped).toBe(1);
+      expect(group.pendingDismissAt).toBe(undefined);
+      expect(group.dismissNextAttemptAt).toBe(undefined);
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(30)).some(
+          event => event.kind === 'pr_group_dismissed' && event.details?.chatDisbanded === false,
+        ),
+      );
+
+      fixture.enqueue(watcher, 'close-keep-chat-duplicate', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).processedDeliveries['close-keep-chat-duplicate']));
+      expect(fixture.dismissCalls.length, 'a retained-chat close is still terminal').toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('does not treat status closed without disbanded confirmation as success when chat deletion was requested', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 2,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 60_000);
+      fixture.enqueue(watcher, 'close-disband-confirmation-missing', 'closed', 'closed');
+      await waitFor(async () => (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome?.status === 'disband_failed');
+
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(fixture.dismissCalls[0]?.body.disbandChat).toBe(true);
+      expect(group.dismissedAt).toBe(undefined);
+      expect(group.dismissOutcome?.chatDisbanded).toBe(false);
+      expect(group.dismissOutcome?.closedSessionCount).toBe(2);
+      expect(group.pendingDismissAt).toBeTruthy();
+      expect(fixture.dismissCalls.length).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it('sends a missing close receipt before dismissing an already-closed legacy record', async () => {
     const fixture = await createFixture();
     try {
@@ -751,6 +835,8 @@ describe('PR group automatic dismiss lifecycle', () => {
       const stateBeforePreview = JSON.stringify(await fixture.stateStore.load());
       let stateAfterPreview = '';
       try {
+        const textPreview = await commands['github:dismiss-closed'].run({ args: ['--dry-run'], api });
+        expect(String(textPreview)).toContain('disbandChat=true');
         previewCode = await commands['github:dismiss-closed'].run({ args: ['--json'], api });
         stateAfterPreview = JSON.stringify(await fixture.stateStore.load());
         executeCode = await commands['github:dismiss-closed'].run({
@@ -798,6 +884,62 @@ describe('PR group automatic dismiss lifecycle', () => {
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
       expect(group.dismissOutcome?.status).toBe('dismissed');
       expect(group.dismissOutcome?.daemonLarkAppId).toBe('cli_member');
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('github:dismiss-closed text output states whether the chat is retained in dry-run and execution', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 2,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup({ status: 'closed' });
+      const config = fixture.makeConfig({
+        keepChatOnDismiss: true,
+        cleanupWorktreesOnDismiss: 'none',
+      });
+      await savePluginConfig(fixture.pluginHome, config, { allowInsecureLocalApiForTests: true });
+      const api = { config: { path: join(fixture.pluginHome, 'config.json') } };
+      const previousAllowInsecure = process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+      const previousBotmuxHome = process.env.BOTMUX_HOME;
+      const previousDataDir = process.env.BOTMUX_DATA_DIR;
+      process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = '1';
+      process.env.BOTMUX_HOME = fixture.botmuxHome;
+      process.env.BOTMUX_DATA_DIR = fixture.dataDir;
+      try {
+        const preview = await commands['github:dismiss-closed'].run({ args: ['--dry-run'], api });
+        expect(String(preview)).toContain('保留群聊与历史消息');
+        expect(String(preview)).toContain('disbandChat=false');
+
+        const executed = await commands['github:dismiss-closed'].run({
+          args: ['--dry-run=false'],
+          api,
+        });
+        expect(String(executed)).toContain('保留群聊与历史消息');
+        expect(String(executed)).toContain('disbandChat=false');
+        expect(fixture.dismissCalls.length).toBe(1);
+        expect(fixture.dismissCalls[0]?.body).toEqual({
+          disbandChat: false,
+          cleanupWorktrees: 'none',
+          cardVisibility: 'private',
+        });
+      } finally {
+        if (previousAllowInsecure === undefined) delete process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API;
+        else process.env.BOTMUX_GITHUB_ALLOW_INSECURE_TEST_API = previousAllowInsecure;
+        if (previousBotmuxHome === undefined) delete process.env.BOTMUX_HOME;
+        else process.env.BOTMUX_HOME = previousBotmuxHome;
+        if (previousDataDir === undefined) delete process.env.BOTMUX_DATA_DIR;
+        else process.env.BOTMUX_DATA_DIR = previousDataDir;
+      }
     } finally {
       await fixture.close();
     }

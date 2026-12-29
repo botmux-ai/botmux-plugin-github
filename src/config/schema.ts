@@ -440,6 +440,11 @@ export function validateRepoRule(raw: Partial<RepoRule>, index: number): RepoRul
       `${prefix}.autoDismissOnClose`,
       false,
     ),
+    keepChatOnDismiss: assertOptionalBoolean(
+      raw.keepChatOnDismiss,
+      `${prefix}.keepChatOnDismiss`,
+      false,
+    ),
     dismissDelayMinutes: assertOptionalIntField(
       raw.dismissDelayMinutes,
       `${prefix}.dismissDelayMinutes`,
@@ -984,6 +989,9 @@ export function computeRuleFilterHash(rule: RepoRule): string {
           dismissDelayMinutes: rule.dismissDelayMinutes ?? DEFAULT_DISMISS_DELAY_MINUTES,
           cleanupWorktreesOnDismiss:
             rule.cleanupWorktreesOnDismiss ?? DEFAULT_CLEANUP_WORKTREES_ON_DISMISS,
+          // Preserve the legacy hash byte-for-byte unless the opt-in chat-retention
+          // mode is explicitly active together with automatic dismissal.
+          ...(rule.keepChatOnDismiss === true ? { keepChatOnDismiss: true } : {}),
         }
       : {}),
   });

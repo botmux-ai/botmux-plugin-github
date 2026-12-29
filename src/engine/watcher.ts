@@ -2583,6 +2583,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: pr.state === 'closed' ? 'would_dismiss' : 'skipped',
+            keepChat: rule.keepChatOnDismiss === true,
             ...(pr.state === 'closed' ? {} : { reason: 'pr_reopened' }),
             ...(worktreePreview ? { worktreePreview } : {}),
           });
@@ -2649,12 +2650,13 @@ export class GitHubWatcher {
               maxAttempts: 1,
             }),
         );
-        if (result.status === 'dismissed') {
+        if (result.status === 'dismissed' || result.status === 'closed') {
           items.push({
             repo: group.repo,
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'dismissed',
+            keepChat: rule.keepChatOnDismiss === true,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });
         } else if (
@@ -2666,6 +2668,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'skipped',
+            keepChat: rule.keepChatOnDismiss === true,
             reason: result.reason ?? result.status,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });
@@ -2676,6 +2679,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'failed',
+            keepChat: rule.keepChatOnDismiss === true,
             reason,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });
