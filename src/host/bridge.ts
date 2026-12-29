@@ -278,6 +278,7 @@ function clearPendingDismiss(record: PrGroupRecord): void {
   delete record.pendingDismissAt;
   delete record.pendingDismissGeneration;
   delete record.dismissNextAttemptAt;
+  delete record.dismissTargetSessionIds;
 }
 
 function resetDismissedChatRecord(record: PrGroupRecord): void {
@@ -316,6 +317,36 @@ export function isRetainedChatDismissal(record: PrGroupRecord): boolean {
     outcome.sessionCloseConfirmed === true &&
     outcome.chatDisbanded === false;
   return successRetained || confirmedCloseWithoutDisband;
+}
+
+export function mergeDismissOutcome(
+  previous: PrGroupDismissOutcome | undefined,
+  next: PrGroupDismissOutcome,
+): PrGroupDismissOutcome {
+  if (!previous) return next;
+  return {
+    ...previous,
+    ...next,
+    chatDisbanded: previous.chatDisbanded || next.chatDisbanded,
+    disbandChatRequested:
+      previous.disbandChatRequested === true || next.disbandChatRequested === true,
+    sessionCloseConfirmed:
+      previous.sessionCloseConfirmed === true || next.sessionCloseConfirmed === true,
+    targetSessionIds: [
+      ...new Set([
+        ...(previous.targetSessionIds ?? []),
+        ...(next.targetSessionIds ?? []),
+      ]),
+    ],
+    closedSessionCount: Math.max(previous.closedSessionCount, next.closedSessionCount),
+    // Keep the strongest completeness verdict; a later retry must not downgrade
+    // an already observed mismatch to "complete".
+    targetSessionIdsComplete:
+      previous.targetSessionIdsComplete === false ||
+      next.targetSessionIdsComplete === false
+        ? false
+        : next.targetSessionIdsComplete ?? previous.targetSessionIdsComplete,
+  };
 }
 
 export function isConfirmedDisbandedDismissal(record: PrGroupRecord): boolean {
@@ -2777,6 +2808,7 @@ export class HostBridge {
         daemonLarkAppId?: string;
         parsed?: ParsedDismissResponse;
         sessionIds?: string[];
+        sessionIdsComplete?: boolean;
         disbandChatRequested?: boolean;
         sessionCloseConfirmed?: boolean;
       },
@@ -2805,10 +2837,15 @@ export class HostBridge {
           ? { sessionCloseConfirmed: details.sessionCloseConfirmed }
           : {}),
         ...(details?.sessionIds?.length ? { targetSessionIds: details.sessionIds } : {}),
+        ...(details?.sessionIdsComplete !== undefined
+          ? { targetSessionIdsComplete: details.sessionIdsComplete }
+          : {}),
         worktreesRemoved: parsed?.worktreesRemoved ?? 0,
         worktreesSkipped: parsed?.worktreesSkipped ?? 0,
         ...(error ? { error } : {}),
       };
+      const currentOutcome = (await this.stateStore.load()).prGroups[prKey]?.dismissOutcome;
+      const mergedOutcome = mergeDismissOutcome(currentOutcome, outcome);
       await this.stateStore.update(s => {
         const cur = s.prGroups[prKey];
         if (
@@ -2819,7 +2856,7 @@ export class HostBridge {
         ) {
           return;
         }
-        cur.dismissOutcome = outcome;
+        cur.dismissOutcome = mergedOutcome;
         if (nextAttemptAt) cur.dismissNextAttemptAt = nextAttemptAt;
         else clearPendingDismiss(cur);
         cur.updatedAt = new Date(this.now()).toISOString();
@@ -2837,8 +2874,8 @@ export class HostBridge {
           attempts: attempt,
           maxAttempts,
           ...(details?.daemonLarkAppId ? { daemonLarkAppId: details.daemonLarkAppId } : {}),
-          closedSessionCount: outcome.closedSessionCount,
-          chatDisbanded: outcome.chatDisbanded,
+          closedSessionCount: mergedOutcome.closedSessionCount,
+          chatDisbanded: mergedOutcome.chatDisbanded,
           worktreesRemoved: outcome.worktreesRemoved,
           worktreesSkipped: outcome.worktreesSkipped,
           ...(nextAttemptAt ? { nextAttemptAt } : {}),
@@ -2849,7 +2886,7 @@ export class HostBridge {
         ...attemptBase,
         status,
         ...(nextAttemptAt ? { nextAttemptAt } : {}),
-        outcome,
+        outcome: mergedOutcome,
       };
     };
 
@@ -2913,12 +2950,40 @@ export class HostBridge {
       if ((opts.isCurrent && !opts.isCurrent()) || !(await prLock.verifyOwned())) {
         return { ...attemptBase, status: 'cancelled', reason: 'watcher_generation_changed' };
       }
-      const targetSessionIds = await this.collectActiveChatSessionIds({
+      const persistedTargetSessionIds =
+        record.dismissTargetSessionIds ?? record.dismissOutcome?.targetSessionIds;
+      const freshTargetSessionIds = await this.collectActiveChatSessionIds({
         chatId,
         candidateAppIds,
         daemons,
         secret: dashboardSecret,
       });
+      // The first pre-mutation snapshot is authoritative for retries. A later
+      // empty inventory must never erase sessions that were already closed.
+      const targetSessionIds = persistedTargetSessionIds?.length
+        ? persistedTargetSessionIds
+        : freshTargetSessionIds;
+      if (!persistedTargetSessionIds?.length && targetSessionIds.length) {
+        await this.stateStore.update(cur => {
+          const group = cur.prGroups[prKey];
+          if (
+            group &&
+            (group.lifecycleGeneration ?? 1) === expectedGeneration &&
+            group.pendingDismissAt === pendingAt
+          ) {
+            group.dismissTargetSessionIds = targetSessionIds;
+          }
+        });
+      }
+      if (opts.revalidatePrState && (await opts.revalidatePrState()) === 'open') {
+        return await cancelForReopen();
+      }
+      if (opts.isCurrent && !opts.isCurrent()) {
+        return { ...attemptBase, status: 'cancelled', reason: 'watcher_generation_changed' };
+      }
+      if (!(await prLock.verifyOwned())) {
+        return await finishFailure('unavailable', 'Lost per-PR lock before dismiss IPC');
+      }
 
       const path = `/api/groups/${encodeURIComponent(chatId)}/dismiss`;
       const disbandChat = rule.keepChatOnDismiss !== true;
@@ -2936,6 +3001,8 @@ export class HostBridge {
       });
       const body = (asUnknownRecord(resp.json) ?? {}) as DaemonDismissGroupResponse;
       const parsed = parseDismissResponse(body);
+      const targetSessionIdsComplete =
+        targetSessionIds.length === parsed.closedSessionCount;
       const failureStatus =
         normalizeDismissFailureStatus(body.status) ??
         normalizeDismissFailureStatus(body.error) ??
@@ -2973,6 +3040,7 @@ export class HostBridge {
             daemonLarkAppId: daemon.larkAppId,
             parsed,
             sessionIds: targetSessionIds,
+            sessionIdsComplete: targetSessionIdsComplete,
             disbandChatRequested: true,
             sessionCloseConfirmed,
           });
@@ -3002,6 +3070,7 @@ export class HostBridge {
           disbandChatRequested: disbandChat,
           sessionCloseConfirmed: !parsed.chatDisbanded,
           ...(targetSessionIds.length ? { targetSessionIds } : {}),
+          targetSessionIdsComplete,
           ...parsed,
         };
         let stateApplied = false;
@@ -3167,6 +3236,11 @@ export class HostBridge {
       daemons: onlineDaemons,
       secret,
     });
+    if (record.dismissOutcome?.targetSessionIdsComplete === false) {
+      throw new Error(
+        'Dismiss closed sessions outside the captured snapshot; refusing to mark reopen active without reconciliation',
+      );
+    }
 
     const updated = await this.stateStore.update(state => {
       const cur = state.prGroups[prKey];

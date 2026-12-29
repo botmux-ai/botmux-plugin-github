@@ -45,6 +45,7 @@ import {
   isDisbandedChatDismissal,
   isPrGroupComplete,
   isRetainedChatDismissal,
+  mergeDismissOutcome,
   type CliExecFn,
   type DaemonGroupItem,
   type DismissPrGroupResult,
@@ -979,8 +980,8 @@ export class GitHubWatcher {
           : undefined;
       group.dismissAttemptCount = attempts;
       group.dismissLastAttemptAt = new Date(this.now()).toISOString();
-      group.dismissOutcome = {
-        status: 'unavailable',
+      const nextOutcome = {
+        status: 'unavailable' as const,
         at: new Date(this.now()).toISOString(),
         generation,
         attempts,
@@ -990,6 +991,7 @@ export class GitHubWatcher {
         worktreesSkipped: 0,
         error: safeErr,
       };
+      group.dismissOutcome = mergeDismissOutcome(group.dismissOutcome, nextOutcome);
       if (nextAttemptAt) group.dismissNextAttemptAt = nextAttemptAt;
       else clearPendingDismissFields(group);
       group.updatedAt = new Date(this.now()).toISOString();

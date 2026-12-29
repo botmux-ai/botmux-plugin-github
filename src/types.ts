@@ -259,6 +259,7 @@ export interface PrGroupDismissOutcome {
   disbandChatRequested?: boolean;
   sessionCloseConfirmed?: boolean;
   targetSessionIds?: string[];
+  targetSessionIdsComplete?: boolean;
   worktreesRemoved: number;
   worktreesSkipped: number;
   error?: string;
@@ -289,6 +290,7 @@ export interface PrGroupRecord {
   dismissNextAttemptAt?: string;
   dismissedAt?: string;
   dismissOutcome?: PrGroupDismissOutcome;
+  dismissTargetSessionIds?: string[];
   reopenWakeGeneration?: number;
   createAttempt?: GroupCreateAttempt;
   lastHeadSha: string;

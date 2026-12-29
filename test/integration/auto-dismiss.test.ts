@@ -94,6 +94,7 @@ interface DismissCall {
 interface FixtureOptions {
   onlineBot?: 'creator' | 'member' | 'none';
   dismissResponse?: () => { status: number; body: unknown };
+  sessionDelayMs?: number;
 }
 
 async function createFixture(opts: FixtureOptions = {}) {
@@ -140,6 +141,7 @@ async function createFixture(opts: FixtureOptions = {}) {
   const unavailableChatIds: string[] = [];
   const conflictResumeSessionIds: string[] = [];
   const topNoticeCalls: Array<{ chatId: string; messageId: string }> = [];
+  const sessionRequests: number[] = [];
   const sessionRows: Array<{
     sessionId: string;
     chatId: string;
@@ -166,9 +168,13 @@ async function createFixture(opts: FixtureOptions = {}) {
     }
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       if (req.method === 'GET' && req.url === '/api/sessions') {
+        sessionRequests.push(Date.now());
+        if (opts.sessionDelayMs) {
+          await new Promise(resolve => setTimeout(resolve, opts.sessionDelayMs));
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ sessions: sessionRows }));
         return;
@@ -423,6 +429,10 @@ async function createFixture(opts: FixtureOptions = {}) {
     unavailableChatIds,
     conflictResumeSessionIds,
     topNoticeCalls,
+    sessionRequests,
+    setPrState: (state: 'open' | 'closed') => {
+      currentPr = makeRawPr(state);
+    },
     sessionRows,
     createCalls,
     async close() {
@@ -548,7 +558,7 @@ describe('PR group automatic dismiss lifecycle', () => {
         body: {
           ok: true,
           status: 'closed',
-          closedSessionCount: 3,
+          closedSessionCount: 1,
           disbanded: false,
         },
       }),
@@ -556,7 +566,7 @@ describe('PR group automatic dismiss lifecycle', () => {
     try {
       // The mock daemon's GET /api/groups handler returns an empty list, which
       // must not override the persisted chatId of a retained chat.
-      await fixture.seedGroup();
+      await fixture.seedGroup({ topNoticeSet: true });
       const watcher = fixture.makeWatcher(
         fixture.makeConfig({ keepChatOnDismiss: true, setTopNotice: true }),
       );
@@ -702,7 +712,7 @@ describe('PR group automatic dismiss lifecycle', () => {
         body: {
           ok: true,
           status: 'closed',
-          closedSessionCount: 2,
+          closedSessionCount: 1,
           disbanded: false,
         },
       }),
@@ -787,6 +797,139 @@ describe('PR group automatic dismiss lifecycle', () => {
       expect(group.chatId).toBe('oc_pr_42');
       expect(fixture.createCalls).toHaveLength(0);
       expect(fixture.resumeCalls).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('revalidates PR state after the pre-dismiss session inventory window', async () => {
+    const fixture = await createFixture({ sessionDelayMs: 300 });
+    try {
+      await fixture.seedGroup();
+      fixture.sessionRows.push({
+        sessionId: 'session-race',
+        chatId: 'oc_pr_42',
+        status: 'active',
+      });
+      const watcher = fixture.makeWatcher(fixture.makeConfig());
+      fixture.enqueue(watcher, 'close-during-session-inventory', 'closed', 'closed');
+      await waitFor(() => fixture.sessionRequests.length > 0);
+      fixture.setPrState('open');
+
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(20)).some(
+          event => event.kind === 'pr_group_dismiss_cancelled' && event.details?.reason === 'pr_reopened',
+        ),
+      );
+      expect(fixture.dismissCalls, 'must not dismiss after reopen during inventory').toHaveLength(0);
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42';
+      });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('preserves confirmed close evidence when a later retry fails before reopen', async () => {
+    let dismissAttempt = 0;
+    const fixture = await createFixture({
+      dismissResponse: () => {
+        dismissAttempt += 1;
+        if (dismissAttempt === 1) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              status: 'closed',
+              closedSessionCount: 1,
+              disbanded: false,
+            },
+          };
+        }
+        return { status: 502, body: { ok: false, error: 'unavailable' } };
+      },
+    });
+    try {
+      await fixture.seedGroup();
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = {
+        sessionId: 'session-retry-evidence',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+      };
+      fixture.sessionRows.push(currentSession);
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 10);
+      await watcher.start();
+      fixture.enqueue(watcher, 'close-confirmed-then-retry-error', 'closed', 'closed');
+      await waitFor(() => fixture.dismissCalls.length === 2);
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.status === 'unavailable';
+      });
+      currentSession.status = 'closed';
+
+      const stateAfterRetry = await fixture.stateStore.load();
+      const outcomeAfterRetry = stateAfterRetry.prGroups[PR_KEY]!.dismissOutcome!;
+      expect(outcomeAfterRetry.status).toBe('unavailable');
+      expect(outcomeAfterRetry.sessionCloseConfirmed).toBe(true);
+      expect(outcomeAfterRetry.disbandChatRequested).toBe(true);
+      expect(outcomeAfterRetry.targetSessionIds).toEqual(['session-retry-evidence']);
+
+      fixture.enqueue(watcher, 'reopen-after-retry-error', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42';
+      });
+      expect(fixture.resumeCalls).toEqual([
+        {
+          sessionId: 'session-retry-evidence',
+          url: '/api/sessions/session-retry-evidence/resume?wake=1',
+        },
+      ]);
+      expect(fixture.postedMessages.length).toBe(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('marks session targets incomplete when the daemon close count differs from the snapshot', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          status: 'closed',
+          closedSessionCount: 1,
+          disbanded: false,
+        },
+      }),
+    });
+    try {
+      await fixture.seedGroup();
+      fixture.sessionRows.push(
+        { sessionId: 'session-a', chatId: 'oc_pr_42', status: 'active' },
+        { sessionId: 'session-b', chatId: 'oc_pr_42', status: 'active' },
+      );
+      const watcher = fixture.makeWatcher(fixture.makeConfig({ keepChatOnDismiss: true }));
+      fixture.enqueue(watcher, 'close-count-mismatch', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.sessionCloseConfirmed === true;
+      });
+      const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]!.dismissOutcome!;
+      expect(outcome.targetSessionIdsComplete).toBe(false);
+
+      fixture.enqueue(watcher, 'reopen-count-mismatch', 'reopened', 'open');
+      await waitFor(async () =>
+        (await fixture.stateStore.readRecentEvents(20)).some(event => event.kind === 'webhook_process_error'),
+      );
+      const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
+      expect(group.status).toBe('creating');
+      expect(fixture.createCalls).toHaveLength(0);
     } finally {
       await fixture.close();
     }

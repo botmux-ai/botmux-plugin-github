@@ -197,16 +197,16 @@ export class LarkOpenApiClient {
         `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}`,
       );
       const chatRes = await request(chatUrl);
-      if (chatRes.status >= 400) {
-        if (chatRes.status === 404) return { status: 'dissolved' };
-        return { status: 'unknown', reason: `chat_http_${chatRes.status}` };
-      }
       const chat = JSON.parse(chatRes.body.toString('utf8')) as {
         code?: number;
         data?: { chat_status?: string };
       };
       if (chat.code === 232009) return { status: 'dissolved' };
       if (chat.code === 230002) return { status: 'bot_removed' };
+      if (chatRes.status >= 400) {
+        if (chatRes.status === 404) return { status: 'dissolved' };
+        return { status: 'unknown', reason: `chat_http_${chatRes.status}` };
+      }
       if (chat.code !== 0) {
         return { status: 'unknown', reason: `chat_code_${chat.code ?? 'unknown'}` };
       }
@@ -221,15 +221,15 @@ export class LarkOpenApiClient {
         `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/members/is_in_chat`,
       );
       const memberRes = await request(membershipUrl);
-      if (memberRes.status >= 400) {
-        return { status: 'unknown', reason: `membership_http_${memberRes.status}` };
-      }
       const membership = JSON.parse(memberRes.body.toString('utf8')) as {
         code?: number;
         data?: { is_in_chat?: boolean };
       };
       if (membership.code === 232009) return { status: 'dissolved' };
       if (membership.code === 230002) return { status: 'bot_removed' };
+      if (memberRes.status >= 400) {
+        return { status: 'unknown', reason: `membership_http_${memberRes.status}` };
+      }
       if (membership.code !== 0 || typeof membership.data?.is_in_chat !== 'boolean') {
         return { status: 'unknown', reason: `membership_code_${membership.code ?? 'unknown'}` };
       }
