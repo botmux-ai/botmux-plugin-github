@@ -825,6 +825,7 @@ export class HostBridge {
     path: string;
     body?: unknown;
     timeoutMs?: number;
+    maxResponseBytes?: number;
   }): Promise<{ status: number; json: unknown; rawText: string }> {
     const authHeaders = signDaemonIpcHeaders(
       opts.secret,
@@ -846,6 +847,7 @@ export class HostBridge {
       headers,
       body: bodyStr,
       timeoutMs: opts.timeoutMs ?? 20_000,
+      ...(opts.maxResponseBytes !== undefined ? { maxResponseBytes: opts.maxResponseBytes } : {}),
     });
     const rawText = res.body.toString('utf8');
     let json: unknown = null;
@@ -870,8 +872,9 @@ export class HostBridge {
       ipcPort: daemon.ipcPort,
       secret,
       method: 'GET',
-      path: '/api/groups',
-      timeoutMs: 15_000,
+      path: '/api/groups?compact=1',
+      timeoutMs: 30_000,
+      maxResponseBytes: 32 * 1024 * 1024,
     });
     if (resp.status !== 200 || !resp.json || typeof resp.json !== 'object') {
       throw new Error(

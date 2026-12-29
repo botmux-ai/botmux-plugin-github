@@ -165,7 +165,7 @@ async function createFixture(opts: FixtureOptions = {}) {
         res.end(JSON.stringify({ sessions: sessionRows }));
         return;
       }
-      if (req.method === 'GET' && req.url === '/api/groups') {
+      if (req.method === 'GET' && (req.url === '/api/groups' || req.url?.startsWith('/api/groups?'))) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, chats: [] }));
         return;

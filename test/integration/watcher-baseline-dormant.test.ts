@@ -150,7 +150,7 @@ describe('End-to-end Watcher: strict dormant default, first-run baseline zero-st
       req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on('end', () => {
         const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-        if (req.method === 'GET' && req.url === '/api/groups') {
+        if (req.method === 'GET' && (req.url === '/api/groups' || req.url?.startsWith('/api/groups?'))) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({

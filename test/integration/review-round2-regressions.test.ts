@@ -155,7 +155,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on('end', () => {
         const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-        if (req.method === 'GET' && req.url === '/api/groups') {
+        if (req.method === 'GET' && (req.url === '/api/groups' || req.url?.startsWith('/api/groups?'))) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ chats: visibleChats.map(c => ({ chatId: c.chatId, name: c.name, chatStatus: 'normal' })) }));
           return;
@@ -342,7 +342,7 @@ describe('PR #1 Round-2 Independent Review Regressions (5x P1, 7x P2, 1x P3)', (
       req.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on('end', () => {
         const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-        if (req.method === 'GET' && req.url === '/api/groups') {
+        if (req.method === 'GET' && (req.url === '/api/groups' || req.url?.startsWith('/api/groups?'))) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ chats: createdGroups.map(g => ({ chatId: g.chatId, name: g.name, chatStatus: 'normal' })) }));
           return;
