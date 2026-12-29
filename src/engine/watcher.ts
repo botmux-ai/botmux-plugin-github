@@ -42,7 +42,10 @@ import {
   DEFAULT_DISMISS_RETRY_BASE_MS,
   HostBridge,
   groupNameMatchesPr,
+  isDisbandedChatDismissal,
   isPrGroupComplete,
+  isRetainedChatDismissal,
+  mergeDismissOutcome,
   type CliExecFn,
   type DaemonGroupItem,
   type DismissPrGroupResult,
@@ -152,10 +155,11 @@ function matchIgnoredCommitAuthor(
   return undefined;
 }
 
-function clearPendingDismissFields(group: PrGroupRecord): void {
+export function clearPendingDismissFields(group: PrGroupRecord): void {
   delete group.pendingDismissAt;
   delete group.pendingDismissGeneration;
   delete group.dismissNextAttemptAt;
+  delete group.dismissTargetSessionIds;
 }
 
 function resetAuthorInviteRetryForReopen(group: PrGroupRecord): void {
@@ -977,8 +981,8 @@ export class GitHubWatcher {
           : undefined;
       group.dismissAttemptCount = attempts;
       group.dismissLastAttemptAt = new Date(this.now()).toISOString();
-      group.dismissOutcome = {
-        status: 'unavailable',
+      const nextOutcome = {
+        status: 'unavailable' as const,
         at: new Date(this.now()).toISOString(),
         generation,
         attempts,
@@ -988,6 +992,7 @@ export class GitHubWatcher {
         worktreesSkipped: 0,
         error: safeErr,
       };
+      group.dismissOutcome = mergeDismissOutcome(group.dismissOutcome, nextOutcome);
       if (nextAttemptAt) group.dismissNextAttemptAt = nextAttemptAt;
       else clearPendingDismissFields(group);
       group.updatedAt = new Date(this.now()).toISOString();
@@ -1074,6 +1079,7 @@ export class GitHubWatcher {
       group.dismissNextAttemptAt = pendingAt;
       group.dismissAttemptCount = 0;
       delete group.dismissLastAttemptAt;
+      delete group.dismissTargetSessionIds;
       group.updatedAt = new Date(this.now()).toISOString();
       return { kind: 'scheduled' as const, pendingAt, generation: currentGeneration };
     });
@@ -1233,10 +1239,13 @@ export class GitHubWatcher {
       }
 
       const nextGen = (existingGroup.lifecycleGeneration ?? 1) + 1;
-      const wasDismissed = Boolean(existingGroup.dismissedAt);
+      const chatWasDisbanded = isDisbandedChatDismissal(existingGroup);
+      const chatWasRetained = isRetainedChatDismissal(existingGroup);
+      const dismissCompleted =
+        Boolean(existingGroup.dismissedAt) || chatWasDisbanded || chatWasRetained;
       const hadPendingDismiss = Boolean(existingGroup.pendingDismissAt);
       const needsCompletion =
-        wasDismissed ||
+        dismissCompleted ||
         !isPrGroupComplete(
           { ...existingGroup, status: 'active' },
           rule,
@@ -1254,7 +1263,9 @@ export class GitHubWatcher {
             g.lastHeadSha = pr.headSha;
             clearPendingDismissFields(g);
             resetAuthorInviteRetryForReopen(g);
-            if (!wasDismissed) {
+            // The bridge needs the terminal outcome to distinguish a retained chat
+            // from a disbanded one; clear it only after that classification succeeds.
+            if (!dismissCompleted) {
               delete g.dismissOutcome;
               delete g.dismissAttemptCount;
               delete g.dismissLastAttemptAt;
@@ -1283,7 +1294,11 @@ export class GitHubWatcher {
           repo: rule.repo,
           prNumber: pr.number,
           action: 'resume_group',
-          reason: wasDismissed ? 'reopened_recreating_dismissed_group' : 'reopened_resumed_incomplete',
+          reason: chatWasDisbanded
+            ? 'reopened_recreating_dismissed_group'
+            : chatWasRetained
+              ? 'reopened_resuming_retained_chat'
+              : 'reopened_resumed_incomplete',
           chatId: res.record.chatId,
           groupName: res.record.groupName,
         };
@@ -2583,6 +2598,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: pr.state === 'closed' ? 'would_dismiss' : 'skipped',
+            keepChat: rule.keepChatOnDismiss === true,
             ...(pr.state === 'closed' ? {} : { reason: 'pr_reopened' }),
             ...(worktreePreview ? { worktreePreview } : {}),
           });
@@ -2611,6 +2627,7 @@ export class GitHubWatcher {
         cur.dismissAttemptCount = 0;
         delete cur.dismissLastAttemptAt;
         delete cur.dismissOutcome;
+        delete cur.dismissTargetSessionIds;
         cur.updatedAt = pendingAt;
         return { generation, chatId: cur.chatId };
       });
@@ -2649,12 +2666,13 @@ export class GitHubWatcher {
               maxAttempts: 1,
             }),
         );
-        if (result.status === 'dismissed') {
+        if (result.status === 'dismissed' || result.status === 'closed') {
           items.push({
             repo: group.repo,
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'dismissed',
+            keepChat: rule.keepChatOnDismiss === true,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });
         } else if (
@@ -2666,6 +2684,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'skipped',
+            keepChat: rule.keepChatOnDismiss === true,
             reason: result.reason ?? result.status,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });
@@ -2676,6 +2695,7 @@ export class GitHubWatcher {
             prNumber: group.prNumber,
             chatId: group.chatId,
             action: 'failed',
+            keepChat: rule.keepChatOnDismiss === true,
             reason,
             ...(result.outcome ? { dismissOutcome: result.outcome } : {}),
           });

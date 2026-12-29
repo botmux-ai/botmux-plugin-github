@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { PullRequestInfo, RepoRule } from '../../src/types.ts';
 import {
   applyConfigPatch,
+  computeRuleFilterHash,
   ConfigValidationError,
   createDefaultConfig,
   redactConfig,
@@ -217,6 +218,7 @@ describe('Config validation & write-only secret tri-state merging', () => {
       repos: [makeRule()],
     }).repos[0]!;
     expect(legacy.autoDismissOnClose).toBe(false);
+    expect(legacy.keepChatOnDismiss).toBe(false);
     expect(legacy.dismissDelayMinutes).toBe(0);
     expect(legacy.cleanupWorktreesOnDismiss).toBe('none');
 
@@ -224,14 +226,47 @@ describe('Config validation & write-only secret tri-state merging', () => {
       repos: [
         makeRule({
           autoDismissOnClose: true,
+          keepChatOnDismiss: true,
           dismissDelayMinutes: 10,
           cleanupWorktreesOnDismiss: 'clean-only',
         }),
       ],
     }).repos[0]!;
     expect(configured.autoDismissOnClose).toBe(true);
+    expect(configured.keepChatOnDismiss).toBe(true);
     expect(configured.dismissDelayMinutes).toBe(10);
     expect(configured.cleanupWorktreesOnDismiss).toBe('clean-only');
+
+    const autoDismissOnly = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule({ autoDismissOnClose: true })],
+    }).repos[0]!;
+    const explicitKeepFalse = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule({ autoDismissOnClose: true, keepChatOnDismiss: false })],
+    }).repos[0]!;
+    // The legacy payload/hash must remain byte-for-byte unchanged when the new
+    // opt-in field is absent or false, including its default value.
+    expect(computeRuleFilterHash(autoDismissOnly)).toBe('daed6e2f07adc12f');
+    expect(computeRuleFilterHash(explicitKeepFalse)).toBe(
+      computeRuleFilterHash(autoDismissOnly),
+    );
+
+    const keepChat = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule({ autoDismissOnClose: true, keepChatOnDismiss: true })],
+    }).repos[0]!;
+    expect(computeRuleFilterHash(keepChat)).not.toBe(
+      computeRuleFilterHash(autoDismissOnly),
+    );
+
+    const keepWithoutAutoDismiss = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule({ autoDismissOnClose: false, keepChatOnDismiss: true })],
+    }).repos[0]!;
+    const autoDismissDisabled = applyConfigPatch(createDefaultConfig(), {
+      repos: [makeRule({ autoDismissOnClose: false })],
+    }).repos[0]!;
+    expect(computeRuleFilterHash(keepWithoutAutoDismiss)).toBe(
+      computeRuleFilterHash(autoDismissDisabled),
+    );
+
     expect(redactConfig(createDefaultConfig()).repos.length).toBe(0);
 
     for (const delay of [-1, 1.5, 1441, '5', null]) {
@@ -246,6 +281,12 @@ describe('Config validation & write-only secret tri-state merging', () => {
       expect(() =>
           applyConfigPatch(createDefaultConfig(), {
             repos: [makeRule({ autoDismissOnClose: invalid as unknown as boolean })],
+          })).toThrow(ConfigValidationError);
+    }
+    for (const invalid of ['true', 1, null]) {
+      expect(() =>
+          applyConfigPatch(createDefaultConfig(), {
+            repos: [makeRule({ keepChatOnDismiss: invalid as unknown as boolean })],
           })).toThrow(ConfigValidationError);
     }
     for (const invalid of ['all', 'dirty', true, null]) {

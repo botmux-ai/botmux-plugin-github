@@ -1983,8 +1983,14 @@ export default function GitHubPluginDashboard(props: {
                         marginTop: '12px',
                         padding: '10px 12px',
                         borderRadius: '8px',
-                        border: '1px solid rgba(220,38,38,0.2)',
-                        background: 'rgba(220,38,38,0.025)',
+                        border: `1px solid ${
+                          ruleDraft.keepChatOnDismiss
+                            ? 'rgba(22,163,74,0.32)'
+                            : 'rgba(220,38,38,0.2)'
+                        }`,
+                        background: ruleDraft.keepChatOnDismiss
+                          ? 'rgba(22,163,74,0.04)'
+                          : 'rgba(220,38,38,0.025)',
                       },
                       'data-section': 'auto-dismiss-options',
                     },
@@ -2029,9 +2035,36 @@ export default function GitHubPluginDashboard(props: {
                       ),
                     ),
                     h(
+                      'label',
+                      {
+                        style: {
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: '7px',
+                          marginTop: '10px',
+                          fontWeight: 600,
+                        },
+                      },
+                      h('input', {
+                        type: 'checkbox',
+                        style: { marginTop: '3px' },
+                        'data-field': 'keep-chat-on-dismiss',
+                        checked: ruleDraft.keepChatOnDismiss,
+                        onChange: (e: { target: { checked: boolean } }) =>
+                          setRuleDraft({
+                            ...ruleDraft,
+                            keepChatOnDismiss: e.target.checked,
+                          }),
+                      }),
+                      '保留群聊与历史消息（仅关闭会话并清理 worktree，不解散飞书群）',
+                    ),
+                    h(
                       'div',
                       { style: STYLES.hint },
-                      '仅解散飞书/Lark 群，Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。默认不清理 worktree；只有显式选择 clean-only 才会移除无其他活跃会话且工作区干净、无未推送改动的 linked worktree，脏目录、未推送状态未知或仍有占用的目录会自动跳过。延迟窗口内 PR 重新打开会立即取消收尾。',
+                      ruleDraft.keepChatOnDismiss
+                        ? '已选择保留群聊：收尾时关闭群内全部本机 Bot 会话、释放 session-tmp，并按上方策略清理符合条件的 worktree；不会调用飞书解散群接口，群聊与完整聊天历史保留。飞书官方解散群接口会清空聊天记录。'
+                        : '默认仍会解散飞书/Lark 群；飞书官方解散群接口会清空聊天记录。Botmux 本地 SQLite / Dashboard 会话历史与 transcript 全部保留。',
+                      '默认不清理 worktree；只有显式选择 clean-only 才会移除无其他活跃会话且工作区干净、无未推送改动的 linked worktree，脏目录、未推送状态未知或仍有占用的目录会自动跳过。延迟窗口内 PR 重新打开会立即取消收尾。',
                     ),
                   )
                 : null,

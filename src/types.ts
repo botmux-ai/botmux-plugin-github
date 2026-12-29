@@ -9,6 +9,7 @@ export type PrMetadataMode = 'none' | 'compact' | 'xml';
 export type WorktreeCleanupMode = 'none' | 'clean-only';
 export type DismissOutcomeStatus =
   | 'dismissed'
+  | 'closed'
   | 'unsupported'
   | 'peer_offline'
   | 'disband_failed'
@@ -141,6 +142,7 @@ export interface RepoRule {
   newCommitPromptTemplate?: string;
   onPrClosed: boolean;
   autoDismissOnClose?: boolean;
+  keepChatOnDismiss?: boolean;
   dismissDelayMinutes?: number;
   cleanupWorktreesOnDismiss?: WorktreeCleanupMode;
   postHooks?: PostHookConfig[];
@@ -254,6 +256,10 @@ export interface PrGroupDismissOutcome {
   daemonLarkAppId?: string;
   closedSessionCount: number;
   chatDisbanded: boolean;
+  disbandChatRequested?: boolean;
+  dismissRequestSent?: boolean;
+  sessionCloseConfirmed?: boolean;
+  targetSessionIds?: string[];
   worktreesRemoved: number;
   worktreesSkipped: number;
   error?: string;
@@ -284,6 +290,8 @@ export interface PrGroupRecord {
   dismissNextAttemptAt?: string;
   dismissedAt?: string;
   dismissOutcome?: PrGroupDismissOutcome;
+  dismissTargetSessionIds?: string[];
+  reopenWakeGeneration?: number;
   createAttempt?: GroupCreateAttempt;
   lastHeadSha: string;
   createdAt: string;
@@ -498,6 +506,7 @@ export interface DismissClosedItem {
   chatId?: string;
   action: 'would_dismiss' | 'dismissed' | 'skipped' | 'failed';
   reason?: string;
+  keepChat?: boolean;
   dismissOutcome?: PrGroupDismissOutcome;
   worktreePreview?: DismissWorktreeCleanupPreview;
 }
