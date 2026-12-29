@@ -316,7 +316,11 @@ export function isRetainedChatDismissal(record: PrGroupRecord): boolean {
     outcome?.disbandChatRequested === true &&
     outcome.sessionCloseConfirmed === true &&
     outcome.chatDisbanded === false;
-  return successRetained || confirmedCloseWithoutDisband;
+  const unknownAfterRequest =
+    outcome?.dismissRequestSent === true &&
+    ((record.dismissTargetSessionIds?.length ?? 0) > 0 ||
+      (outcome.targetSessionIds?.length ?? 0) > 0);
+  return successRetained || confirmedCloseWithoutDisband || unknownAfterRequest;
 }
 
 export function mergeDismissOutcome(
@@ -330,6 +334,8 @@ export function mergeDismissOutcome(
     chatDisbanded: previous.chatDisbanded || next.chatDisbanded,
     disbandChatRequested:
       previous.disbandChatRequested === true || next.disbandChatRequested === true,
+    dismissRequestSent:
+      previous.dismissRequestSent === true || next.dismissRequestSent === true,
     sessionCloseConfirmed:
       previous.sessionCloseConfirmed === true || next.sessionCloseConfirmed === true,
     targetSessionIds: [
@@ -339,13 +345,6 @@ export function mergeDismissOutcome(
       ]),
     ],
     closedSessionCount: Math.max(previous.closedSessionCount, next.closedSessionCount),
-    // Keep the strongest completeness verdict; a later retry must not downgrade
-    // an already observed mismatch to "complete".
-    targetSessionIdsComplete:
-      previous.targetSessionIdsComplete === false ||
-      next.targetSessionIdsComplete === false
-        ? false
-        : next.targetSessionIdsComplete ?? previous.targetSessionIdsComplete,
   };
 }
 
@@ -2808,8 +2807,8 @@ export class HostBridge {
         daemonLarkAppId?: string;
         parsed?: ParsedDismissResponse;
         sessionIds?: string[];
-        sessionIdsComplete?: boolean;
         disbandChatRequested?: boolean;
+        dismissRequestSent?: boolean;
         sessionCloseConfirmed?: boolean;
       },
     ): Promise<DismissPrGroupResult> => {
@@ -2833,13 +2832,13 @@ export class HostBridge {
         ...(details?.disbandChatRequested !== undefined
           ? { disbandChatRequested: details.disbandChatRequested }
           : {}),
+        ...(details?.dismissRequestSent !== undefined
+          ? { dismissRequestSent: details.dismissRequestSent }
+          : {}),
         ...(details?.sessionCloseConfirmed !== undefined
           ? { sessionCloseConfirmed: details.sessionCloseConfirmed }
           : {}),
         ...(details?.sessionIds?.length ? { targetSessionIds: details.sessionIds } : {}),
-        ...(details?.sessionIdsComplete !== undefined
-          ? { targetSessionIdsComplete: details.sessionIdsComplete }
-          : {}),
         worktreesRemoved: parsed?.worktreesRemoved ?? 0,
         worktreesSkipped: parsed?.worktreesSkipped ?? 0,
         ...(error ? { error } : {}),
@@ -2914,6 +2913,7 @@ export class HostBridge {
       return { ...attemptBase, status: 'cancelled', reason: 'pr_reopened' };
     };
 
+    let targetSessionIds: string[] = [];
     try {
       if (opts.revalidatePrState && (await opts.revalidatePrState()) === 'open') {
         return await cancelForReopen();
@@ -2960,7 +2960,7 @@ export class HostBridge {
       });
       // The first pre-mutation snapshot is authoritative for retries. A later
       // empty inventory must never erase sessions that were already closed.
-      const targetSessionIds = persistedTargetSessionIds?.length
+      targetSessionIds = persistedTargetSessionIds?.length
         ? persistedTargetSessionIds
         : freshTargetSessionIds;
       if (!persistedTargetSessionIds?.length && targetSessionIds.length) {
@@ -3001,8 +3001,6 @@ export class HostBridge {
       });
       const body = (asUnknownRecord(resp.json) ?? {}) as DaemonDismissGroupResponse;
       const parsed = parseDismissResponse(body);
-      const targetSessionIdsComplete =
-        targetSessionIds.length === parsed.closedSessionCount;
       const failureStatus =
         normalizeDismissFailureStatus(body.status) ??
         normalizeDismissFailureStatus(body.error) ??
@@ -3040,7 +3038,6 @@ export class HostBridge {
             daemonLarkAppId: daemon.larkAppId,
             parsed,
             sessionIds: targetSessionIds,
-            sessionIdsComplete: targetSessionIdsComplete,
             disbandChatRequested: true,
             sessionCloseConfirmed,
           });
@@ -3070,7 +3067,6 @@ export class HostBridge {
           disbandChatRequested: disbandChat,
           sessionCloseConfirmed: !parsed.chatDisbanded,
           ...(targetSessionIds.length ? { targetSessionIds } : {}),
-          targetSessionIdsComplete,
           ...parsed,
         };
         let stateApplied = false;
@@ -3121,13 +3117,27 @@ export class HostBridge {
       return await finishFailure(
         failureStatus ?? (resp.status >= 500 ? 'unavailable' : 'request_failed'),
         safeError || `Dismiss IPC returned HTTP ${resp.status}`,
-        { daemonLarkAppId: daemon.larkAppId, parsed },
+        {
+          daemonLarkAppId: daemon.larkAppId,
+          parsed,
+          sessionIds: targetSessionIds,
+          disbandChatRequested: true,
+          dismissRequestSent: true,
+        },
       );
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       const status: DismissOutcomeStatus =
         code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' ? 'peer_offline' : 'unavailable';
-      return await finishFailure(status, formatSafeError(err, this.registry));
+      return await finishFailure(status, formatSafeError(err, this.registry),
+        status === 'unavailable'
+          ? {
+              sessionIds: targetSessionIds,
+              disbandChatRequested: true,
+              dismissRequestSent: true,
+            }
+          : undefined,
+      );
     }
   }
 
@@ -3236,12 +3246,6 @@ export class HostBridge {
       daemons: onlineDaemons,
       secret,
     });
-    if (record.dismissOutcome?.targetSessionIdsComplete === false) {
-      throw new Error(
-        'Dismiss closed sessions outside the captured snapshot; refusing to mark reopen active without reconciliation',
-      );
-    }
-
     const updated = await this.stateStore.update(state => {
       const cur = state.prGroups[prKey];
       if (!cur || cur.chatId !== chatId) return null;
@@ -3315,6 +3319,7 @@ export class HostBridge {
   }): Promise<{ resumed: number; active: number }> {
     const { chatId, targetSessionIds, daemons, secret } = opts;
     const targetIds = new Set(targetSessionIds);
+    const seenTargetIds = new Set<string>();
     let resumed = 0;
     let active = 0;
     for (const daemon of daemons) {
@@ -3342,6 +3347,7 @@ export class HostBridge {
         // Never resume pre-existing/historical closed sessions. Only IDs captured
         // immediately before this dismiss are eligible.
         if (!targetIds.has(row.sessionId)) continue;
+        seenTargetIds.add(row.sessionId);
         if (row.status === 'active') {
           active += 1;
           continue;
@@ -3372,6 +3378,12 @@ export class HostBridge {
           `Failed to resume session ${row.sessionId} for retained chat (HTTP ${resumeResp.status})`,
         );
       }
+    }
+    const missingTargetIds = [...targetIds].filter(id => !seenTargetIds.has(id));
+    if (missingTargetIds.length > 0) {
+      throw new Error(
+        `Could not confirm reopen state for ${missingTargetIds.length} dismiss target session(s): ${missingTargetIds.join(', ')}`,
+      );
     }
     return { resumed, active };
   }

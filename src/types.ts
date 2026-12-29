@@ -257,9 +257,9 @@ export interface PrGroupDismissOutcome {
   closedSessionCount: number;
   chatDisbanded: boolean;
   disbandChatRequested?: boolean;
+  dismissRequestSent?: boolean;
   sessionCloseConfirmed?: boolean;
   targetSessionIds?: string[];
-  targetSessionIdsComplete?: boolean;
   worktreesRemoved: number;
   worktreesSkipped: number;
   error?: string;

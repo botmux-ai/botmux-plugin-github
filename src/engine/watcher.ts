@@ -159,6 +159,7 @@ function clearPendingDismissFields(group: PrGroupRecord): void {
   delete group.pendingDismissAt;
   delete group.pendingDismissGeneration;
   delete group.dismissNextAttemptAt;
+  delete group.dismissTargetSessionIds;
 }
 
 function resetAuthorInviteRetryForReopen(group: PrGroupRecord): void {
@@ -1078,6 +1079,7 @@ export class GitHubWatcher {
       group.dismissNextAttemptAt = pendingAt;
       group.dismissAttemptCount = 0;
       delete group.dismissLastAttemptAt;
+      delete group.dismissTargetSessionIds;
       group.updatedAt = new Date(this.now()).toISOString();
       return { kind: 'scheduled' as const, pendingAt, generation: currentGeneration };
     });
@@ -2625,6 +2627,7 @@ export class GitHubWatcher {
         cur.dismissAttemptCount = 0;
         delete cur.dismissLastAttemptAt;
         delete cur.dismissOutcome;
+        delete cur.dismissTargetSessionIds;
         cur.updatedAt = pendingAt;
         return { generation, chatId: cur.chatId };
       });

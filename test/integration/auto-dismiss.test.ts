@@ -896,7 +896,152 @@ describe('PR group automatic dismiss lifecycle', () => {
     }
   });
 
-  it('marks session targets incomplete when the daemon close count differs from the snapshot', async () => {
+  it('resumes persisted targets when a retry reports zero newly closed sessions', async () => {
+    let dismissAttempt = 0;
+    const fixture = await createFixture({
+      dismissResponse: () => {
+        dismissAttempt += 1;
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            status: 'closed',
+            // First attempt closes the target; a retry sees it already closed.
+            closedSessionCount: dismissAttempt === 1 ? 1 : 0,
+            disbanded: false,
+          },
+        };
+      },
+    });
+    try {
+      await fixture.seedGroup();
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = {
+        sessionId: 'session-already-closed-retry',
+        chatId: 'oc_pr_42',
+        status: 'active',
+      };
+      fixture.sessionRows.push(currentSession);
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 10);
+      await watcher.start();
+      fixture.enqueue(watcher, 'close-retry-zero-newly-closed', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.sessionCloseConfirmed === true && outcome.status === 'disband_failed';
+      });
+      currentSession.status = 'closed';
+      await waitFor(() => fixture.dismissCalls.length === 2);
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.targetSessionIds?.length === 1;
+      });
+
+      fixture.enqueue(watcher, 'reopen-after-zero-newly-closed', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42';
+      });
+      expect(fixture.resumeCalls).toEqual([
+        {
+          sessionId: 'session-already-closed-retry',
+          url: '/api/sessions/session-already-closed-retry/resume?wake=1',
+        },
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('reconciles an unknown post-request failure before marking reopen active', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({ status: 502, body: { ok: false, error: 'unavailable' } }),
+    });
+    try {
+      await fixture.seedGroup();
+      const currentSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = {
+        sessionId: 'session-unknown-request',
+        chatId: 'oc_pr_42',
+        status: 'active',
+      };
+      fixture.sessionRows.push(currentSession);
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 60_000);
+      fixture.enqueue(watcher, 'close-unknown-request', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.status === 'unavailable' && outcome.dismissRequestSent === true;
+      });
+      currentSession.status = 'closed';
+
+      fixture.enqueue(watcher, 'reopen-unknown-request', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.chatId === 'oc_pr_42';
+      });
+      expect(fixture.resumeCalls).toEqual([
+        {
+          sessionId: 'session-unknown-request',
+          url: '/api/sessions/session-unknown-request/resume?wake=1',
+        },
+      ]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('clears the old target snapshot after reopen and captures a new lifecycle set', async () => {
+    const fixture = await createFixture({
+      dismissResponse: () => ({ status: 502, body: { ok: false, error: 'unavailable' } }),
+    });
+    try {
+      await fixture.seedGroup();
+      const oldSession: {
+        sessionId: string;
+        chatId: string;
+        status: 'active' | 'closed';
+      } = { sessionId: 'session-old-lifecycle', chatId: 'oc_pr_42', status: 'active' };
+      fixture.sessionRows.push(oldSession);
+      const watcher = fixture.makeWatcher(fixture.makeConfig(), 60_000);
+      await watcher.start();
+      fixture.enqueue(watcher, 'close-old-lifecycle', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.status === 'unavailable';
+      });
+
+      fixture.enqueue(watcher, 'reopen-old-lifecycle', 'reopened', 'open');
+      await waitFor(async () => {
+        const group = (await fixture.stateStore.load()).prGroups[PR_KEY];
+        return group?.status === 'active' && group.lifecycleGeneration === 2;
+      });
+      expect((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissTargetSessionIds).toBeUndefined();
+
+      oldSession.status = 'closed';
+      const newSession = {
+        sessionId: 'session-new-lifecycle',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+      };
+      fixture.sessionRows.push(newSession);
+      fixture.enqueue(watcher, 'close-new-lifecycle', 'closed', 'closed');
+      await waitFor(async () => {
+        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
+        return outcome?.generation === 2 && outcome.targetSessionIds?.length === 1;
+      });
+      const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]!.dismissOutcome!;
+      expect(outcome.targetSessionIds).toEqual(['session-new-lifecycle']);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it('keeps reopen creating when a captured target session cannot be confirmed', async () => {
     const fixture = await createFixture({
       dismissResponse: () => ({
         status: 200,
@@ -910,26 +1055,25 @@ describe('PR group automatic dismiss lifecycle', () => {
     });
     try {
       await fixture.seedGroup();
-      fixture.sessionRows.push(
-        { sessionId: 'session-a', chatId: 'oc_pr_42', status: 'active' },
-        { sessionId: 'session-b', chatId: 'oc_pr_42', status: 'active' },
-      );
+      const currentSession = {
+        sessionId: 'session-missing-on-reopen',
+        chatId: 'oc_pr_42',
+        status: 'active' as const,
+      };
+      fixture.sessionRows.push(currentSession);
       const watcher = fixture.makeWatcher(fixture.makeConfig({ keepChatOnDismiss: true }));
-      fixture.enqueue(watcher, 'close-count-mismatch', 'closed', 'closed');
-      await waitFor(async () => {
-        const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissOutcome;
-        return outcome?.sessionCloseConfirmed === true;
-      });
-      const outcome = (await fixture.stateStore.load()).prGroups[PR_KEY]!.dismissOutcome!;
-      expect(outcome.targetSessionIdsComplete).toBe(false);
+      fixture.enqueue(watcher, 'close-missing-target', 'closed', 'closed');
+      await waitFor(async () => Boolean((await fixture.stateStore.load()).prGroups[PR_KEY]?.dismissedAt));
+      fixture.sessionRows.splice(fixture.sessionRows.indexOf(currentSession), 1);
 
-      fixture.enqueue(watcher, 'reopen-count-mismatch', 'reopened', 'open');
+      fixture.enqueue(watcher, 'reopen-missing-target', 'reopened', 'open');
       await waitFor(async () =>
         (await fixture.stateStore.readRecentEvents(20)).some(event => event.kind === 'webhook_process_error'),
       );
       const group = (await fixture.stateStore.load()).prGroups[PR_KEY]!;
       expect(group.status).toBe('creating');
       expect(fixture.createCalls).toHaveLength(0);
+      expect(fixture.postedMessages).toHaveLength(0);
     } finally {
       await fixture.close();
     }

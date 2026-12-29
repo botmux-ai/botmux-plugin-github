@@ -21,6 +21,16 @@ describe('Lark chat presence business-code handling', () => {
         res.end(JSON.stringify({ code: 230002, msg: 'bot not in chat' }));
         return;
       }
+      if (url.startsWith('/open-apis/im/v1/chats/oc_empty')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (url.startsWith('/open-apis/im/v1/chats/oc_text')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('not found');
+        return;
+      }
       res.writeHead(404);
       res.end('{}');
     });
@@ -45,6 +55,16 @@ describe('Lark chat presence business-code handling', () => {
         chatId: 'oc_removed',
       });
       expect(removed).toEqual({ status: 'bot_removed' });
+
+      for (const chatId of ['oc_empty', 'oc_text']) {
+        const missing = await client.getChatPresence({
+          appId: 'cli_test',
+          appSecret: 'test-secret',
+          brand: 'feishu',
+          chatId,
+        });
+        expect(missing).toEqual({ status: 'dissolved' });
+      }
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

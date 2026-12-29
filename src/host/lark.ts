@@ -197,10 +197,12 @@ export class LarkOpenApiClient {
         `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}`,
       );
       const chatRes = await request(chatUrl);
-      const chat = JSON.parse(chatRes.body.toString('utf8')) as {
-        code?: number;
-        data?: { chat_status?: string };
-      };
+      let chat: { code?: number; data?: { chat_status?: string } } = {};
+      try {
+        chat = JSON.parse(chatRes.body.toString('utf8')) as typeof chat;
+      } catch {
+        // Empty or non-JSON error bodies still carry the HTTP status below.
+      }
       if (chat.code === 232009) return { status: 'dissolved' };
       if (chat.code === 230002) return { status: 'bot_removed' };
       if (chatRes.status >= 400) {
@@ -221,10 +223,12 @@ export class LarkOpenApiClient {
         `${origin}/open-apis/im/v1/chats/${encodeURIComponent(opts.chatId)}/members/is_in_chat`,
       );
       const memberRes = await request(membershipUrl);
-      const membership = JSON.parse(memberRes.body.toString('utf8')) as {
-        code?: number;
-        data?: { is_in_chat?: boolean };
-      };
+      let membership: { code?: number; data?: { is_in_chat?: boolean } } = {};
+      try {
+        membership = JSON.parse(memberRes.body.toString('utf8')) as typeof membership;
+      } catch {
+        // Preserve the HTTP status fallback for non-JSON error responses.
+      }
       if (membership.code === 232009) return { status: 'dissolved' };
       if (membership.code === 230002) return { status: 'bot_removed' };
       if (memberRes.status >= 400) {
