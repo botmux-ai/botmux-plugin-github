@@ -939,4 +939,173 @@ describe('P2 FIFO scheduling fairness for per-repo hourly group creation cap', (
       await h.close();
     }
   });
+
+  async function createReadyOnlyHarness(denylist: string[]): Promise<Harness> {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['ready_for_review'],
+      denylist,
+    });
+    h.publish([]);
+    await h.sync(); // baseline
+    return h;
+  }
+
+  function sendWebhook(h: Harness, action: string, delivery: string): void {
+    const verdict = h.watcher.enqueueWebhookPrEvent({
+      deliveryId: delivery,
+      action,
+      pr: h.prInfo(1),
+    });
+    expect(verdict.accepted).toBe(true);
+  }
+
+  it('ready-only opened webhook and polling first discovery agree with empty filters', async () => {
+    const viaWebhook = await createReadyOnlyHarness([]);
+    const viaPoll = await createReadyOnlyHarness([]);
+    try {
+      viaWebhook.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice' })]);
+      sendWebhook(viaWebhook, 'opened', 'deliv-open-empty-wh');
+      await viaWebhook.waitFor(
+        s => s.prGroups[`${REPO}#1`]?.status === 'active',
+      );
+      expect(viaWebhook.createdNumbers()).toEqual([1]);
+
+      viaPoll.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice' })]);
+      await viaPoll.sync();
+      expect(viaPoll.createdNumbers()).toEqual([1]);
+    } finally {
+      await viaWebhook.close();
+      await viaPoll.close();
+    }
+  });
+
+  it('ready-only opened webhook deny marker matches polling and re-enqueues after relaxation', async () => {
+    const viaWebhook = await createReadyOnlyHarness(['bob']);
+    const viaPoll = await createReadyOnlyHarness(['bob']);
+    try {
+      viaWebhook.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+      sendWebhook(viaWebhook, 'opened', 'deliv-open-deny-wh');
+      await viaWebhook.waitFor(
+        s => s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review',
+      );
+      await viaWebhook.reload({ denylist: [] });
+      await viaWebhook.sync();
+      expect(viaWebhook.createdNumbers()).toEqual([1]);
+      expect(
+        (await viaWebhook.state()).repos[REPO]!.knownPrs['1']?.filteredOut,
+      ).toBeUndefined();
+
+      viaPoll.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+      await viaPoll.sync();
+      expect(viaPoll.createdNumbers()).toEqual([]);
+      expect(
+        (await viaPoll.state()).repos[REPO]!.knownPrs['1']?.filterSkip?.trigger,
+      ).toBe('ready_for_review');
+      await viaPoll.reload({ denylist: [] });
+      await viaPoll.sync();
+      expect(viaPoll.createdNumbers()).toEqual([1]);
+    } finally {
+      await viaWebhook.close();
+      await viaPoll.close();
+    }
+  });
+
+  it('ready-only close/reopen preserves the ready marker via webhook and polling', async () => {
+    for (const entry of ['webhook', 'poll'] as const) {
+      const h = await createReadyOnlyHarness(['bob']);
+      try {
+        h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+        if (entry === 'webhook') {
+          sendWebhook(h, 'ready_for_review', `deliv-ready-${entry}`);
+          await h.waitFor(
+            s => s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review',
+          );
+        } else {
+          await h.sync();
+          expect(
+            (await h.state()).repos[REPO]!.knownPrs['1']?.filterSkip?.trigger,
+          ).toBe('ready_for_review');
+        }
+
+        // Close while denied: cursor becomes closed but marker is preserved.
+        h.markClosed(1);
+        if (entry === 'webhook') {
+          sendWebhook(h, 'closed', `deliv-closed-${entry}`);
+          await h.waitFor(
+            s => s.repos[REPO]!.knownPrs['1']?.state === 'closed' &&
+              s.repos[REPO]!.knownPrs['1']?.filteredOut === true,
+          );
+        } else {
+          await h.sync();
+          const closed = await h.state();
+          expect(closed.repos[REPO]!.knownPrs['1']?.state).toBe('closed');
+          expect(closed.repos[REPO]!.knownPrs['1']?.filteredOut).toBe(true);
+        }
+
+        // Reopen while still denied: ready trigger marker must survive (webhook
+        // must not clear it via a disabled 'opened' evaluation).
+        h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+        if (entry === 'webhook') {
+          sendWebhook(h, 'reopened', `deliv-reopen-${entry}`);
+          await h.waitFor(
+            s => s.repos[REPO]!.knownPrs['1']?.state === 'open' &&
+              s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review',
+          );
+        } else {
+          await h.sync();
+          const reopened = await h.state();
+          expect(reopened.repos[REPO]!.knownPrs['1']?.state).toBe('open');
+          expect(reopened.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger).toBe(
+            'ready_for_review',
+          );
+        }
+
+        // Relax denylist -> both entries create via Case 2b with the ready trigger.
+        await h.reload({ denylist: [] });
+        await h.sync();
+        expect(h.createdNumbers(), `${entry} entry creates after reopen + relaxation`).toEqual([1]);
+        expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+      } finally {
+        await h.close();
+      }
+    }
+  });
+
+  it('ready-only draft reopen preserves the prior ready marker when no trigger applies', async () => {
+    const h = await createReadyOnlyHarness(['bob']);
+    try {
+      // Ready marker exists while the PR is non-draft.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+      sendWebhook(h, 'ready_for_review', 'deliv-ready-draft-reopen');
+      await h.waitFor(
+        s => s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review',
+      );
+
+      // PR converts back to draft; polling keeps the marker but updates draft state.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob', draft: true })]);
+      await h.sync();
+
+      // Close then reopen while still draft: selectDiscoveryTrigger is undefined,
+      // so the webhook must PRESERVE the marker instead of clearing it.
+      h.markClosed(1);
+      sendWebhook(h, 'closed', 'deliv-closed-draft-reopen');
+      await h.waitFor(s => s.repos[REPO]!.knownPrs['1']?.state === 'closed');
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob', draft: true })]);
+      sendWebhook(h, 'reopened', 'deliv-reopened-draft-reopen');
+      await h.waitFor(
+        s =>
+          s.repos[REPO]!.knownPrs['1']?.state === 'open' &&
+          s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review',
+      );
+
+      // Becoming ready after denylist relaxation creates via Case 3.
+      await h.reload({ denylist: [] });
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob', draft: false })]);
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([1]);
+    } finally {
+      await h.close();
+    }
+  });
 });

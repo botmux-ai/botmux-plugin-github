@@ -877,16 +877,38 @@ export class GitHubWatcher {
       if (res.action === 'skip_rate_limited') {
         return;
       }
-      const info =
-        res.action === 'skip_filtered'
-          ? buildFilterSkipInfo(rule, pr, 'opened', res.reason)
+      if (res.action === 'skip_filtered') {
+        // Reopen evaluates the same trigger selection as polling Case 0. A
+        // trigger-disabled result must PRESERVE an existing filterSkip marker
+        // rather than clear it (ready-only rules must not lose their marker).
+        const reopenTrigger = selectDiscoveryTrigger(rule, pr);
+        const info = reopenTrigger
+          ? buildFilterSkipInfo(rule, pr, reopenTrigger, res.reason)
           : undefined;
-      await commitKnownCursor('open', info ? { kind: 'mark', info } : { kind: 'clear' });
+        await commitKnownCursor(
+          'open',
+          info ? { kind: 'mark', info } : { kind: 'preserve' },
+        );
+      } else {
+        await commitKnownCursor('open', { kind: 'clear' });
+      }
       return;
     }
 
     if (action === 'opened' || action === 'ready_for_review') {
-      const triggerKind = action === 'ready_for_review' ? 'ready_for_review' : 'opened';
+      // An 'opened' webhook is the first discovery path and must use the same
+      // trigger selection as polling Case 2; otherwise a ready_for_review-only
+      // rule writes a trigger-less cursor that permanently preempts Case 2.
+      const triggerKind: TriggerKind | undefined =
+        action === 'ready_for_review'
+          ? 'ready_for_review'
+          : selectDiscoveryTrigger(rule, pr);
+      if (!triggerKind) {
+        // No enabled trigger applies yet (e.g. a draft under ready-only). Keep
+        // any prior marker; the draft->ready transition owns creation.
+        await commitKnownCursor('open', { kind: 'preserve' });
+        return;
+      }
       const match = evaluateRepoRule(rule, pr, triggerKind);
       if (!match.matched) {
         // Record the skip marker (trigger + PR snapshot) so a genuine later rule
@@ -1458,7 +1480,20 @@ export class GitHubWatcher {
       };
     }
 
-    const match = evaluateRepoRule(rule, pr, 'opened');
+    // No existing group: apply the same trigger selection as polling Case 2 so
+    // ready_for_review-only rules (and webhook reopen) do not hard-code a
+    // disabled 'opened' trigger. A draft under ready-only waits for the ready
+    // transition and is not created here.
+    const trigger = selectDiscoveryTrigger(rule, pr);
+    if (!trigger) {
+      return {
+        repo: rule.repo,
+        prNumber: pr.number,
+        action: 'skip_filtered',
+        reason: 'trigger_opened_not_enabled',
+      };
+    }
+    const match = evaluateRepoRule(rule, pr, trigger);
     if (!match.matched) {
       return {
         repo: rule.repo,
@@ -1468,7 +1503,7 @@ export class GitHubWatcher {
       };
     }
     const nextGen = (existingGroup?.lifecycleGeneration ?? 1) + 1;
-    return this.handleGroupTrigger(rule, pr, 'opened', dryRun, nextGen, guard);
+    return this.handleGroupTrigger(rule, pr, trigger, dryRun, nextGen, guard);
   }
 
   private async checkAndRecordCreationQuota(repoKey: string): Promise<boolean> {
@@ -2385,8 +2420,13 @@ export class GitHubWatcher {
             this.handlePrReopened(rule, pr, dryRun, g),
           );
           if (reopenAction?.action === 'skip_filtered') {
-            // Reopen is evaluated under the 'opened' trigger inside handlePrReopened.
-            const info = buildFilterSkipInfo(rule, pr, 'opened', reopenAction.reason);
+            // handlePrReopened selects the applicable trigger (opened or
+            // ready_for_review). Trigger-disabled outcomes return no info and
+            // leave any seeded marker untouched (preserve semantics).
+            const reopenTrigger = selectDiscoveryTrigger(rule, pr);
+            const info = reopenTrigger
+              ? buildFilterSkipInfo(rule, pr, reopenTrigger, reopenAction.reason)
+              : undefined;
             if (info) filterSkipByNumber.set(pr.number, info);
           } else if (reopenAction && reopenAction.action !== 'skip_rate_limited') {
             filterSkipByNumber.delete(pr.number);
