@@ -225,6 +225,13 @@ export interface KnownPrCursor {
   draft: boolean;
   state: 'open' | 'closed';
   updatedAt: string;
+  /**
+   * Set when the PR was discovered after the initial baseline but currently
+   * fails the repository filter rules (e.g. authorDenylist, ignoreDrafts).
+   * Unlike baseline cursors (which never carry this marker), a later
+   * filterHash change is allowed to re-evaluate and create a group for it.
+   */
+  filteredOut?: boolean;
 }
 
 export interface RepoRuntimeState {

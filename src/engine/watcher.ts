@@ -65,6 +65,21 @@ import { PerPrSerialQueue } from './queue.ts';
 import { PostHookRunner } from './post-hook-runner.ts';
 import { DeliveryDedupCache } from './webhook.ts';
 
+/**
+ * Fair FIFO ordering for PR group-creation quota: oldest PR first.
+ * GitHub's listing is sorted by update time descending, so without this sort
+ * continuously-updated/newer PRs consume the hourly creation quota while older
+ * open PRs are permanently starved. created_at has second precision, so the
+ * PR number is a deterministic tie-breaker.
+ */
+export function comparePrCreationOrder(a: PullRequestInfo, b: PullRequestInfo): number {
+  const aCreated = a.createdAt || '';
+  const bCreated = b.createdAt || '';
+  if (aCreated < bCreated) return -1;
+  if (aCreated > bCreated) return 1;
+  return a.number - b.number;
+}
+
 export interface GitHubWatcherOptions {
   config: PluginConfig;
   stateStore: StateStore;
@@ -767,16 +782,29 @@ export class GitHubWatcher {
     const prevCursor = repoState?.knownPrs[String(pr.number)];
     const existingGroup = state.prGroups[prKey];
 
-    const commitKnownCursor = async (stateVal: 'open' | 'closed' = pr.state) => {
+    const commitKnownCursor = async (
+      stateVal: 'open' | 'closed' = pr.state,
+      // true: explicitly filter-skipped; false: known/grouped -> clear marker;
+      // undefined: preserve the previous marker (e.g. synchronize on a filtered PR).
+      filteredOut?: boolean,
+    ) => {
       this.assertGenerationCurrent(guard);
       await this.stateStore.update(s => {
         if (!this.isGuardActive(guard)) return;
         const r = s.repos[repoKey] ?? { knownPrs: {} };
+        const previous = r.knownPrs[String(pr.number)];
+        const keepFilteredOut =
+          filteredOut === true
+            ? true
+            : filteredOut === false
+              ? false
+              : previous?.filteredOut === true;
         r.knownPrs[String(pr.number)] = {
           headSha: pr.headSha,
           draft: pr.draft,
           state: stateVal,
           updatedAt: pr.updatedAt || new Date(this.now()).toISOString(),
+          ...(keepFilteredOut ? { filteredOut: true } : {}),
         };
         s.repos[repoKey] = r;
       });
@@ -790,23 +818,27 @@ export class GitHubWatcher {
       if (res.action === 'skip_rate_limited') {
         return;
       }
-      await commitKnownCursor('open');
+      await commitKnownCursor('open', res.action === 'skip_filtered');
       return;
     }
 
     if (action === 'opened' || action === 'ready_for_review') {
       const triggerKind = action === 'ready_for_review' ? 'ready_for_review' : 'opened';
       const match = evaluateRepoRule(rule, pr, triggerKind);
-      if (match.matched) {
-        const res = await this.handleGroupTrigger(rule, pr, triggerKind, false, undefined, guard);
-        this.assertGenerationCurrent(guard);
-        await this.invalidateRepoEtag(repoKey);
-        // Do NOT mark knownPrs if deferred by hourly rate cap so subsequent poll retries!
-        if (res.action === 'skip_rate_limited') {
-          return;
-        }
+      if (!match.matched) {
+        // Record the skip marker so a later filterHash relaxation can re-enqueue
+        // this PR on the next poll instead of treating it as a baseline cursor.
+        await commitKnownCursor('open', true);
+        return;
       }
-      await commitKnownCursor('open');
+      const res = await this.handleGroupTrigger(rule, pr, triggerKind, false, undefined, guard);
+      this.assertGenerationCurrent(guard);
+      await this.invalidateRepoEtag(repoKey);
+      // Do NOT mark knownPrs if deferred by hourly rate cap so subsequent poll retries!
+      if (res.action === 'skip_rate_limited') {
+        return;
+      }
+      await commitKnownCursor('open', false);
       return;
     }
 
@@ -832,7 +864,9 @@ export class GitHubWatcher {
       ) {
         await this.handleNewCommit(rule, pr, existingGroup.lastHeadSha, false, guard);
       }
-      await commitKnownCursor('open');
+      // Preserve a filter-skip marker for a PR without a group (e.g. denied author
+      // pushes a commit); a real existing group clears it.
+      await commitKnownCursor('open', existingGroup ? false : undefined);
       return;
     }
 
@@ -854,7 +888,7 @@ export class GitHubWatcher {
           }
         }
       }
-      await commitKnownCursor('closed');
+      await commitKnownCursor('closed', existingGroup ? false : undefined);
     }
   }
 
@@ -2186,19 +2220,34 @@ export class GitHubWatcher {
       let firstErrorReason: string | undefined;
       const openNumbers = new Set<number>();
 
+      // FIFO fairness: GitHub lists PRs newest/updated-first, which let freshly
+      // updated PRs consume the hourly creation quota while older open PRs starve.
+      // Scan oldest-created first (PR number breaks identical timestamps). Every
+      // per-PR case is independent, so notifications/cleanup keep their semantics.
+      const orderedPulls = [...listRes.pulls].sort(comparePrCreationOrder);
+      // Persisted filter-skip markers carried into this poll. They are removed when
+      // the PR gets a group and re-evaluated only on a filterHash change (Case 2b).
+      const filteredOutNumbers = new Set<number>();
+      for (const pr of orderedPulls) {
+        if (repoState.knownPrs[String(pr.number)]?.filteredOut === true) {
+          filteredOutNumbers.add(pr.number);
+        }
+      }
+
       const runQueuedPr = async (
         prNumber: number,
         fn: (guard: GenerationGuard) => Promise<SyncActionPreview>,
-      ): Promise<void> => {
-        if (!this.isGenerationCurrent(pollGen, signal)) return;
+      ): Promise<SyncActionPreview | undefined> => {
+        if (!this.isGenerationCurrent(pollGen, signal)) return undefined;
         if (dryRun) {
           try {
-            actions.push(await fn(pollGuard));
+            const action = await fn(pollGuard);
+            actions.push(action);
+            return action;
           } catch (err) {
-            if (isAbortError(err) || !this.isGenerationCurrent(pollGen, signal)) return;
+            if (isAbortError(err) || !this.isGenerationCurrent(pollGen, signal)) return undefined;
             throw err;
           }
-          return;
         }
         const prKey = makePrKey(rule.repo, prNumber);
         try {
@@ -2213,35 +2262,56 @@ export class GitHubWatcher {
             }
             actions.push(action);
           }
+          return action;
         } catch (err) {
-          if (isAbortError(err) || !this.isGenerationCurrent(pollGen, signal)) return;
+          if (isAbortError(err) || !this.isGenerationCurrent(pollGen, signal)) return undefined;
           const reason = formatSafeError(err, this.registry);
           if (isGitHubRateLimitError(err)) {
             deferredPrNumbers.add(prNumber);
-            actions.push({
+            const rateAction: SyncActionPreview = {
               repo: rule.repo,
               prNumber,
               action: 'skip_rate_limited',
               reason: err instanceof GitHubRateLimitPausedError ? err.reason : reason,
-            });
-          } else {
-            failedPrNumbers.add(prNumber);
-            if (!firstErrorReason) firstErrorReason = reason;
-            actions.push({ repo: rule.repo, prNumber, action: 'error', reason });
+            };
+            actions.push(rateAction);
+            return rateAction;
           }
+          failedPrNumbers.add(prNumber);
+          if (!firstErrorReason) firstErrorReason = reason;
+          const errorAction: SyncActionPreview = {
+            repo: rule.repo,
+            prNumber,
+            action: 'error',
+            reason,
+          };
+          actions.push(errorAction);
+          return errorAction;
         }
       };
 
-      for (const pr of listRes.pulls) {
+      for (const pr of orderedPulls) {
         if (!this.isGenerationCurrent(pollGen, signal)) return [];
         openNumbers.add(pr.number);
         const prevCursor = repoState.knownPrs[String(pr.number)];
         const prKey = makePrKey(rule.repo, pr.number);
         const existingGroup = state.prGroups[prKey];
 
+        // A group record means the PR is no longer pending purely on filters.
+        if (existingGroup) {
+          filteredOutNumbers.delete(pr.number);
+        }
+
         // Case 0: Closed PR or closed group reopened!
         if (prevCursor?.state === 'closed' || existingGroup?.status === 'closed') {
-          await runQueuedPr(pr.number, g => this.handlePrReopened(rule, pr, dryRun, g));
+          const reopenAction = await runQueuedPr(pr.number, g =>
+            this.handlePrReopened(rule, pr, dryRun, g),
+          );
+          if (reopenAction?.action === 'skip_filtered') {
+            filteredOutNumbers.add(pr.number);
+          } else if (reopenAction && reopenAction.action !== 'skip_rate_limited') {
+            filteredOutNumbers.delete(pr.number);
+          }
           continue;
         }
 
@@ -2250,6 +2320,7 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
           );
+          filteredOutNumbers.delete(pr.number);
           continue;
         }
 
@@ -2257,6 +2328,7 @@ export class GitHubWatcher {
         if (!prevCursor) {
           const match = evaluateRepoRule(rule, pr, 'opened');
           if (!match.matched) {
+            filteredOutNumbers.add(pr.number);
             actions.push({
               repo: rule.repo,
               prNumber: pr.number,
@@ -2264,9 +2336,14 @@ export class GitHubWatcher {
               reason: match.reason,
             });
           } else {
-            await runQueuedPr(pr.number, g =>
+            const createAction = await runQueuedPr(pr.number, g =>
               this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
             );
+            if (createAction?.action === 'skip_rate_limited') {
+              // Deferred: cursor is intentionally not committed so the next poll retries.
+            } else {
+              filteredOutNumbers.delete(pr.number);
+            }
           }
           continue;
         }
@@ -2274,7 +2351,37 @@ export class GitHubWatcher {
         // Case 3: Draft -> ready_for_review transition (even for baseline drafts!)
         if (prevCursor.draft && !pr.draft) {
           const match = evaluateRepoRule(rule, pr, 'ready_for_review');
+          if (match.matched) {
+            const readyAction = await runQueuedPr(pr.number, g =>
+              this.handleGroupTrigger(rule, pr, 'ready_for_review', dryRun, undefined, g),
+            );
+            if (readyAction?.action !== 'skip_rate_limited') {
+              filteredOutNumbers.delete(pr.number);
+            }
+            continue;
+          }
+          // If the rule hash also changed and this PR carries a filter marker,
+          // fall through to Case 2b and re-evaluate against 'opened' rather than
+          // permanently committing the ready_for_review skip.
+          if (!(filtersChanged && prevCursor.filteredOut === true)) {
+            filteredOutNumbers.add(pr.number);
+            actions.push({
+              repo: rule.repo,
+              prNumber: pr.number,
+              action: 'skip_filtered',
+              reason: match.reason,
+            });
+            continue;
+          }
+        }
+
+        // Case 2b: PR explicitly skipped by a filter rule (filteredOut marker).
+        // Re-evaluate ONLY when the rule filter hash changed, so baseline PRs
+        // (no marker) are never replayed and unchanged filters do not re-scan.
+        if (filtersChanged && prevCursor.filteredOut === true && !existingGroup) {
+          const match = evaluateRepoRule(rule, pr, 'opened');
           if (!match.matched) {
+            filteredOutNumbers.add(pr.number);
             actions.push({
               repo: rule.repo,
               prNumber: pr.number,
@@ -2282,9 +2389,12 @@ export class GitHubWatcher {
               reason: match.reason,
             });
           } else {
-            await runQueuedPr(pr.number, g =>
-              this.handleGroupTrigger(rule, pr, 'ready_for_review', dryRun, undefined, g),
+            const reenqueueAction = await runQueuedPr(pr.number, g =>
+              this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
             );
+            if (reenqueueAction?.action !== 'skip_rate_limited') {
+              filteredOutNumbers.delete(pr.number);
+            }
           }
           continue;
         }
@@ -2299,6 +2409,7 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handleNewCommit(rule, pr, existingGroup.lastHeadSha, dryRun, g),
           );
+          filteredOutNumbers.delete(pr.number);
           continue;
         }
 
@@ -2313,6 +2424,7 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handlePeriodicAuthorInviteRetry(rule, pr, existingGroup, g),
           );
+          filteredOutNumbers.delete(pr.number);
         }
       }
 
@@ -2422,17 +2534,27 @@ export class GitHubWatcher {
               r.lastError = 'deferred PR(s) pending hourly group creation cap or rate limit';
             }
           }
-          r.filterHash = currentFilterHash;
+          // Advance the filter hash only when the poll fully settled. If a PR was
+          // deferred/failed (e.g. hourly creation cap while re-enqueueing a
+          // filteredOut PR), keep the previous hash so filtersChanged stays true
+          // on the next poll and Case 2b retries the still-pending candidates
+          // instead of treating their marker cursors as settled.
+          if (!shouldHoldEtag) {
+            r.filterHash = currentFilterHash;
+          }
           r.lastPollAt = nowIso;
 
           const nextKnown: typeof r.knownPrs = { ...r.knownPrs };
-          for (const pr of listRes.pulls) {
+          for (const pr of orderedPulls) {
             if (failedPrNumbers.has(pr.number) || deferredPrNumbers.has(pr.number)) continue;
             nextKnown[String(pr.number)] = {
               headSha: pr.headSha,
               draft: pr.draft,
               state: 'open',
               updatedAt: pr.updatedAt || nowIso,
+              // Persist the filter-skip marker so a later filterHash change can
+              // re-enqueue this PR. Absent for normal/baseline cursors.
+              ...(filteredOutNumbers.has(pr.number) ? { filteredOut: true } : {}),
             };
           }
           if (!listRes.truncated) {
