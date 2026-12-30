@@ -968,6 +968,27 @@ export function registerConfigSecrets(
   }
 }
 
+/**
+ * Hash of ONLY the fields that affect pull-request eligibility for group
+ * creation (triggerOn, ignoreDrafts, branch/author/label filters). Unlike
+ * computeRuleFilterHash, behavior-only toggles (onNewCommit, onPrClosed,
+ * auto-dismiss settings, ignoreCommitAuthors) do NOT change this hash, so
+ * saving them can never re-enqueue a filtered-out PR.
+ */
+export function computeRuleMatcherHash(rule: RepoRule): string {
+  const payload = JSON.stringify({
+    enabled: rule.enabled,
+    baseBranches: [...rule.baseBranches].sort(),
+    triggerOn: [...rule.triggerOn].sort(),
+    ignoreDrafts: rule.ignoreDrafts,
+    authorAllowlist: [...rule.authorAllowlist].map(s => s.toLowerCase()).sort(),
+    authorDenylist: [...rule.authorDenylist].map(s => s.toLowerCase()).sort(),
+    labelAllowlist: [...rule.labelAllowlist].map(s => s.toLowerCase()).sort(),
+    labelDenylist: [...rule.labelDenylist].map(s => s.toLowerCase()).sort(),
+  });
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
 export function computeRuleFilterHash(rule: RepoRule): string {
   const payload = JSON.stringify({
     enabled: rule.enabled,

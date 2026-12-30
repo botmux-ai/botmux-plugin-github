@@ -1,4 +1,9 @@
-import type { PullRequestInfo, RepoRule, TriggerKind } from '../types.ts';
+import type {
+  PullRequestInfo,
+  RepoRule,
+  TriggerKind,
+  FilterSkipPrSnapshot,
+} from '../types.ts';
 import { MAX_IPC_TEXT_BYTES } from '../types.ts';
 import {
   renderTemplateSafe,
@@ -13,12 +18,19 @@ export interface RuleMatchResult {
 }
 
 /**
+ * The subset of PR state used by evaluateRepoRule. PullRequestInfo satisfies
+ * this structurally, and persisted filter-skip snapshots can be re-evaluated
+ * without reconstructing a full PullRequestInfo.
+ */
+export type RuleMatchPr = FilterSkipPrSnapshot;
+
+/**
  * Evaluates whether a pull request matches a repository rule for a given trigger.
  * Author logins and label names are compared case-insensitively (matching GitHub semantics).
  */
 export function evaluateRepoRule(
   rule: RepoRule,
-  pr: PullRequestInfo,
+  pr: RuleMatchPr,
   trigger: TriggerKind,
 ): RuleMatchResult {
   if (!rule.enabled) {
