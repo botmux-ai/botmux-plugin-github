@@ -6,6 +6,7 @@ import type {
   DismissClosedItem,
   DismissClosedResult,
   EventKind,
+  FilterSkipInfo,
   OpenPrResult,
   PluginConfig,
   PullRequestInfo,
@@ -16,6 +17,7 @@ import type {
   ServiceMode,
   SyncActionPreview,
   SyncResult,
+  TriggerKind,
 } from '../types.ts';
 import { MAX_IPC_TEXT_BYTES } from '../types.ts';
 import {
@@ -24,6 +26,7 @@ import {
 } from '../types.ts';
 import {
   computeRuleFilterHash,
+  computeRuleMatcherHash,
   normalizeRepoKey,
   registerConfigSecrets,
   validateRepoSlug,
@@ -78,6 +81,58 @@ export function comparePrCreationOrder(a: PullRequestInfo, b: PullRequestInfo): 
   if (aCreated < bCreated) return -1;
   if (aCreated > bCreated) return 1;
   return a.number - b.number;
+}
+
+function isTriggerDisabledReason(reason?: string): boolean {
+  return (
+    reason === 'trigger_opened_not_enabled' ||
+    reason === 'trigger_ready_for_review_not_enabled'
+  );
+}
+
+/**
+ * Selects the creation trigger applicable when polling discovers a PR after
+ * baseline. `opened` preserves the historical behavior. When only
+ * `ready_for_review` is enabled, an already-ready (non-draft) PR is evaluated
+ * under that trigger instead of being permanently skipped for a disabled
+ * `opened` trigger. A still-draft PR waits for its draft->ready transition.
+ */
+function selectDiscoveryTrigger(
+  rule: RepoRule,
+  pr: PullRequestInfo,
+): TriggerKind | undefined {
+  if (rule.triggerOn.includes('opened')) return 'opened';
+  if (!pr.draft && rule.triggerOn.includes('ready_for_review')) {
+    return 'ready_for_review';
+  }
+  return undefined;
+}
+
+/**
+ * Builds the persisted skip marker for a real rule-filter rejection. Trigger
+ * disabled / rule disabled outcomes are intentionally not marked as
+ * re-enqueueable filter skips.
+ */
+function buildFilterSkipInfo(
+  rule: RepoRule,
+  pr: PullRequestInfo,
+  trigger: TriggerKind,
+  reason: string | undefined,
+): FilterSkipInfo | undefined {
+  if (!reason || isTriggerDisabledReason(reason) || reason === 'rule_disabled') {
+    return undefined;
+  }
+  return {
+    trigger,
+    reason,
+    pr: {
+      draft: pr.draft,
+      author: pr.author,
+      baseBranch: pr.baseBranch,
+      labels: [...pr.labels],
+    },
+    matcherHash: computeRuleMatcherHash(rule),
+  };
 }
 
 export interface GitHubWatcherOptions {
@@ -784,27 +839,31 @@ export class GitHubWatcher {
 
     const commitKnownCursor = async (
       stateVal: 'open' | 'closed' = pr.state,
-      // true: explicitly filter-skipped; false: known/grouped -> clear marker;
-      // undefined: preserve the previous marker (e.g. synchronize on a filtered PR).
-      filteredOut?: boolean,
+      marker:
+        | { kind: 'preserve' }
+        | { kind: 'clear' }
+        | { kind: 'mark'; info: FilterSkipInfo } = { kind: 'preserve' },
     ) => {
       this.assertGenerationCurrent(guard);
       await this.stateStore.update(s => {
         if (!this.isGuardActive(guard)) return;
         const r = s.repos[repoKey] ?? { knownPrs: {} };
         const previous = r.knownPrs[String(pr.number)];
-        const keepFilteredOut =
-          filteredOut === true
-            ? true
-            : filteredOut === false
-              ? false
-              : previous?.filteredOut === true;
+        let filteredOut: true | undefined;
+        let filterSkip: FilterSkipInfo | undefined;
+        if (marker.kind === 'mark') {
+          filteredOut = true;
+          filterSkip = marker.info;
+        } else if (marker.kind === 'preserve' && previous?.filteredOut === true) {
+          filteredOut = true;
+          filterSkip = previous.filterSkip;
+        }
         r.knownPrs[String(pr.number)] = {
           headSha: pr.headSha,
           draft: pr.draft,
           state: stateVal,
           updatedAt: pr.updatedAt || new Date(this.now()).toISOString(),
-          ...(keepFilteredOut ? { filteredOut: true } : {}),
+          ...(filteredOut ? { filteredOut, filterSkip } : {}),
         };
         s.repos[repoKey] = r;
       });
@@ -818,7 +877,11 @@ export class GitHubWatcher {
       if (res.action === 'skip_rate_limited') {
         return;
       }
-      await commitKnownCursor('open', res.action === 'skip_filtered');
+      const info =
+        res.action === 'skip_filtered'
+          ? buildFilterSkipInfo(rule, pr, 'opened', res.reason)
+          : undefined;
+      await commitKnownCursor('open', info ? { kind: 'mark', info } : { kind: 'clear' });
       return;
     }
 
@@ -826,9 +889,14 @@ export class GitHubWatcher {
       const triggerKind = action === 'ready_for_review' ? 'ready_for_review' : 'opened';
       const match = evaluateRepoRule(rule, pr, triggerKind);
       if (!match.matched) {
-        // Record the skip marker so a later filterHash relaxation can re-enqueue
-        // this PR on the next poll instead of treating it as a baseline cursor.
-        await commitKnownCursor('open', true);
+        // Record the skip marker (trigger + PR snapshot) so a genuine later rule
+        // relaxation re-enqueues this PR; trigger-disabled outcomes are not
+        // creation-filter skips and leave any prior marker untouched.
+        const info = buildFilterSkipInfo(rule, pr, triggerKind, match.reason);
+        await commitKnownCursor(
+          'open',
+          info ? { kind: 'mark', info } : { kind: 'preserve' },
+        );
         return;
       }
       const res = await this.handleGroupTrigger(rule, pr, triggerKind, false, undefined, guard);
@@ -838,7 +906,7 @@ export class GitHubWatcher {
       if (res.action === 'skip_rate_limited') {
         return;
       }
-      await commitKnownCursor('open', false);
+      await commitKnownCursor('open', { kind: 'clear' });
       return;
     }
 
@@ -866,7 +934,10 @@ export class GitHubWatcher {
       }
       // Preserve a filter-skip marker for a PR without a group (e.g. denied author
       // pushes a commit); a real existing group clears it.
-      await commitKnownCursor('open', existingGroup ? false : undefined);
+      await commitKnownCursor(
+        'open',
+        existingGroup ? { kind: 'clear' } : { kind: 'preserve' },
+      );
       return;
     }
 
@@ -888,7 +959,10 @@ export class GitHubWatcher {
           }
         }
       }
-      await commitKnownCursor('closed', existingGroup ? false : undefined);
+      await commitKnownCursor(
+        'closed',
+        existingGroup ? { kind: 'clear' } : { kind: 'preserve' },
+      );
     }
   }
 
@@ -2225,12 +2299,15 @@ export class GitHubWatcher {
       // Scan oldest-created first (PR number breaks identical timestamps). Every
       // per-PR case is independent, so notifications/cleanup keep their semantics.
       const orderedPulls = [...listRes.pulls].sort(comparePrCreationOrder);
-      // Persisted filter-skip markers carried into this poll. They are removed when
-      // the PR gets a group and re-evaluated only on a filterHash change (Case 2b).
-      const filteredOutNumbers = new Set<number>();
+      // Persisted filter-skip markers carried into this poll, keyed by PR number.
+      // The value is the skip snapshot used for relaxation-proof re-evaluation;
+      // entries are removed when the PR gets a group or its lifecycle transition
+      // is owned by another trigger (Case 3).
+      const filterSkipByNumber = new Map<number, FilterSkipInfo>();
       for (const pr of orderedPulls) {
-        if (repoState.knownPrs[String(pr.number)]?.filteredOut === true) {
-          filteredOutNumbers.add(pr.number);
+        const cursor = repoState.knownPrs[String(pr.number)];
+        if (cursor?.filteredOut === true && cursor.filterSkip) {
+          filterSkipByNumber.set(pr.number, cursor.filterSkip);
         }
       }
 
@@ -2299,7 +2376,7 @@ export class GitHubWatcher {
 
         // A group record means the PR is no longer pending purely on filters.
         if (existingGroup) {
-          filteredOutNumbers.delete(pr.number);
+          filterSkipByNumber.delete(pr.number);
         }
 
         // Case 0: Closed PR or closed group reopened!
@@ -2308,9 +2385,11 @@ export class GitHubWatcher {
             this.handlePrReopened(rule, pr, dryRun, g),
           );
           if (reopenAction?.action === 'skip_filtered') {
-            filteredOutNumbers.add(pr.number);
+            // Reopen is evaluated under the 'opened' trigger inside handlePrReopened.
+            const info = buildFilterSkipInfo(rule, pr, 'opened', reopenAction.reason);
+            if (info) filterSkipByNumber.set(pr.number, info);
           } else if (reopenAction && reopenAction.action !== 'skip_rate_limited') {
-            filteredOutNumbers.delete(pr.number);
+            filterSkipByNumber.delete(pr.number);
           }
           continue;
         }
@@ -2320,15 +2399,30 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
           );
-          filteredOutNumbers.delete(pr.number);
+          filterSkipByNumber.delete(pr.number);
           continue;
         }
 
         // Case 2: Newly discovered PR since baseline
         if (!prevCursor) {
-          const match = evaluateRepoRule(rule, pr, 'opened');
+          const trigger = selectDiscoveryTrigger(rule, pr);
+          if (!trigger) {
+            // No enabled trigger applies to this PR state (e.g. a draft under
+            // ready_for_review-only). Do NOT persist a re-enqueue marker: the
+            // draft->ready transition (Case 3) owns the future decision.
+            const openedMatch = evaluateRepoRule(rule, pr, 'opened');
+            actions.push({
+              repo: rule.repo,
+              prNumber: pr.number,
+              action: 'skip_filtered',
+              reason: openedMatch.reason ?? 'trigger_not_enabled',
+            });
+            continue;
+          }
+          const match = evaluateRepoRule(rule, pr, trigger);
           if (!match.matched) {
-            filteredOutNumbers.add(pr.number);
+            const info = buildFilterSkipInfo(rule, pr, trigger, match.reason);
+            if (info) filterSkipByNumber.set(pr.number, info);
             actions.push({
               repo: rule.repo,
               prNumber: pr.number,
@@ -2337,12 +2431,10 @@ export class GitHubWatcher {
             });
           } else {
             const createAction = await runQueuedPr(pr.number, g =>
-              this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
+              this.handleGroupTrigger(rule, pr, trigger, dryRun, undefined, g),
             );
-            if (createAction?.action === 'skip_rate_limited') {
-              // Deferred: cursor is intentionally not committed so the next poll retries.
-            } else {
-              filteredOutNumbers.delete(pr.number);
+            if (createAction?.action !== 'skip_rate_limited') {
+              filterSkipByNumber.delete(pr.number);
             }
           }
           continue;
@@ -2356,32 +2448,13 @@ export class GitHubWatcher {
               this.handleGroupTrigger(rule, pr, 'ready_for_review', dryRun, undefined, g),
             );
             if (readyAction?.action !== 'skip_rate_limited') {
-              filteredOutNumbers.delete(pr.number);
+              filterSkipByNumber.delete(pr.number);
             }
-            continue;
-          }
-          // If the rule hash also changed and this PR carries a filter marker,
-          // fall through to Case 2b and re-evaluate against 'opened' rather than
-          // permanently committing the ready_for_review skip.
-          if (!(filtersChanged && prevCursor.filteredOut === true)) {
-            filteredOutNumbers.add(pr.number);
-            actions.push({
-              repo: rule.repo,
-              prNumber: pr.number,
-              action: 'skip_filtered',
-              reason: match.reason,
-            });
-            continue;
-          }
-        }
-
-        // Case 2b: PR explicitly skipped by a filter rule (filteredOut marker).
-        // Re-evaluate ONLY when the rule filter hash changed, so baseline PRs
-        // (no marker) are never replayed and unchanged filters do not re-scan.
-        if (filtersChanged && prevCursor.filteredOut === true && !existingGroup) {
-          const match = evaluateRepoRule(rule, pr, 'opened');
-          if (!match.matched) {
-            filteredOutNumbers.add(pr.number);
+          } else if (isTriggerDisabledReason(match.reason)) {
+            // ready_for_review is not enabled: this lifecycle transition is not a
+            // creation event. Clear any stale draft-era marker so an unrelated
+            // rule hash change cannot retroactively create via another trigger.
+            filterSkipByNumber.delete(pr.number);
             actions.push({
               repo: rule.repo,
               prNumber: pr.number,
@@ -2389,13 +2462,49 @@ export class GitHubWatcher {
               reason: match.reason,
             });
           } else {
-            const reenqueueAction = await runQueuedPr(pr.number, g =>
-              this.handleGroupTrigger(rule, pr, 'opened', dryRun, undefined, g),
-            );
-            if (reenqueueAction?.action !== 'skip_rate_limited') {
-              filteredOutNumbers.delete(pr.number);
+            // Real filter rejection under the enabled ready_for_review trigger;
+            // record it with the trigger so a genuine relaxation can re-enqueue.
+            const info = buildFilterSkipInfo(rule, pr, 'ready_for_review', match.reason);
+            if (info) filterSkipByNumber.set(pr.number, info);
+            actions.push({
+              repo: rule.repo,
+              prNumber: pr.number,
+              action: 'skip_filtered',
+              reason: match.reason,
+            });
+          }
+          continue;
+        }
+
+        // Case 2b: PR explicitly skipped by a creation filter (filterSkip marker).
+        // Re-evaluate only when creation-relevant rule fields changed AND the same
+        // PR state captured at skip time now passes under the recorded trigger.
+        // This proves the rule genuinely relaxed the skip condition; unrelated
+        // behavior-only hash changes and PR lifecycle changes cannot trigger it.
+        const skipInfo = prevCursor.filteredOut === true ? prevCursor.filterSkip : undefined;
+        if (skipInfo && !existingGroup) {
+          const matcherHash = computeRuleMatcherHash(rule);
+          if (skipInfo.matcherHash !== matcherHash) {
+            const snapshotMatch = evaluateRepoRule(rule, skipInfo.pr, skipInfo.trigger);
+            const liveMatch = evaluateRepoRule(rule, pr, skipInfo.trigger);
+            if (snapshotMatch.matched && liveMatch.matched) {
+              const reenqueueAction = await runQueuedPr(pr.number, g =>
+                this.handleGroupTrigger(
+                  rule,
+                  pr,
+                  skipInfo.trigger,
+                  dryRun,
+                  undefined,
+                  g,
+                ),
+              );
+              if (reenqueueAction?.action !== 'skip_rate_limited') {
+                filterSkipByNumber.delete(pr.number);
+              }
             }
           }
+          // Always consume this PR here: without a genuine relaxation there is no
+          // action and the marker is retained for a future relevant change.
           continue;
         }
 
@@ -2409,7 +2518,7 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handleNewCommit(rule, pr, existingGroup.lastHeadSha, dryRun, g),
           );
-          filteredOutNumbers.delete(pr.number);
+          filterSkipByNumber.delete(pr.number);
           continue;
         }
 
@@ -2424,7 +2533,7 @@ export class GitHubWatcher {
           await runQueuedPr(pr.number, g =>
             this.handlePeriodicAuthorInviteRetry(rule, pr, existingGroup, g),
           );
-          filteredOutNumbers.delete(pr.number);
+          filterSkipByNumber.delete(pr.number);
         }
       }
 
@@ -2547,14 +2656,15 @@ export class GitHubWatcher {
           const nextKnown: typeof r.knownPrs = { ...r.knownPrs };
           for (const pr of orderedPulls) {
             if (failedPrNumbers.has(pr.number) || deferredPrNumbers.has(pr.number)) continue;
+            const skip = filterSkipByNumber.get(pr.number);
             nextKnown[String(pr.number)] = {
               headSha: pr.headSha,
               draft: pr.draft,
               state: 'open',
               updatedAt: pr.updatedAt || nowIso,
-              // Persist the filter-skip marker so a later filterHash change can
-              // re-enqueue this PR. Absent for normal/baseline cursors.
-              ...(filteredOutNumbers.has(pr.number) ? { filteredOut: true } : {}),
+              // Persist the filter-skip marker + trigger/snapshot so a genuine
+              // rule relaxation can re-enqueue this PR. Absent for normal/baseline.
+              ...(skip ? { filteredOut: true as const, filterSkip: skip } : {}),
             };
           }
           if (!listRes.truncated) {

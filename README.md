@@ -26,6 +26,7 @@ Key properties:
 - **Dual-source event ingestion & anti-storm baseline**:
   - Authoritative poller (`GET /repos/{owner}/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=100` with ETag) captures a **first-run baseline** of pre-existing open PRs so enabling a repository never triggers a group-creation storm.
   - Optional loopback webhook receiver (`127.0.0.1:<port>/webhooks/github` and `/webhook/plugin/github/events`) enforcing `>= 32`-byte secrets, `<= 1 MiB` streaming body limits, raw-bytes `X-Hub-Signature-256` `timingSafeEqual` verification before JSON parsing, repository allowlist, and bounded `X-GitHub-Delivery` deduplication — feeding into the same per-PR serial queue as the poller.
+  - **Fair creation scheduling & filter relaxation**: when `maxGroupCreatesPerRepoPerHour` limits hourly group creates, quota is consumed oldest-first (`created_at`, tie-broken by PR number); existing-group new-commit notifications and close reconciliation never consume that quota. PRs skipped by creation filters (e.g. `authorDenylist`) carry a per-PR marker and are re-evaluated with their original trigger only when a creation-relevant rule is genuinely relaxed — behavior-only changes such as `onNewCommit`, `onPrClosed`, or auto-dismiss settings do not re-enqueue them. Cursors persisted by older versions before this marker existed are not backfilled automatically; remove those `knownPrs` entries once to let them re-enter the queue.
 - **Anti-injection metadata isolation**:
   - Every untrusted GitHub field (PR title, body, branch names, author, labels) is sanitized (ANSI, Unicode Tags, BiDi overrides, C0/C1 controls, Feishu `<at>` / `@all` neutralization). Kickoff messages default to `metadataMode: "none"` (clean prompt + `PR: owner/repo#N` + URL + concise `[Fork PR]` notice for forks, no redundant XML), and optionally support `"compact"` or legacy `"xml"` (`<untrusted_pr_metadata ...>`). `onNewCommit` updates never append redundant XML metadata blocks.
   - Untrusted strings are never interpolated into shell commands.
@@ -332,6 +333,7 @@ must also be available locally.
 - **双源事件接入与防风暴基线**：
   - 权威轮询器在首次启用仓库时先拍当前 open PR 基线，绝不对历史老 PR 批量拉群；历史 PR 仅通过显式 CLI（`botmux github:open-pr owner/repo#N`）或 Dashboard 手动补建。
   - 可选本机回环 Webhook 接收器（`127.0.0.1:<port>/webhooks/github` 与 `/webhook/plugin/github/events`），强制 >=32 字节高熵密钥、`<=1 MiB` 流式体积限制、解析 JSON 前对原始字节执行 `timingSafeEqual` 校验 `X-Hub-Signature-256`、仓库白名单及 `X-GitHub-Delivery` 去重，校验通过后投递到与轮询器共用的 per-PR 串行队列。
+  - **建群配额公平调度与过滤放宽重入队**：启用 `maxGroupCreatesPerRepoPerHour` 后，按 PR 创建时间从旧到新分配配额（时间相同按 PR 编号）；已有群的新提交通知与关闭清理不占用该配额。因建群过滤规则（如 `authorDenylist`）被跳过的 PR 会在 `knownPrs` 中留下标记，仅当建群相关规则被真正放宽时，才按其原始 trigger 重新评估；`onNewCommit`、`onPrClosed`、自动收尾等行为字段的变化不会触发重入队。旧版本已写入、不带该标记的 cursor 不会自动回填；如需让这些存量 PR 重新入队，可手工删除对应 `knownPrs` 条目。
 - **防提示词注入隔离**：
   - 来自 GitHub 的全部不可信字段（标题、正文、分支名、作者、标签）均清洗控制字符/BiDi/Unicode Tag/飞书 `<at>` 与 `@all`，严禁拼接进 shell 命令参数。首审默认 `metadataMode: "none"`（仅保留提示词、`PR: owner/repo#N`、链接及外部 Fork 的简短 `[Fork PR]` 提示，不再强塞冗长 XML），可按需切为 `"compact"` 或兼容旧版 `"xml"`；新提交提醒不再附带 `<untrusted_pr_metadata>`。
 - **崩溃安全与双代核心兼容的 HostBridge**：

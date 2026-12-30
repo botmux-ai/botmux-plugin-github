@@ -220,6 +220,30 @@ export interface PluginConfigPatch {
   repos?: Partial<RepoRule>[];
 }
 
+/**
+ * Minimal PR state captured when a PR was skipped by a creation rule. Used to
+ * prove that a later rule change genuinely relaxed the skip condition for the
+ * SAME PR state, rather than the PR lifecycle changing (e.g. draft -> ready)
+ * under an unrelated config hash change.
+ */
+export interface FilterSkipPrSnapshot {
+  draft: boolean;
+  author: string;
+  baseBranch: string;
+  labels: string[];
+}
+
+export interface FilterSkipInfo {
+  /** Lifecycle trigger under which the rule rejected the PR. */
+  trigger: TriggerKind;
+  /** evaluateRepoRule reason for the rejection. */
+  reason: string;
+  /** PR state at skip time. */
+  pr: FilterSkipPrSnapshot;
+  /** Hash of creation-relevant rule fields at skip time. */
+  matcherHash: string;
+}
+
 export interface KnownPrCursor {
   headSha: string;
   draft: boolean;
@@ -228,10 +252,12 @@ export interface KnownPrCursor {
   /**
    * Set when the PR was discovered after the initial baseline but currently
    * fails the repository filter rules (e.g. authorDenylist, ignoreDrafts).
-   * Unlike baseline cursors (which never carry this marker), a later
-   * filterHash change is allowed to re-evaluate and create a group for it.
+   * Unlike baseline cursors (which never carry this marker), a later genuine
+   * relaxation of the rule may re-evaluate and create a group for it.
    */
-  filteredOut?: boolean;
+  filteredOut?: true;
+  /** Details required for trigger-preserving, relaxation-proof re-evaluation. */
+  filterSkip?: FilterSkipInfo;
 }
 
 export interface RepoRuntimeState {

@@ -8,7 +8,13 @@ import { applyConfigPatch, createDefaultConfig } from '../../src/config/schema.t
 import { StateStore } from '../../src/state/store.ts';
 import { GitHubWatcher } from '../../src/engine/watcher.ts';
 import { verifyDaemonIpcHeaders } from '../../src/host/discovery.ts';
-import type { PluginState, PullRequestInfo, RepoRule, SyncResult } from '../../src/types.ts';
+import type {
+  PluginState,
+  PullRequestInfo,
+  RepoRule,
+  SyncResult,
+  TriggerKind,
+} from '../../src/types.ts';
 
 const REPO = 'acme/fifo';
 const BASE_TS = Date.parse('2026-12-01T00:00:00Z');
@@ -44,6 +50,7 @@ interface RawPrOpts {
   state?: 'open' | 'closed';
   headSha?: string;
   updatedAgeMin?: number;
+  labels?: string[];
 }
 
 function shaFor(number: number): string {
@@ -71,7 +78,7 @@ function makeRawPr(opts: RawPrOpts): RawPr {
       sha: opts.headSha ?? shaFor(opts.number),
       repo: { full_name: REPO, fork: false },
     },
-    labels: [],
+    labels: (opts.labels ?? []).map(name => ({ name })),
     maintainer_can_modify: true,
     created_at: created,
     updated_at: updated,
@@ -107,12 +114,17 @@ interface DaemonCall {
   kickoffPrompt: string;
 }
 
-interface HarnessOptions {
-  cap?: number;
+interface RuleOverrides {
   denylist?: string[];
+  triggerOn?: TriggerKind[];
   ignoreDrafts?: boolean;
   onNewCommit?: boolean;
   onPrClosed?: boolean;
+  labelDenylist?: string[];
+}
+
+interface HarnessOptions extends RuleOverrides {
+  cap?: number;
   nowMs?: number;
 }
 
@@ -122,7 +134,7 @@ interface Harness {
   createdGroups: DaemonCall[];
   messages: Array<{ chatId: string; content: string }>;
   sync: () => Promise<SyncResult>;
-  reload: (overrides: Partial<{ denylist: string[] }>) => Promise<void>;
+  reload: (overrides: RuleOverrides) => Promise<void>;
   publish: (prs: RawPr[]) => void;
   markClosed: (number: number, merged?: boolean) => void;
   prInfo: (number: number) => PullRequestInfo;
@@ -314,18 +326,27 @@ async function createHarness(opts: HarnessOptions = {}): Promise<Harness> {
   daemonPort = (daemonServer.address() as { port: number }).port;
   await writeHeartbeat();
 
-  const buildConfig = (denylist: string[]): ReturnType<typeof applyConfigPatch> => {
+  const ruleOpts: Required<RuleOverrides> = {
+    denylist: opts.denylist ?? [],
+    triggerOn: opts.triggerOn ?? ['opened', 'ready_for_review'],
+    ignoreDrafts: opts.ignoreDrafts ?? true,
+    onNewCommit: opts.onNewCommit ?? true,
+    onPrClosed: opts.onPrClosed ?? true,
+    labelDenylist: opts.labelDenylist ?? [],
+  };
+
+  const buildConfig = (): ReturnType<typeof applyConfigPatch> => {
     const rule: RepoRule = {
       id: REPO,
       repo: REPO,
       enabled: true,
       baseBranches: ['main'],
-      triggerOn: ['opened', 'ready_for_review'],
-      ignoreDrafts: opts.ignoreDrafts ?? true,
+      triggerOn: ruleOpts.triggerOn,
+      ignoreDrafts: ruleOpts.ignoreDrafts,
       authorAllowlist: [],
-      authorDenylist: denylist,
+      authorDenylist: ruleOpts.denylist,
       labelAllowlist: [],
-      labelDenylist: [],
+      labelDenylist: ruleOpts.labelDenylist,
       creatorBotAppId: CREATOR_APP,
       memberBotAppIds: [KICKOFF_APP],
       kickoffBotAppId: KICKOFF_APP,
@@ -334,8 +355,8 @@ async function createHarness(opts: HarnessOptions = {}): Promise<Harness> {
       kickoffPromptTemplate: 'Review {{prKey}}.',
       setTopNotice: false,
       postShareLinkToPr: false,
-      onNewCommit: opts.onNewCommit ?? true,
-      onPrClosed: opts.onPrClosed ?? true,
+      onNewCommit: ruleOpts.onNewCommit,
+      onPrClosed: ruleOpts.onPrClosed,
     };
     return applyConfigPatch(
       createDefaultConfig(),
@@ -357,7 +378,7 @@ async function createHarness(opts: HarnessOptions = {}): Promise<Harness> {
 
   const stateStore = new StateStore(pluginHome);
   const watcher = new GitHubWatcher({
-    config: buildConfig(opts.denylist ?? []),
+    config: buildConfig(),
     stateStore,
     discovery: { botmuxHome, dataDir, now: () => nowMs },
     allowInsecureLocalApiForTests: true,
@@ -373,7 +394,8 @@ async function createHarness(opts: HarnessOptions = {}): Promise<Harness> {
     messages,
     sync,
     async reload(overrides) {
-      await watcher.reloadConfig(buildConfig(overrides.denylist ?? []));
+      Object.assign(ruleOpts, overrides);
+      await watcher.reloadConfig(buildConfig());
     },
     publish(prs) {
       openNumbers.clear();
@@ -615,10 +637,12 @@ describe('P2 FIFO scheduling fairness for per-repo hourly group creation cap', (
       expect(st4.repos[REPO]!.knownPrs['5']?.filteredOut).toBe(true);
       expect(st4.repos[REPO]!.knownPrs['6']?.filteredOut).toBe(true);
       expect(st4.repos[REPO]!.knownPrs['4']?.state).toBe('closed');
+      // Non-relaxed markers (still-draft #5, still-denied #6) are silently held
+      // without re-emitting skip actions; only #2/#3 are created.
       expect(
-        poll4.actions.filter(a => a.action === 'skip_filtered').map(a => a.prNumber),
-        'draft #5 and still-denied #6 are not created; closed #4 is absent from the list',
-      ).toEqual([5, 6]);
+        poll4.actions.some(a => a.prNumber === 5 || a.prNumber === 6),
+        'draft #5 and still-denied #6 must not be created or re-queued',
+      ).toBe(false);
 
       // Dave (#4) is closed (absent from open list); baseline #1 and closed #4 never create.
       expect(st4.prGroups[`${REPO}#1`]).toBeUndefined();
@@ -717,6 +741,200 @@ describe('P2 FIFO scheduling fairness for per-repo hourly group creation cap', (
       expect(capNumbers(poll3.actions)).toEqual([]);
       const st = await h.state();
       expect(st.repos[REPO]!.knownPrs['2']?.filteredOut).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('ready_for_review-only: webhook ready_for_review marker re-enqueues after denylist relaxation', async () => {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['ready_for_review'],
+      denylist: ['bob'],
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+      const verdict = h.watcher.enqueueWebhookPrEvent({
+        deliveryId: 'delivery-ready-1',
+        action: 'ready_for_review',
+        pr: h.prInfo(1),
+      });
+      expect(verdict.accepted).toBe(true);
+      await h.waitFor(s => s.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger === 'ready_for_review');
+
+      await h.reload({ denylist: [] });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([1]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('ready_for_review-only: polling Case 2 non-draft marker re-enqueues after denylist relaxation', async () => {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['ready_for_review'],
+      denylist: ['bob'],
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob' })]);
+      await h.sync(); // discovered already-ready PR -> ready_for_review rejection
+      const skipped = await h.state();
+      expect(skipped.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger).toBe('ready_for_review');
+      expect(h.createdNumbers()).toEqual([]);
+
+      await h.reload({ denylist: [] });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([1]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('ready_for_review-only: draft->ready marker re-enqueues after denylist relaxation', async () => {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['ready_for_review'],
+      ignoreDrafts: true,
+      denylist: ['bob'],
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      // Draft under ready-only: no marker, waits for the ready transition.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob', draft: true })]);
+      await h.sync();
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+
+      // Draft -> ready transition is denied by denylist and records the trigger.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'bob', draft: false })]);
+      await h.sync();
+      const skipped = await h.state();
+      expect(skipped.repos[REPO]!.knownPrs['1']?.filterSkip?.trigger).toBe('ready_for_review');
+      expect(h.createdNumbers()).toEqual([]);
+
+      await h.reload({ denylist: [] });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([1]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('opened-only: lifecycle transition and unrelated hash changes never bypass triggerOn', async () => {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['opened'],
+      ignoreDrafts: true,
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      // Draft opened under opened-only + ignoreDrafts -> draft_ignored marker.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice', draft: true })]);
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filterSkip?.reason).toBe('draft_ignored');
+
+      // Behavior-only hash change (not a creation-filter field) must not re-enqueue.
+      await h.reload({ onNewCommit: false });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+
+      // Unrelated denylist entry changes the matcher hash but does not relax the
+      // draft gate for this PR while it is still a draft.
+      await h.reload({ denylist: ['unrelated-author'] });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBe(true);
+
+      // Draft -> ready under opened-only: ready_for_review is disabled, so the
+      // draft-era marker is cleared and no group is created.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice', draft: false })]);
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      const afterReady = await h.state();
+      expect(afterReady.repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+
+      // Further unrelated behavior/filter hash changes must not retroactively create.
+      await h.reload({ onPrClosed: false });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      expect(afterReady.prGroups[`${REPO}#1`]).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('opened-only: same-poll ready transition + filtersChanged fall-through does not create', async () => {
+    const h = await createHarness({
+      cap: 20,
+      triggerOn: ['opened'],
+      ignoreDrafts: true,
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice', draft: true })]);
+      await h.sync(); // draft_ignored marker
+
+      // Change an unrelated filter AND transition draft->ready in the same poll.
+      await h.reload({ denylist: ['unrelated-author'] });
+      h.publish([makeRawPr({ number: 1, ageMin: 0, author: 'alice', draft: false })]);
+      await h.sync();
+
+      expect(h.createdNumbers()).toEqual([]);
+      const st = await h.state();
+      expect(st.prGroups[`${REPO}#1`]).toBeUndefined();
+      expect(st.repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('does not re-enqueue on PR label-state change paired with an unrelated filter hash change', async () => {
+    const h = await createHarness({
+      cap: 20,
+      labelDenylist: ['wip'],
+    });
+    try {
+      h.publish([]);
+      await h.sync(); // baseline
+
+      // Blocked by labelDenylist; marker snapshots the 'wip' label state.
+      h.publish([makeRawPr({ number: 1, ageMin: 0, labels: ['wip'] })]);
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filterSkip?.reason).toBe(
+        'label_in_denylist',
+      );
+
+      // The PR removes the blocking label itself and an unrelated author filter
+      // changes in the same poll: the old PR state would still be blocked, so the
+      // rule did not genuinely relax this skip and no group may be created.
+      await h.reload({ denylist: ['unrelated-author'] });
+      h.publish([makeRawPr({ number: 1, ageMin: 0, labels: [] })]);
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBe(true);
+
+      // Genuine relaxation of the label filter re-evaluates the snapshot and creates.
+      await h.reload({ labelDenylist: [] });
+      await h.sync();
+      expect(h.createdNumbers()).toEqual([1]);
+      expect((await h.state()).repos[REPO]!.knownPrs['1']?.filteredOut).toBeUndefined();
     } finally {
       await h.close();
     }
